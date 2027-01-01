@@ -11,7 +11,7 @@
 console=tty0 log_buf_len=1M swiotlb=131072
 root=PARTLABEL=buntos rootflags=subvol=buntos-full rootfstype=btrfs rw
 systemd.firstboot=no drm_client_lib.active=
-buntos.profile=release buntos.wait=10
+buntos.profile=release buntos.wait=3
 modprobe.blacklist=mt7921soc,mtk_connsys,btmtkbeif,panthor,mt6375,mt6375_charger,tcpci_mt6375,mediatek_drm,mtk_mmsys,phy_mtk_mipi_dsi_drv,panel_novatek_nt36532,snd_soc_mt6897_afe,mt6897_mt6368,snd_soc_mt6368,snd_soc_aw88395,mtk_smi,mtk_iommu,mtk_dvfsrc,mt6897_vcp,mt6897_vdec,mt6897_seninf,mt6897_camsv
 panic=30
 clk_ignore_unused pd_ignore_unused regulator_ignore_unused arm64.nomte

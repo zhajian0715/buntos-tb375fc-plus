@@ -1,2 +1,2 @@
-# Use Wayland + zwp_text_input_v3 automatically on buntOS GUI while keeping --headless working cleanly.
-export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ozone-platform-hint=auto --enable-wayland-ime --wayland-text-input-version=3 --enable-features=WaylandTextInputV3"
+# Use Wayland + zwp_text_input_v3 + MT6897 VA-API VP9 hardware decode automatically on buntOS GUI while keeping --headless clean.
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ozone-platform-hint=auto --enable-wayland-ime --wayland-text-input-version=3 --enable-features=WaylandTextInputV3,AcceleratedVideoDecodeLinuxGL,VaapiVideoDecoder"

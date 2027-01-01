@@ -1,0 +1,2 @@
+# Keep UFS link in low-power HIBERN8 (rpm_lvl=1) without triggering unsupported MT6319 vufs_vccq mode switches (rpm_lvl=3).
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="112b0000.ufshci", ATTR{rpm_lvl}="1"
