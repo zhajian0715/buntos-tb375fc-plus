@@ -146,26 +146,43 @@ fn run(events: LoopSender<Event>, requests: mpsc::Receiver<Request>) {
                     continue;
                 };
                 if !dark {
-                    if let Some((name, level)) = darkened.take() {
-                        set_brightness(&connection, session, &name, level);
+                    if let Some((name, level)) = darkened.as_ref()
+                        && set_brightness(&connection, session, name, *level)
+                    {
+                        darkened = None;
                     }
-                } else if darkened.is_none()
-                    && let Some((name, level)) = backlight()
-                    && set_brightness(&connection, session, &name, 0)
-                {
-                    darkened = Some((name, level));
+                } else {
+                    // Reconcile pending restoration state if a prior resume write failed
+                    // and the backlight has since been restored manually.
+                    if darkened.is_some()
+                        && let Some((_, current)) = backlight()
+                        && current > 0
+                    {
+                        darkened = None;
+                    }
+                    if darkened.is_none()
+                        && let Some((name, level)) = backlight()
+                        && set_brightness(&connection, session, &name, 0)
+                    {
+                        darkened = Some((name, level));
+                    }
                 }
             }
         }
     }
 }
 
-/// 첫 백라이트의 이름과 밝기
+/// 내장 백라이트의 이름과 밝기 (결정적 선택: "backlight" 우선, 그 외 사전순 첫 장치)
 fn backlight() -> Option<(String, u32)> {
-    let device = std::fs::read_dir("/sys/class/backlight")
+    let mut entries: Vec<_> = std::fs::read_dir("/sys/class/backlight")
         .ok()?
         .flatten()
-        .next()?;
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    let device = entries
+        .iter()
+        .find(|entry| entry.file_name() == "backlight")
+        .or_else(|| entries.first())?;
     let level = std::fs::read_to_string(device.path().join("brightness")).ok()?;
     Some((
         device.file_name().into_string().ok()?,

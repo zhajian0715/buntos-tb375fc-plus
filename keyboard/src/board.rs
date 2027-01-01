@@ -92,6 +92,11 @@ impl Board {
         layout::rows(self.script, self.page, self.shift, globe)
     }
 
+    /// 분체(Split) 모드에서 보일 네 줄
+    pub fn split_rows(&self, globe: bool) -> [Vec<Slot>; 4] {
+        layout::split_rows(self.script, self.page, self.shift, globe)
+    }
+
     /// 입력 소스가 바뀌었다. 바뀌었으면 true
     pub fn set_script(&mut self, script: Script) -> bool {
         std::mem::replace(&mut self.script, script) != script

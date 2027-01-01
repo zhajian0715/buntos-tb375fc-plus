@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::input::KeyState,
     backend::renderer::utils::with_renderer_surface_state,
-    desktop::layer_map_for_output,
+    desktop::{LayerSurface, layer_map_for_output},
     input::keyboard::{FilterResult, Keycode, Keysym, xkb},
     output::Output,
     reexports::{
@@ -56,6 +56,8 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, get_parent, with_states},
+        selection::SelectionSource,
+        shell::wlr_layer::Layer,
         text_input::TextInputSeat,
     },
 };
@@ -94,7 +96,7 @@ mod protocol {
 /// 셸의 화면 키보드 레이어 이름 (shell/src/osk.rs, agent/src/atspi.rs의 KEYBOARD_WINDOW)
 pub const KEYBOARD_NAMESPACE: &str = "bunt-osk";
 /// bunt_osk_v1의 판
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// evdev 키 코드 + 8 (xkb 키 코드)의 범위 (agent.rs와 같다)
 const KEYCODES: std::ops::RangeInclusive<u32> = 8..=255;
 /// 손가락이나 포인터가 이보다 덜 움직였으면 누르기다. 더 움직였으면 끌기나 스크롤이다 (touch.rs의 SLOP과 같은 값)
@@ -285,6 +287,96 @@ fn is_secret(hint: WEnum<ContentHint>, purpose: WEnum<ContentPurpose>) -> bool {
     ) || matches!(hint, WEnum::Value(hint) if hint.contains(ContentHint::HiddenText))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickPasteContentSafety {
+    /// 암호·PIN·터미널·HiddenText·SensitiveData 또는 알 수 없는 값
+    Unsafe,
+    /// ContentPurpose::Normal (신뢰할 수 있는 네이티브 비브라우저 앱 allowlist에서만 허용; 미등록 앱·브라우저·WebView는 fail-closed 거부)
+    Normal,
+    /// Url·Email·Number·Name 등 명시적 비암호 특수 목적
+    ExplicitNonNormal,
+}
+
+/// ContentPurpose::Normal(0, 0)을 암호 칸이 아닌 일반 글 칸으로 신뢰할 수 있는 검토된 네이티브 비브라우저 앱 allowlist (fail-closed).
+/// 와일드카드·접두사 허용 없이 명시적으로 검토된 app_id만 허용하며, 미등록 앱·브라우저·WebView는 명시적 비암호 특수 목적(Email/Url 등)을 알리지 않으면 거부한다.
+fn is_known_safe_normal_client(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const SAFE_NATIVE: &[&str] = &[
+        "org.buntos.notes",
+        "org.buntos.files",
+        "org.buntos.settings",
+        "org.buntos.calculator",
+        "org.buntos.calendar",
+        "org.buntos.contacts",
+        "org.gnome.texteditor",
+        "org.gnome.gedit",
+        "org.gnome.nautilus",
+        "org.gnome.notes",
+        "org.gnome.calculator",
+        "org.gnome.calendar",
+        "org.gnome.contacts",
+        "org.gnome.clocks",
+        "org.gnome.weather",
+        "org.gnome.maps",
+        "org.gnome.music",
+        "mousepad",
+        "leafpad",
+        "featherpad",
+        "kate",
+        "kwrite",
+        "libreoffice-writer",
+        "libreoffice-calc",
+        "libreoffice-impress",
+    ];
+    SAFE_NATIVE.contains(&lower.as_str())
+}
+
+/// 빠른 붙여넣기 칩을 허용할 수 있는 명시적 안전 content_type 분류 (fail-closed).
+fn classify_quick_paste_content_type(
+    hint: WEnum<ContentHint>,
+    purpose: WEnum<ContentPurpose>,
+) -> QuickPasteContentSafety {
+    let WEnum::Value(hint) = hint else {
+        return QuickPasteContentSafety::Unsafe;
+    };
+    let WEnum::Value(purpose) = purpose else {
+        return QuickPasteContentSafety::Unsafe;
+    };
+    if hint.contains(ContentHint::HiddenText) || hint.contains(ContentHint::SensitiveData) {
+        return QuickPasteContentSafety::Unsafe;
+    }
+    match purpose {
+        ContentPurpose::Normal => QuickPasteContentSafety::Normal,
+        ContentPurpose::Alpha
+        | ContentPurpose::Digits
+        | ContentPurpose::Number
+        | ContentPurpose::Phone
+        | ContentPurpose::Url
+        | ContentPurpose::Email
+        | ContentPurpose::Name
+        | ContentPurpose::Date
+        | ContentPurpose::Time
+        | ContentPurpose::Datetime => QuickPasteContentSafety::ExplicitNonNormal,
+        _ => QuickPasteContentSafety::Unsafe,
+    }
+}
+
+#[cfg(test)]
+fn is_safe_quick_paste_for_client(
+    hint: WEnum<ContentHint>,
+    purpose: WEnum<ContentPurpose>,
+    app_id: &str,
+) -> bool {
+    match classify_quick_paste_content_type(hint, purpose) {
+        QuickPasteContentSafety::Unsafe => false,
+        QuickPasteContentSafety::Normal => is_known_safe_normal_client(app_id),
+        QuickPasteContentSafety::ExplicitNonNormal => true,
+    }
+}
+
 impl OskKey {
     /// 칠 수 없다고 알릴 때의 글자
     fn character(self) -> char {
@@ -311,6 +403,58 @@ enum KeysRefused {
     NotOffered(EditCommand),
 }
 
+/// 화면 키보드 표시 형태 (bunt_osk_v1 v3)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OskMode {
+    /// 화면 아래에 붙여 창 자리를 줄인다
+    #[default]
+    Docked,
+    /// 화면 위에 떠 다니며 창 자리를 줄이지 않는다
+    Floating,
+    /// 좌우로 갈라져 떠 다니며 창 자리를 줄이지 않는다
+    Split,
+}
+
+impl OskMode {
+    fn from_protocol(mode: WEnum<bunt_osk_v1::Mode>) -> Option<Self> {
+        match mode {
+            WEnum::Value(bunt_osk_v1::Mode::Docked) => Some(Self::Docked),
+            WEnum::Value(bunt_osk_v1::Mode::Floating) => Some(Self::Floating),
+            WEnum::Value(bunt_osk_v1::Mode::Split) => Some(Self::Split),
+            WEnum::Unknown(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OskPresentation {
+    mode: OskMode,
+    blur: bool,
+}
+
+impl Default for OskPresentation {
+    fn default() -> Self {
+        Self {
+            mode: OskMode::Docked,
+            blur: true,
+        }
+    }
+}
+
+fn docked_keyboard_top(mode: OskMode, visible_top: Option<i32>) -> Option<i32> {
+    match mode {
+        OskMode::Docked => visible_top,
+        OskMode::Floating | OskMode::Split => None,
+    }
+}
+
+/// 현재 활성 클립보드 선택이 셸의 빠른 붙여넣기 제안인지 소유자 PID·실제 SelectionSource 객체·토큰으로 묶어 추적한다
+struct QuickPasteSelection {
+    token: u32,
+    source: SelectionSource,
+    pid: i32,
+}
+
 /// 화면 키보드 프로토콜의 상태 (BuntState의 osk)
 pub struct OskState {
     /// watch_text_input을 보낸 셸의 객체. 글 입력 상태를 이 객체에만 보낸다
@@ -324,14 +468,29 @@ pub struct OskState {
     terminal: Option<ObjectId>,
     /// 암호 칸이라고 알린 글 입력 객체 (set_content_type, [`is_secret`])
     secret: Option<ObjectId>,
+    /// 명시적 안전 content_type을 알린 글 입력 객체와 안전 등급 (빠른 붙여넣기 칩 fail-closed 판정용)
+    content_type_safe: Option<(ObjectId, QuickPasteContentSafety)>,
     /// 마지막으로 알린 단축 줄의 명령
     commands: EditCommands,
+    /// 마지막으로 알린 입력기 preedit 조합 상태
+    published_preedit: bool,
+    /// 마지막으로 알린 빠른 붙여넣기 칩 허용 상태와 포커스 세대 번호
+    published_quick_paste: (bool, u32),
+    /// 현재 활성 글 입력 대상의 단조 증가 세대 번호 (포커스·활성·content_type·잠금 변경 시 증가)
+    focus_generation: u32,
+    /// 마지막으로 관측한 (활성 text_input ID, 포커스 표면 ID)
+    last_focus_identity: Option<(ObjectId, Option<ObjectId>)>,
+    /// 현재 활성 클립보드 선택의 빠른 붙여넣기 소유 정보 (토큰·실제 SelectionSource·소유자 PID)
+    quick_paste_selection: Option<QuickPasteSelection>,
     /// 마지막으로 알린 글 커서 사각형 (표면 루트와 전역 논리 좌표)
     last_cursor: Option<(WlSurface, Rectangle<i32, Logical>)>,
     /// 조용한 재터치 타이머 세대 번호 (새 입력·취소·Enable·Disable이 오면 무효화)
     quiet_tap_turn: u64,
     /// 화면 키보드가 마지막으로 보였던 시각. 키보드가 막 내려가는 350ms 동안 아래 가장자리 Dock 스와이프 오동작을 막는다
     last_shown_at: std::cell::Cell<Option<Instant>>,
+    /// 셸이 알린 화면 키보드 표시 형태와 블러 여부 (연결이 끊기면 기본값으로 돌아간다)
+    presentation: OskPresentation,
+    presentation_owner: Option<BuntOskV1>,
 }
 
 impl OskState {
@@ -345,11 +504,47 @@ impl OskState {
             pressed: None,
             terminal: None,
             secret: None,
+            content_type_safe: None,
             commands: EditCommands::ALL,
+            published_preedit: false,
+            published_quick_paste: (false, 0),
+            focus_generation: 1,
+            last_focus_identity: None,
+            quick_paste_selection: None,
             last_cursor: None,
             quiet_tap_turn: 0,
             last_shown_at: std::cell::Cell::new(None),
+            presentation: OskPresentation::default(),
+            presentation_owner: None,
         }
+    }
+
+    pub(crate) fn mode(&self) -> OskMode {
+        self.presentation.mode
+    }
+
+    pub(crate) fn blur_enabled(&self) -> bool {
+        self.presentation.blur
+    }
+
+    pub(crate) fn set_quick_paste_selection(
+        &mut self,
+        selection: Option<(u32, SelectionSource, i32)>,
+    ) {
+        self.quick_paste_selection = selection.map(|(token, source, pid)| QuickPasteSelection {
+            token,
+            source,
+            pid,
+        });
+    }
+
+    pub(crate) fn clear_quick_paste_selection(&mut self) {
+        self.quick_paste_selection = None;
+    }
+
+    fn bump_focus_generation(&mut self) {
+        let next = self.focus_generation.wrapping_add(1);
+        self.focus_generation = if next == 0 { 1 } else { next };
     }
 
     /// 글 입력 객체가 내용의 종류를 알렸다 (ime.rs)
@@ -371,6 +566,26 @@ impl OskState {
             matches!(purpose, WEnum::Value(ContentPurpose::Terminal)),
         );
         remember(&mut self.secret, is_secret(hint, purpose));
+        let safety = classify_quick_paste_content_type(hint, purpose);
+        let next_safe = match safety {
+            QuickPasteContentSafety::Unsafe => None,
+            QuickPasteContentSafety::Normal | QuickPasteContentSafety::ExplicitNonNormal => {
+                Some((text_input.id(), safety))
+            }
+        };
+        if next_safe.is_some() {
+            if self.content_type_safe != next_safe {
+                self.content_type_safe = next_safe;
+                self.bump_focus_generation();
+            }
+        } else if self
+            .content_type_safe
+            .as_ref()
+            .is_some_and(|(id, _)| *id == text_input.id())
+        {
+            self.content_type_safe = None;
+            self.bump_focus_generation();
+        }
     }
 }
 
@@ -702,9 +917,16 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
             }
             bunt_osk_v1::Request::WatchTextInput => {
                 if !state.osk.watchers.contains(resource) {
-                    // 지금 상태를 바로 알린다. 이벤트 루프가 돌 때마다 정하므로 마지막으로 정한 값이 지금 값이다
-                    resource.text_input(u32::from(state.osk.published));
+                    // 지금 상태를 바로 알린다. edit_commands·preedit·quick_paste_eligible을 먼저 보내어
+                    // text_input 처리 시 최신 정책을 보장한다
                     send_commands(resource, state.osk.commands);
+                    send_preedit(resource, state.osk.published_preedit);
+                    send_quick_paste_eligible(
+                        resource,
+                        state.osk.published_quick_paste.0,
+                        state.osk.published_quick_paste.1,
+                    );
+                    resource.text_input(u32::from(state.osk.published));
                     state.osk.watchers.push(resource.clone());
                 }
             }
@@ -716,6 +938,45 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                     tracing::debug!("on-screen keyboard: dropped a candidate that is gone");
                 }
             }
+            bunt_osk_v1::Request::SetPresentation { mode, blur } => {
+                let Some(mode) = OskMode::from_protocol(mode) else {
+                    tracing::warn!("on-screen keyboard: unknown presentation mode {mode:?}");
+                    return;
+                };
+                let next = OskPresentation {
+                    mode,
+                    blur: blur != 0,
+                };
+                state.osk.presentation_owner = Some(resource.clone());
+                if state.osk.presentation != next {
+                    state.osk.presentation = next;
+                    state.watch_window_areas();
+                    state.queue_redraw_all();
+                }
+            }
+            bunt_osk_v1::Request::QuickPaste {
+                generation,
+                selection_token,
+            } => {
+                // 특권 셸은 socketpair(WAYLAND_SOCKET)로 붙으므로 SO_PEERCRED가 컴포지터 PID를 가리킨다.
+                // state.rs의 ClientState.spawned_pid를 우선 사용해 실제 셸 PID와 클립보드 선택 소유자 PID를 일치시킨다.
+                let requester_pid = resource.client().and_then(|c| {
+                    c.get_data::<ClientState>()
+                        .map(|data| data.spawned_pid.load(std::sync::atomic::Ordering::Acquire))
+                        .filter(|&pid| pid != 0)
+                        .and_then(|pid| i32::try_from(pid).ok())
+                        .or_else(|| {
+                            c.get_credentials(&state.display_handle)
+                                .ok()
+                                .map(|cred| cred.pid)
+                        })
+                });
+                if let Err(refused) =
+                    state.on_screen_quick_paste(generation, selection_token, requester_pid)
+                {
+                    tracing::debug!("on-screen keyboard: dropped quick_paste: {refused:?}");
+                }
+            }
             bunt_osk_v1::Request::Destroy => {}
         }
     }
@@ -723,6 +984,15 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
     fn destroyed(state: &mut Self, _client: ClientId, resource: &BuntOskV1, _data: &()) {
         state.osk.watchers.retain(|watcher| watcher != resource);
         state.candidates.forget(resource);
+        if state.osk.presentation_owner.as_ref() == Some(resource) {
+            state.osk.presentation_owner = None;
+            let default = OskPresentation::default();
+            if state.osk.presentation != default {
+                state.osk.presentation = default;
+                state.watch_window_areas();
+                state.queue_redraw_all();
+            }
+        }
     }
 }
 
@@ -732,6 +1002,18 @@ fn send_commands(watcher: &BuntOskV1, commands: EditCommands) {
         u32::from(commands.copy),
         u32::from(commands.paste),
     );
+}
+
+fn send_preedit(watcher: &BuntOskV1, active: bool) {
+    if watcher.version() >= bunt_osk_v1::EVT_PREEDIT_SINCE {
+        watcher.preedit(u32::from(active));
+    }
+}
+
+fn send_quick_paste_eligible(watcher: &BuntOskV1, eligible: bool, generation: u32) {
+    if watcher.version() >= bunt_osk_v1::EVT_QUICK_PASTE_ELIGIBLE_SINCE {
+        watcher.quick_paste_eligible(u32::from(eligible), if eligible { generation } else { 0 });
+    }
 }
 
 /// 같은 표면이거나 부표면까지 같은 뿌리인지. 앱은 창의 내용을 부표면에 그리기도 한다(Firefox). 팝업은 다른 표면이다
@@ -858,6 +1140,47 @@ impl BuntState {
             .tapped(to_app, std::time::Instant::now());
     }
 
+    /// 빠른 붙여넣기 칩 실행: 실행 시점에 포커스 세대·활성 클립보드 선택 소유자(PID 및 alive SelectionSource)·
+    /// 선택 토큰·잠금·암호/터미널·content_type·preedit을 모두 다시 검증한다.
+    /// 대상 칸이 바뀌었거나 다른 클라이언트·컴포지터(스크린샷 등)가 클립보드를 덮어썼으면 조용히 거부한다
+    fn on_screen_quick_paste(
+        &mut self,
+        generation: u32,
+        selection_token: u32,
+        requester_pid: Option<i32>,
+    ) -> Result<(), KeysRefused> {
+        if self.session_lock.is_locked() {
+            return Err(KeysRefused::Locked);
+        }
+        let current_focus = self.current_focus_identity();
+        if current_focus != self.osk.last_focus_identity {
+            self.osk.last_focus_identity = current_focus;
+            self.osk.bump_focus_generation();
+        }
+        let selection_valid = requester_pid.is_some_and(|req_pid| {
+            self.osk.quick_paste_selection.as_ref().is_some_and(|sel| {
+                sel.token == selection_token && sel.pid == req_pid && sel.source.alive()
+            })
+        });
+        if generation == 0
+            || generation != self.osk.focus_generation
+            || selection_token == 0
+            || !selection_valid
+            || !self.quick_paste_eligible()
+        {
+            return Err(KeysRefused::NotOffered(EditCommand::Paste));
+        }
+        self.on_screen_command(EditCommand::Paste)
+    }
+
+    fn current_focus_identity(&self) -> Option<(ObjectId, Option<ObjectId>)> {
+        let mut ti_id = None;
+        self.seat
+            .text_input()
+            .with_active_text_input(|text_input, _| ti_id = Some(text_input.id()));
+        ti_id.map(|id| (id, self.keyboard_focus().map(|s| s.id())))
+    }
+
     /// 지금 켜진 글 입력이 암호 칸이라고 알렸는지
     fn secret_field(&self) -> bool {
         let Some(secret) = &self.osk.secret else {
@@ -870,6 +1193,37 @@ impl BuntState {
         found
     }
 
+    /// 지금 켜진 글 입력이 명시적 안전 content_type을 알렸는지 (모호한 브라우저 Normal 칸은 거부)
+    fn safe_content_type_field(&self) -> bool {
+        let Some((safe_id, safety)) = &self.osk.content_type_safe else {
+            return false;
+        };
+        let mut found = false;
+        self.seat
+            .text_input()
+            .with_active_text_input(|text_input, _| found = text_input.id() == *safe_id);
+        if !found {
+            return false;
+        }
+        match safety {
+            QuickPasteContentSafety::Unsafe => false,
+            QuickPasteContentSafety::ExplicitNonNormal => true,
+            QuickPasteContentSafety::Normal => self.keyboard_focus().is_some_and(|surface| {
+                is_known_safe_normal_client(&self.focus_info(&surface).app_id)
+            }),
+        }
+    }
+
+    /// 현재 포커스된 글 칸이 빠른 붙여넣기 칩을 허용하는지 (fail-closed)
+    fn quick_paste_eligible(&self) -> bool {
+        !self.session_lock.is_locked()
+            && self.text_input_active()
+            && !self.secret_field()
+            && !self.key_place().terminal
+            && self.safe_content_type_field()
+            && !self.preedit.is_active()
+    }
+
     /// 이벤트 루프가 한 바퀴 돌 때마다 부른다(udev.rs, 클라이언트에 보내기 전): 글 입력 상태나 단축 줄에 내놓을 명령이
     /// 바뀌었거나 사람이 칸을 눌렀으면 셸에 알린다. 잠긴 동안에는 끈 것으로 알린다. 잠금 화면의 암호 칸에 셸의 키보드를 띄우지
     /// 않는다
@@ -880,14 +1234,8 @@ impl BuntState {
         if !active {
             self.osk.last_cursor = None;
         }
-        if active != self.osk.published {
-            self.osk.published = active;
-            tracing::debug!("text input {}", if active { "on" } else { "off" });
-            for watcher in &self.osk.watchers {
-                watcher.text_input(u32::from(active));
-            }
-        }
-        // 글 입력이 꺼진 동안에는 그대로 둔다: 칸을 옮기는 동안 단추가 깜빡이지 않는다
+        // 글 입력이 켜질 때 edit_commands를 text_input보다 먼저 보내어 셸이 암호 칸·터미널 여부를
+        // 이전 값으로 오판하는 1-이벤트 창을 없앤다. 글 입력이 꺼진 동안에는 그대로 둔다
         if active {
             let commands = offered(self.secret_field(), self.key_place());
             if commands != self.osk.commands {
@@ -896,6 +1244,44 @@ impl BuntState {
                 for watcher in &self.osk.watchers {
                     send_commands(watcher, commands);
                 }
+            }
+        }
+        let preedit = active && self.preedit.is_active();
+        if preedit != self.osk.published_preedit {
+            self.osk.published_preedit = preedit;
+            for watcher in &self.osk.watchers {
+                send_preedit(watcher, preedit);
+            }
+        }
+        let current_focus = if active {
+            self.current_focus_identity()
+        } else {
+            None
+        };
+        if current_focus != self.osk.last_focus_identity {
+            self.osk.last_focus_identity = current_focus;
+            self.osk.bump_focus_generation();
+        }
+        let quick_paste = self.quick_paste_eligible();
+        let quick_paste_state = (
+            quick_paste,
+            if quick_paste {
+                self.osk.focus_generation
+            } else {
+                0
+            },
+        );
+        if quick_paste_state != self.osk.published_quick_paste {
+            self.osk.published_quick_paste = quick_paste_state;
+            for watcher in &self.osk.watchers {
+                send_quick_paste_eligible(watcher, quick_paste_state.0, quick_paste_state.1);
+            }
+        }
+        if active != self.osk.published {
+            self.osk.published = active;
+            tracing::debug!("text input {}", if active { "on" } else { "off" });
+            for watcher in &self.osk.watchers {
+                watcher.text_input(u32::from(active));
             }
         }
         if std::mem::take(&mut self.osk.tap.tapped) && active && !self.cross_screen.is_active() {
@@ -1035,10 +1421,22 @@ impl BuntState {
     /// 포커스를 가진 앱이 글 입력을 켜는 요청(enable)을 보냈다 (ime.rs)
     pub(crate) fn enable_requested(&mut self, text_input: &ZwpTextInputV3) {
         self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
-        // enable은 앞의 상태를 지운다(text-input-v3). 앱이 내용의 종류를 다시 알리지 않으면 보통 칸이다
+        // enable은 앞의 상태를 지운다(text-input-v3). 앱이 내용의 종류를 다시 알리지 않으면 미분류(fail-closed)다
         if self.osk.secret.as_ref() == Some(&text_input.id()) {
             self.osk.secret = None;
         }
+        if self.osk.terminal.as_ref() == Some(&text_input.id()) {
+            self.osk.terminal = None;
+        }
+        if self
+            .osk
+            .content_type_safe
+            .as_ref()
+            .is_some_and(|(id, _)| *id == text_input.id())
+        {
+            self.osk.content_type_safe = None;
+        }
+        self.osk.bump_focus_generation();
         self.osk.tap.enable_in_cycle = true;
         let handle = self.seat.text_input();
         let mut again = false;
@@ -1095,9 +1493,9 @@ impl BuntState {
         }
     }
 
-    /// 화면 키보드가 보이면 그 키가 놓인 영역의 위쪽 끝 (전역 y). 미끄러져 나오는 동안은 보이는 만큼이다.
-    /// 레이어 맵을 잠그므로 맵을 잠근 채 부르지 않는다
-    pub(crate) fn keyboard_top(&self, output: &Output) -> Option<i32> {
+    /// 화면 키보드가 보이면 그 입력 영역의 위쪽 끝 (전역 y). 표시 형태(Docked/Floating/Split)와 무관하게
+    /// 키보드가 실제로 떠 있는지 확인할 때도 쓴다. 레이어 맵을 잠그므로 맵을 잠근 채 부르지 않는다
+    fn keyboard_visible_top(&self, output: &Output) -> Option<i32> {
         let output_geo = self.space.output_geometry(output)?;
         let map = layer_map_for_output(output);
         let layer = map
@@ -1118,13 +1516,28 @@ impl BuntState {
         Some(output_geo.loc.y + geo.loc.y + top.clamp(0, geo.size.h))
     }
 
+    /// 화면 키보드가 도킹(Docked) 상태로 보이면 그 입력 영역의 위쪽 끝 (전역 y). 부동·분할 상태에서는 창 자리를
+    /// 줄이지 않도록 None을 돌려준다
+    pub(crate) fn keyboard_top(&self, output: &Output) -> Option<i32> {
+        docked_keyboard_top(self.osk.mode(), self.keyboard_visible_top(output))
+    }
+
     pub(crate) fn keyboard_active_or_cooling(&self, output: &Output) -> bool {
-        self.keyboard_top(output).is_some()
+        self.keyboard_visible_top(output).is_some()
             || self
                 .osk
                 .last_shown_at
                 .get()
                 .is_some_and(|at| at.elapsed() <= Duration::from_millis(350))
+    }
+
+    /// 이 출력의 Overlay 대역에 떠 있는 최상위 특권 화면 키보드 레이어 표면 (렌더 Z-order 승격용, upper_layer_under와 1:1)
+    pub(crate) fn keyboard_layer(&self, output: &Output) -> Option<LayerSurface> {
+        let map = layer_map_for_output(output);
+        map.layers_on(Layer::Overlay)
+            .rev()
+            .find(|layer| self.is_keyboard(layer.namespace(), layer.wl_surface()))
+            .cloned()
     }
 
     /// 그 점에서 포인터가 화면 키보드에 가는지. 에이전트의 화면 좌표 누르기를 거절할 때 쓴다 (agent.rs)
@@ -1142,7 +1555,7 @@ impl BuntState {
 
     /// 컴포지터가 띄운 셸이 그린, 보이는 화면 키보드 레이어인지. 다른 프로그램이 같은 이름의 레이어를 내도
     /// 창 자리를 줄이지 못한다
-    fn is_keyboard(&self, namespace: &str, surface: &WlSurface) -> bool {
+    pub(crate) fn is_keyboard(&self, namespace: &str, surface: &WlSurface) -> bool {
         if namespace != KEYBOARD_NAMESPACE {
             return false;
         }
@@ -1522,6 +1935,89 @@ mod tests {
         assert!(!is_secret(none, WEnum::Value(ContentPurpose::Email)));
         // 이 컴포지터가 모르는 값은 알리지 않은 것과 같다
         assert!(!is_secret(WEnum::Unknown(0x1000_0000), WEnum::Unknown(99)));
+    }
+
+    #[test]
+    fn safe_quick_paste_requires_explicit_non_secret_non_terminal_content_type() {
+        let none = WEnum::Value(ContentHint::None);
+        // 네이티브 일반 앱의 Normal 칸은 허용
+        assert!(is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
+        ));
+        // 미등록 커스텀 앱·미검토 org.buntos 앱·임베디드 WebView·브라우저의 모호한 Normal(0,0) 칸은 fail-closed 거부
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.UnreviewedApp"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "firefox"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "org.mozilla.firefox"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "com.example.CustomWebView"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            ""
+        ));
+        // 명시적 비암호 특수 목적(Email/Url)은 브라우저에서도 허용
+        assert!(is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Email),
+            "firefox"
+        ));
+        assert!(is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Url),
+            "firefox"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Password),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Pin),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Terminal),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            WEnum::Value(ContentHint::HiddenText),
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            WEnum::Value(ContentHint::SensitiveData),
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            WEnum::Unknown(0x1000_0000),
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Unknown(99),
+            "org.buntos.Notes"
+        ));
     }
 
     /// 화면 키보드 프로토콜은 컴포지터가 셸로 띄운 클라이언트만 쓴다. 앱(컴포지터가 띄우지 않았다), 입력기, 잠금
@@ -1932,5 +2428,29 @@ mod tests {
         }
         assert!(!trusts_fast_enable("org.gnome.Software"));
         assert!(!trusts_fast_enable("org.buntos.Settings"));
+    }
+
+    #[test]
+    fn presentation_defaults_and_docked_inset_decoupling() {
+        let default = OskPresentation::default();
+        assert_eq!(default.mode, OskMode::Docked);
+        assert!(default.blur);
+        assert_eq!(
+            OskMode::from_protocol(WEnum::Value(bunt_osk_v1::Mode::Docked)),
+            Some(OskMode::Docked)
+        );
+        assert_eq!(
+            OskMode::from_protocol(WEnum::Value(bunt_osk_v1::Mode::Floating)),
+            Some(OskMode::Floating)
+        );
+        assert_eq!(
+            OskMode::from_protocol(WEnum::Value(bunt_osk_v1::Mode::Split)),
+            Some(OskMode::Split)
+        );
+        assert_eq!(OskMode::from_protocol(WEnum::Unknown(99)), None);
+        assert_eq!(docked_keyboard_top(OskMode::Docked, Some(516)), Some(516));
+        assert_eq!(docked_keyboard_top(OskMode::Docked, None), None);
+        assert_eq!(docked_keyboard_top(OskMode::Floating, Some(516)), None);
+        assert_eq!(docked_keyboard_top(OskMode::Split, Some(516)), None);
     }
 }

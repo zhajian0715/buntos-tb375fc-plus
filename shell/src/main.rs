@@ -167,8 +167,9 @@ fn main() -> glib::ExitCode {
         // 새 업데이트가 있으면 알린다
         updates::start(&tr);
         let input_sources = InputSources::start();
-        // 화면 키보드는 메뉴 막대의 입력 소스를 따른다. 컴포지터가 셸로 띄우지 않았으면 없다
-        let keyboard = osk::Osk::start(app, &input_sources);
+        let clipboard_history = clipboard::ClipboardHistory::start();
+        // 화면 키보드는 메뉴 막대의 입력 소스와 클립보드 기록(비암호 칸 빠른 붙여넣기)을 따른다. 컴포지터가 셸로 띄우지 않았으면 없다
+        let keyboard = osk::Osk::start(app, &input_sources, &clipboard_history);
         // 로고 메뉴의 강제 종료…, 잠자기, 화면 잠금, 로그아웃… 동작. 메뉴 막대보다 먼저 단다
         let session = session::Session::new(app, &tr);
         let menubar = menubar::build(
@@ -190,7 +191,6 @@ fn main() -> glib::ExitCode {
             &input_sources,
             keyboard.as_ref(),
         );
-        let clipboard_history = clipboard::ClipboardHistory::start();
         let launcher = Launcher::new(app, &tr, toplevels.as_ref(), &clipboard_history);
         let dock = dock::build(app, &config, &tr, toplevels.as_ref(), &launcher);
         // 데스크탑 항목 창은 메뉴 막대와 Dock 다음에 띄운다. 컴포지터(smithay)가 레이어를 띄운 차례로 놓아,

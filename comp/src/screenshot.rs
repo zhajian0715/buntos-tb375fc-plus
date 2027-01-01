@@ -879,6 +879,7 @@ impl BuntState {
             return;
         };
         if clipboard {
+            self.osk.clear_quick_paste_selection();
             set_data_device_selection(
                 &self.display_handle,
                 &self.seat,

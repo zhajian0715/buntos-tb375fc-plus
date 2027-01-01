@@ -3169,6 +3169,11 @@ impl BuntState {
             Some(surface) => self.bar_places(&surface.output),
             None => Vec::new(),
         };
+        let keyboard_layer = self
+            .backend
+            .outputs
+            .get(&crtc)
+            .and_then(|surface| self.keyboard_layer(&surface.output));
         // AI 대상 강조 (agent_target.rs): 창의 지금 자리를 따르고, 그 창의 쌓인 자리에 그린다. 잠긴 동안에는 그리지 않는다
         let agent_target = if self.session_lock.is_locked() {
             None
@@ -3386,6 +3391,9 @@ impl BuntState {
             Ok(_) if locked => {}
             Ok(mut space_elements) => {
                 render::place_bars(renderer, &mut space_elements, &bar_places, scale);
+                if let Some(layer) = keyboard_layer.as_ref() {
+                    render::promote_layer(&mut space_elements, layer);
+                }
                 // 최소화 칸에서 나오는 창은 효과가 그리는 동안 공간에서 빼 둔다
                 self.minimize_effects.hide_restoring(&mut space_elements);
                 elements.extend(space_elements.into_iter().map(OutputRenderElements::Space))

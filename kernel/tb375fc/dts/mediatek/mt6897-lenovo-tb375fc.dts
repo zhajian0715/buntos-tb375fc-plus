@@ -184,7 +184,7 @@
 				     2321 2394 2469 2546 2623 2703 2784 2867 2951 3037
 				     3125 3214 3305 3397 3492 3588 3686 3785 3887 3990
 				     4095>;
-		default-brightness-level = <75>;
+		default-brightness-level = <38>;
 		status = "disabled";
 	};
 

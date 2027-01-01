@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Boot/greeter brightness continuity helper for TB375FC.
+
+Runs once before greetd.service (after systemd-backlight@backlight:backlight.service):
+1. Lowers live tb375fc_scp poll_ms to 500 ms if the module parameter is writable.
+2. Samples tb375fc-als briefly (up to 1.5 s) to compute an ambient-appropriate greeter brightness
+   using the same curve as auto-brightness, or clamps excessive factory-default boot brightness
+   (> 45%) down to 38% so the login screen is never blindingly bright.
+"""
+
+import glob
+import math
+import os
+import time
+
+FLOOR = 0.05
+CEIL = 0.90
+LOG_TOP = math.log10(3001)
+FALLBACK_MAX_FRAC = 0.45
+FALLBACK_DEFAULT_FRAC = 0.38
+POLL_MS_PARAM = "/sys/module/tb375fc_scp/parameters/poll_ms"
+
+
+
+def _read_text(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+def select_backlight(backlight_root="/sys/class/backlight"):
+    devs = sorted(glob.glob(os.path.join(backlight_root, "*")))
+    if not devs:
+        return None
+    preferred = os.path.join(backlight_root, "backlight")
+    dev = preferred if preferred in devs else devs[0]
+    try:
+        mx = int(_read_text(os.path.join(dev, "max_brightness")))
+        cur = int(_read_text(os.path.join(dev, "brightness")))
+    except (OSError, ValueError):
+        return None
+    if mx <= 0:
+        return None
+    return dev, cur, mx
+
+
+def find_sensor(iio_root="/sys/bus/iio/devices"):
+    for name in sorted(glob.glob(os.path.join(iio_root, "*", "name"))):
+        try:
+            if _read_text(name) == "tb375fc-als":
+                return os.path.dirname(name)
+        except OSError:
+            continue
+    return None
+
+
+def sample_lux_median(als_dir, samples=3, interval=0.35):
+    vals = []
+    scale = 1.0
+    try:
+        scale = float(_read_text(os.path.join(als_dir, "in_illuminance_scale")))
+    except (OSError, ValueError):
+        pass
+    for i in range(samples):
+        try:
+            raw = float(_read_text(os.path.join(als_dir, "in_illuminance_raw")))
+            if raw >= 0:
+                vals.append(raw * scale)
+        except (OSError, ValueError):
+            pass
+        if i + 1 < samples:
+            time.sleep(interval)
+    if not vals:
+        return None
+    vals.sort()
+    return vals[len(vals) // 2]
+
+
+def compute_greeter_target(cur, mx, lux=None):
+    """Compute target greeter brightness in [1, mx]."""
+    if mx <= 0:
+        return 1
+    if lux is not None:
+        level = math.log10(max(lux, 0.0) + 1.0)
+        frac = min(1.0, max(0.0, level / LOG_TOP))
+        als_target = max(1, min(mx, round((FLOOR + frac * (CEIL - FLOOR)) * mx)))
+        # Keep boot comfortable: never jump brighter than saved brightness unless saved was dark/off.
+        if cur <= 0:
+            return als_target
+        return max(1, min(cur, als_target)) if cur > als_target else min(als_target, max(cur, round(mx * 0.25)))
+    # No ALS available: clamp blinding factory defaults (> 45%) down to 38%, preserve dimmer user preference.
+    if cur <= 0:
+        return max(1, round(mx * FALLBACK_DEFAULT_FRAC))
+    if cur > round(mx * FALLBACK_MAX_FRAC):
+        return max(1, round(mx * FALLBACK_DEFAULT_FRAC))
+    return cur
+
+
+def main():
+    if os.path.exists(POLL_MS_PARAM):
+        try:
+            with open(POLL_MS_PARAM, "w", encoding="utf-8") as f:
+                f.write("500\n")
+        except OSError:
+            pass
+
+    found = select_backlight()
+    if not found:
+        return
+    dev, cur, mx = found
+    als = find_sensor()
+    lux = sample_lux_median(als) if als else None
+    target = compute_greeter_target(cur, mx, lux)
+    if target != cur:
+        try:
+            with open(os.path.join(dev, "brightness"), "w", encoding="utf-8") as f:
+                f.write(f"{target}\n")
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -29,10 +29,15 @@ pub struct Backlight {
 
 impl Backlight {
     pub fn find() -> Option<Self> {
-        let entry = std::fs::read_dir("/sys/class/backlight")
+        let mut entries: Vec<_> = std::fs::read_dir("/sys/class/backlight")
             .ok()?
             .flatten()
-            .next()?;
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let entry = entries
+            .iter()
+            .find(|entry| entry.file_name() == "backlight")
+            .or_else(|| entries.first())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let max = read_number(entry.path().join("max_brightness"))?;
         (max > 0).then_some(Self { name, max })

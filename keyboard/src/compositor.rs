@@ -48,7 +48,29 @@ mod protocol {
 }
 
 /// 이 크레이트가 아는 판
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+
+/// 화면 키보드의 표시 형태 (bunt_osk_v1 v3)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OskMode {
+    /// 화면 아래에 붙어 창 자리를 줄인다
+    #[default]
+    Docked,
+    /// 화면 위에 떠 다니며 창 자리를 줄이지 않는다
+    Floating,
+    /// 좌우로 갈라져 떠 다니며 창 자리를 줄이지 않는다
+    Split,
+}
+
+impl OskMode {
+    fn to_protocol(self) -> bunt_osk_v1::Mode {
+        match self {
+            Self::Docked => bunt_osk_v1::Mode::Docked,
+            Self::Floating => bunt_osk_v1::Mode::Floating,
+            Self::Split => bunt_osk_v1::Mode::Split,
+        }
+    }
+}
 
 /// 컴포지터가 셸에 알린 글 입력 소식
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +83,10 @@ pub enum TextInputEvent {
     Tapped,
     /// 입력기의 후보가 바뀌었다
     Candidates(Candidates),
+    /// 입력기가 조합 중인 글자(preedit)를 표시하고 있는지 (v3)
+    Preedit(bool),
+    /// 현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 및 포커스 세대 번호 (v3, fail-closed)
+    QuickPasteEligible { eligible: bool, generation: u32 },
 }
 
 /// 컴포지터의 화면 키보드. 복제해도 같은 연결을 가리킨다. 버릴 때 destroy를 보내지 않는다: 연결은 GTK의 것이라
@@ -141,6 +167,31 @@ impl CompositorKeyboard {
         }
     }
 
+    /// 컴포지터가 v3 표시 형태 전환(Floating/Split/blur)과 빠른 붙여넣기 정책을 지원하는지
+    pub fn supports_presentation(&self) -> bool {
+        self.0.osk.version() >= bunt_osk_v1::REQ_SET_PRESENTATION_SINCE
+    }
+
+    /// 화면 키보드의 표시 형태(Docked/Floating/Split)와 컴포지터 배경 블러 여부를 알린다.
+    /// 옛 컴포지터(판 1~2)에는 없는 요청이라 보내지 않는다
+    pub fn set_presentation(&self, mode: OskMode, blur: bool) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_SET_PRESENTATION_SINCE {
+            self.0
+                .osk
+                .set_presentation(mode.to_protocol(), u32::from(blur));
+            self.flush();
+        }
+    }
+
+    /// 빠른 붙여넣기 칩 실행 요청. 컴포지터가 실행 시점에 포커스 세대·클립보드 선택 토큰·암호·터미널·조합 여부를 다시 확인한다.
+    /// 옛 컴포지터(판 1~2)에서는 fail-closed로 아무 것도 보내지 않는다
+    pub fn quick_paste(&self, generation: u32, selection_token: u32) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_QUICK_PASTE_SINCE {
+            self.0.osk.quick_paste(generation, selection_token);
+            self.flush();
+        }
+    }
+
     fn flush(&self) {
         if let Err(err) = self.0.connection.flush() {
             eprintln!("bunt-keyboard: the on-screen keyboard protocol: {err}");
@@ -208,6 +259,14 @@ impl Dispatch<BuntOskV1, ()> for Events {
                 texts: std::mem::take(&mut state.candidates),
                 highlighted: usize::try_from(highlighted).ok(),
             }),
+            bunt_osk_v1::Event::Preedit { active } => TextInputEvent::Preedit(active != 0),
+            bunt_osk_v1::Event::QuickPasteEligible {
+                eligible,
+                generation,
+            } => TextInputEvent::QuickPasteEligible {
+                eligible: eligible != 0,
+                generation,
+            },
         });
     }
 }
@@ -225,7 +284,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use wayland_server::{Client, DataInit, Display, DisplayHandle, GlobalDispatch, New};
+    use wayland_server::{Client, DataInit, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
     use super::*;
     use crate::Command;
@@ -296,6 +355,26 @@ mod tests {
                     let mut pressed = state.pressed.lock().unwrap();
                     pressed.push(format!("select {serial} {index}"));
                 }
+                served::Request::SetPresentation { mode, blur } => {
+                    let mode_name = match mode {
+                        wayland_server::WEnum::Value(served::Mode::Docked) => "docked",
+                        wayland_server::WEnum::Value(served::Mode::Floating) => "floating",
+                        wayland_server::WEnum::Value(served::Mode::Split) => "split",
+                        wayland_server::WEnum::Unknown(_) => "unknown",
+                    };
+                    let mut pressed = state.pressed.lock().unwrap();
+                    pressed.push(format!("present {mode_name} {blur}"));
+                }
+                served::Request::QuickPaste {
+                    generation,
+                    selection_token,
+                } => {
+                    state
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .push(format!("quick_paste {generation} {selection_token}"));
+                }
                 served::Request::Destroy => {}
             }
         }
@@ -358,6 +437,23 @@ mod tests {
                                             candidates.serial,
                                             candidates.highlighted.map_or(-1, |index| index as i32),
                                         );
+                                    }
+                                    TextInputEvent::Preedit(active) => {
+                                        if watcher.version() >= served::EVT_PREEDIT_SINCE {
+                                            watcher.preedit(u32::from(*active));
+                                        }
+                                    }
+                                    TextInputEvent::QuickPasteEligible {
+                                        eligible,
+                                        generation,
+                                    } => {
+                                        if watcher.version() >= served::EVT_QUICK_PASTE_ELIGIBLE_SINCE
+                                        {
+                                            watcher.quick_paste_eligible(
+                                                u32::from(*eligible),
+                                                *generation,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -540,5 +636,54 @@ mod tests {
             return;
         };
         assert!(CompositorKeyboard::bind(connection).is_none());
+    }
+
+    #[test]
+    fn presentation_mode_and_blur_go_over_v3() {
+        let Some((server, connection)) = connect(Some(VERSION)) else {
+            return;
+        };
+        let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        assert!(keyboard.supports_presentation());
+        keyboard.watch_text_input();
+        keyboard.set_presentation(OskMode::Floating, false);
+        keyboard.set_presentation(OskMode::Split, false);
+        keyboard.set_presentation(OskMode::Docked, true);
+        keyboard.quick_paste(7, 42);
+        server.announce(TextInputEvent::Preedit(true));
+        server.announce(TextInputEvent::QuickPasteEligible {
+            eligible: true,
+            generation: 7,
+        });
+        read_socket(&keyboard);
+        assert_eq!(
+            server.wait_for_keys(4),
+            [
+                "present floating 0",
+                "present split 0",
+                "present docked 1",
+                "quick_paste 7 42"
+            ]
+        );
+        let evs = keyboard.take_text_input();
+        assert!(evs.contains(&TextInputEvent::Preedit(true)));
+        assert!(evs.contains(&TextInputEvent::QuickPasteEligible {
+            eligible: true,
+            generation: 7,
+        }));
+    }
+
+    #[test]
+    fn a_v2_compositor_gets_no_presentation_requests() {
+        let Some((server, connection)) = connect(Some(2)) else {
+            return;
+        };
+        let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        assert!(!keyboard.supports_presentation());
+        keyboard.set_presentation(OskMode::Floating, false);
+        keyboard.quick_paste(7, 42);
+        keyboard.send(Output::Char('a'));
+        read_socket(&keyboard);
+        assert_eq!(server.wait_for_keys(1), ["a"]);
     }
 }

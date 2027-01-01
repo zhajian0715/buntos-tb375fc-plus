@@ -61,6 +61,7 @@ struct Inner {
     /// 글자 모양을 고르는 언어 (간체와 한국 한자는 같은 글자도 모양이 다르다)
     language: RefCell<Option<pango::Language>>,
     on_select: RefCell<Option<OnSelect>>,
+    last_sheet_width: Cell<i32>,
 }
 
 impl CandidateView {
@@ -99,6 +100,7 @@ impl CandidateView {
             shown: RefCell::default(),
             language: RefCell::default(),
             on_select: RefCell::default(),
+            last_sheet_width: Cell::new(0),
         }))
     }
 
@@ -164,8 +166,20 @@ impl CandidateView {
             inner.panel.vadjustment().set_value(0.0);
         } else {
             clear(&inner.sheet);
+            inner.last_sheet_width.set(0);
         }
         inner.panel.set_visible(expanded);
+    }
+
+    /// 창 크기 조절이나 화면 회전으로 너비가 바뀌었을 때 펼쳐진 후보 판의 열 폭을 다시 계산한다
+    pub fn reflow_sheet(&self) {
+        if !self.is_expanded() {
+            return;
+        }
+        let width = self.0.row.root().map_or(0, |root| root.width());
+        if width > 0 && width != self.0.last_sheet_width.get() {
+            self.0.fill_sheet();
+        }
     }
 }
 
@@ -291,9 +305,13 @@ impl Inner {
             self.sheet.attach(&rule, i32::from(column), 0, 1, 1);
         }
         let width = self.row.root().map_or(0, |root| root.width());
+        self.last_sheet_width.set(width);
         let column_width = width as f32 / f32::from(PANEL_COLUMNS);
         let shown = self.shown.borrow();
-        let spans = shown.texts.iter().map(|text| span(text, column_width));
+        let spans = shown
+            .texts
+            .iter()
+            .map(|text| self.measure_span(text, column_width));
         for (index, (at, text)) in place(spans).into_iter().zip(&shown.texts).enumerate() {
             let chip = self.chip(text, index);
             chip.label.set_ellipsize(pango::EllipsizeMode::End);
@@ -309,6 +327,31 @@ impl Inner {
                 i32::from(at.span),
                 1,
             );
+        }
+    }
+
+    /// Pango 레이아웃으로 후보의 실제 픽셀 너비를 재서 쓸 열 수를 정한다. 아직 실현되지 않아 픽셀 너비를
+    /// 얻을 수 없으면 문자 폭 어림값(`span`)으로 내려앉는다
+    fn measure_span(&self, text: &str, column_width: f32) -> u8 {
+        if !column_width.is_finite() || column_width <= 0.0 {
+            return 1;
+        }
+        let layout = self
+            .chips
+            .borrow()
+            .first()
+            .map(|chip| chip.label.create_pango_layout(Some(text)))
+            .unwrap_or_else(|| self.row.create_pango_layout(Some(text)));
+        if let Some(language) = self.language.borrow().as_ref() {
+            let attrs = pango::AttrList::new();
+            attrs.insert(pango::AttrLanguage::new(language));
+            layout.set_attributes(Some(&attrs));
+        }
+        let pixel_width = layout.pixel_size().0 as f32;
+        if pixel_width.is_finite() && pixel_width > 0.0 {
+            span_for_pixel_width(pixel_width, column_width)
+        } else {
+            span(text, column_width)
         }
     }
 }
@@ -337,18 +380,31 @@ fn place(spans: impl Iterator<Item = u8>) -> Vec<Place> {
         .collect()
 }
 
-/// 후보가 쓸 열 수. 글자의 너비를 어림한다: 한자·한글은 글자 크기만큼, 라틴 글자와 빈칸은 그 절반 남짓이다
-fn span(text: &str, column_width: f32) -> u8 {
-    if column_width <= 0.0 {
+/// Pango로 잰 텍스트 픽셀 너비(패딩 제외)에 좌우 여백을 더해 열 수를 계산한다
+fn span_for_pixel_width(text_px: f32, column_width: f32) -> u8 {
+    if !column_width.is_finite() || column_width <= 0.0 {
         return 1;
     }
-    let width: f32 = text
+    let px = if text_px.is_finite() {
+        text_px.max(0.0)
+    } else {
+        0.0
+    };
+    let total = px + 2.0 * TEXT_PADDING;
+    ((total / column_width).ceil() as u8).clamp(1, PANEL_COLUMNS)
+}
+
+/// 후보가 쓸 열 수(폴백). 글자의 너비를 어림한다: 한자·한글은 글자 크기만큼, 라틴 글자와 빈칸은 그 절반 남짓이다
+fn span(text: &str, column_width: f32) -> u8 {
+    if !column_width.is_finite() || column_width <= 0.0 {
+        return 1;
+    }
+    let text_px: f32 = text
         .chars()
         .map(|character| if character < '\u{1100}' { 0.55 } else { 1.0 })
         .sum::<f32>()
-        * TEXT_SIZE
-        + 2.0 * TEXT_PADDING;
-    ((width / column_width).ceil() as u8).clamp(1, PANEL_COLUMNS)
+        * TEXT_SIZE;
+    span_for_pixel_width(text_px, column_width)
 }
 
 fn clear(grid: &gtk::Grid) {
@@ -426,5 +482,18 @@ mod tests {
                 at(3, 0, 1)
             ]
         );
+    }
+
+    #[test]
+    fn pixel_width_span_scales_with_column_width_and_clamps() {
+        let column = 200.0;
+        // 80px + 48px padding = 128px -> 1 column
+        assert_eq!(span_for_pixel_width(80.0, column), 1);
+        // 160px + 48px padding = 208px -> 2 columns
+        assert_eq!(span_for_pixel_width(160.0, column), 2);
+        // Extreme width clamps to PANEL_COLUMNS
+        assert_eq!(span_for_pixel_width(2500.0, column), PANEL_COLUMNS);
+        // Zero column width safely returns 1
+        assert_eq!(span_for_pixel_width(120.0, 0.0), 1);
     }
 }

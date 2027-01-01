@@ -16,7 +16,7 @@
     프로그램이 모두 볼 수 있다(BecomeMonitor, dbus-monitor).
   </description>
 
-  <interface name="bunt_osk_v1" version="2">
+  <interface name="bunt_osk_v1" version="3">
     <description summary="화면 키보드의 키를 누르고 글 입력 상태와 입력기의 후보를 받는다"/>
 
     <request name="destroy" type="destructor">
@@ -105,6 +105,55 @@
       </description>
       <arg name="serial" type="uint" summary="이 후보들의 번호. select_candidate에 돌려준다"/>
       <arg name="highlighted" type="int" summary="스페이스가 고를 후보의 차례(0부터). 없으면 -1"/>
+    </event>
+
+    <!-- 판 3: 키보드 표시 방식(고정·플로팅·분할)과 컴포지터 유리 흐림 사용 여부를 알린다 -->
+
+    <enum name="mode" since="3">
+      <description summary="화면 키보드의 배치 방식">
+        docked는 화면 아래에 붙어 앱 창과 입력기 팝업의 아래쪽을 비운다(판 1·2 기본 동작).
+        floating과 split은 앱 창 위에 떠서 창 크기를 줄이지 않는다.
+      </description>
+      <entry name="docked" value="0" summary="화면 아래 고정"/>
+      <entry name="floating" value="1" summary="둥근 모서리 플로팅 창"/>
+      <entry name="split" value="2" summary="좌우 분할"/>
+    </enum>
+
+    <request name="set_presentation" since="3">
+      <description summary="화면 키보드의 배치 방식과 컴포지터 유리 흐림 여부를 알린다">
+        docked가 아니면 컴포지터는 앱 창 자리(window_area)와 입력기 팝업 영역을 줄이지 않는다.
+        blur가 0이면 컴포지터는 화면 키보드 레이어의 배경 유리 흐림을 끈다(둥근 플로팅 창이나 분할 사이 틈의
+        사각형 흐림 번짐 방지). 보내기 전 기본값은 docked, blur=1이다.
+      </description>
+      <arg name="mode" type="uint" enum="mode" summary="배치 방식"/>
+      <arg name="blur" type="uint" summary="배경 유리 흐림을 쓰면 1, 끄면 0"/>
+    </request>
+
+    <request name="quick_paste" since="3">
+      <description summary="빠른 붙여넣기 칩을 실행한다">
+        컴포지터가 실행 시점에 포커스 세대 번호(generation)와 활성 클립보드 선택 토큰(selection_token)이
+        모두 일치하고, 현재 포커스가 비암호·비터미널·활성 안전 텍스트 칸이며 조합 중이 아닌지
+        다시 확인한 뒤에만 붙여넣기 명령을 보낸다. 조건이 맞지 않으면 조용히 버린다.
+      </description>
+      <arg name="generation" type="uint" summary="quick_paste_eligible 이벤트로 받은 포커스 세대 번호"/>
+      <arg name="selection_token" type="uint" summary="클립보드 제안 MIME에 실은 선택 소유권 토큰"/>
+    </request>
+
+    <event name="preedit" since="3">
+      <description summary="입력기가 조합 중인 글자(preedit)를 표시하고 있는지">
+        입력기가 빈 문자열이 아닌 조합 글자를 보이고 있으면 1, 아니면 0이다.
+      </description>
+      <arg name="active" type="uint" summary="조합 중이면 1, 아니면 0"/>
+    </event>
+
+    <event name="quick_paste_eligible" since="3">
+      <description summary="현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 (fail-closed)">
+        활성 글 입력 칸이 비암호·비터미널이며 앱이 명시적 안전 content_type을 알렸고 잠기지 않았으며
+        조합 중이 아닐 때만 eligible=1과 0이 아닌 포커스 세대 번호(generation)를 보낸다.
+        포커스 이탈·잠금·미분류 칸·암호 모호 클라이언트에서는 즉시 eligible=0, generation=0을 보낸다.
+      </description>
+      <arg name="eligible" type="uint" summary="허용되면 1, 아니면 0"/>
+      <arg name="generation" type="uint" summary="현재 포커스 세대 번호 (거부 시 0)"/>
     </event>
   </interface>
 </protocol>

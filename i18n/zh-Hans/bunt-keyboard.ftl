@@ -31,3 +31,11 @@ keyboard-fewer-candidates = 收起候选词
 keyboard-source-abc = ABC
 keyboard-source-hangul = 韩语两套式
 keyboard-source-pinyin = 拼音
+# 顶部工具栏与悬浮调整
+keyboard-drag = 拖动键盘
+keyboard-mode-floating = 悬浮键盘
+keyboard-mode-docked = 停靠键盘
+keyboard-mode-split = 分体键盘
+keyboard-size = 键盘大小
+keyboard-resize = 调整键盘大小
+keyboard-quick-paste = 快捷粘贴

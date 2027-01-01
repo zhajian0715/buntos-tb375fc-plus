@@ -25,11 +25,11 @@ use bunt_i18n::{Sources, Translations};
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 
 use crate::{
-    KeySink,
+    KeySink, OskMode,
     board::{Board, Output},
     candidates::{CandidateView, Candidates},
     fcitx::{candidate_language, console_keys_of, script_of},
-    layout::{self, Action, COLUMNS, Commands, Face, Icon, Key, Script, Slot, Strip},
+    layout::{self, Action, COLUMNS, Commands, Face, Icon, Key, Script, Slot, Special, Strip},
 };
 
 const TRANSLATIONS: &Sources = &[
@@ -49,6 +49,13 @@ const KEY_MARGIN: i32 = 4;
 /// 지우기를 누르고 있으면 되풀이하기까지와 그 간격 (iPadOS)
 const REPEAT_DELAY: Duration = Duration::from_millis(500);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(100);
+/// 글자 키를 길게 눌러 보조 기호로 전환하는 대기 시간
+const LONG_PRESS_DELAY: Duration = Duration::from_millis(380);
+/// 스페이스 막대 좌우 커서 슬라이드 시작 임계값과 한 칸 이동 거리(논리 픽셀)
+const SPACE_SLIDE_START_PX: f32 = 18.0;
+const SPACE_SLIDE_STEP_PX: f32 = 24.0;
+/// 글자 키 아래로 쓸어 내리기(flick-down) 보조 기호 임계값(논리 픽셀)
+const FLICK_DOWN_PX: f32 = 24.0;
 /// 지우기 되풀이의 상한(20초). 손가락을 뗀 이벤트를 놓치면(창이 사라지는 등) 끝없이 지우지 않게 한다. 시험은 짧게 본다
 const MAX_REPEATS: u32 = if cfg!(test) { 5 } else { 200 };
 /// 미리 보기 풍선의 크기(키에 견준 배수)와 키 사이의 틈
@@ -59,8 +66,19 @@ const PREVIEW_GAP: f32 = 4.0;
 const ROW_SHARE: f64 = 0.085;
 const MIN_ROW: i32 = 52;
 const MAX_ROW: i32 = 80;
+/// 스케일(0.75x–1.35x) 적용 시 줄 높이 상하한
+const MIN_SCALED_ROW: i32 = 36;
+const MAX_SCALED_ROW: i32 = 108;
 /// 단축 줄의 높이. 줄 전체가 단추의 누를 자리다. HIG의 누를 영역 44px보다 조금 크다
 pub(crate) const BAR_HEIGHT: i32 = 48;
+/// 셸 창 전용 상단 도구 막대 높이 (크기/모드/드래그/숨기기)
+pub const TOOLBAR_HEIGHT: i32 = 36;
+/// 연속 크기 조절 범위 및 S/M/L 프리셋
+pub const MIN_SCALE: f64 = 0.75;
+pub const MAX_SCALE: f64 = 1.35;
+pub const SCALE_SMALL: f64 = 0.85;
+pub const SCALE_MEDIUM: f64 = 1.00;
+pub const SCALE_LARGE: f64 = 1.20;
 /// 단축 줄의 자리 ([`Placed`]의 줄 번호). 키 줄은 0~3이다
 const BAR_ROW: usize = 4;
 /// 기능 키 그림의 크기
@@ -68,9 +86,88 @@ const ICON_SIZE: i32 = 22;
 /// 미끄러져 나오고 들어가는 시간 (tokens.css의 --duration)
 const SLIDE: u32 = 200;
 
+/// 스페이스 막대 가로 드래그로부터 커서 이동 스텝(음수=왼쪽, 양수=오른쪽), 새 기준 x, 슬라이드 활성 여부를 계산한다
+pub fn space_slide_steps(
+    anchor_x: f32,
+    current_x: f32,
+    active: bool,
+    start_px: f32,
+    step_px: f32,
+) -> (i32, f32, bool) {
+    if !anchor_x.is_finite()
+        || !current_x.is_finite()
+        || !start_px.is_finite()
+        || !step_px.is_finite()
+        || start_px <= 0.0
+        || step_px <= 0.0
+    {
+        return (0, if anchor_x.is_finite() { anchor_x } else { 0.0 }, active);
+    }
+    let dx = current_x - anchor_x;
+    if !active {
+        if dx.abs() < start_px {
+            return (0, anchor_x, false);
+        }
+        let step = if dx > 0.0 { 1 } else { -1 };
+        return (step, current_x, true);
+    }
+    let steps = ((dx / step_px).trunc() as i32).clamp(-16, 16);
+    let new_anchor = anchor_x + steps as f32 * step_px;
+    (steps, new_anchor, true)
+}
+
+fn is_flick_down(start: graphene::Point, current: graphene::Point) -> bool {
+    let dx = current.x() - start.x();
+    let dy = current.y() - start.y();
+    dx.is_finite() && dy.is_finite() && dy >= FLICK_DOWN_PX && dy >= dx.abs() * 1.5
+}
+
+/// 스케일 값을 허용 범위(0.75x–1.35x)로 제한한다. 비유한 숫자는 1.00x로 돌려놓는다
+pub fn clamp_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        SCALE_MEDIUM
+    }
+}
+
+/// 현재 스케일에서 다음 프리셋(S -> M -> L -> S)을 고른다
+pub fn next_scale_preset(scale: f64) -> f64 {
+    let scale = clamp_scale(scale);
+    if scale < 0.925 {
+        SCALE_MEDIUM
+    } else if scale < 1.10 {
+        SCALE_LARGE
+    } else {
+        SCALE_SMALL
+    }
+}
+
+/// 현재 스케일에 가장 가까운 프리셋 표시 글자
+pub fn scale_preset_label(scale: f64) -> &'static str {
+    let scale = clamp_scale(scale);
+    if scale < 0.925 {
+        "S"
+    } else if scale < 1.10 {
+        "M"
+    } else {
+        "L"
+    }
+}
+
 /// 화면 높이(논리 픽셀)에 맞는 키 줄 하나의 높이
 pub fn row_height(screen_height: i32) -> i32 {
     ((f64::from(screen_height) * ROW_SHARE).round() as i32).clamp(MIN_ROW, MAX_ROW)
+}
+
+/// 화면 높이와 사용자 스케일(0.75x–1.35x)을 반영한 키 줄 하나의 높이
+pub fn scaled_row_height(screen_height: i32, scale: f64) -> i32 {
+    let base = row_height(screen_height);
+    let scale = clamp_scale(scale);
+    if (scale - 1.0).abs() < 1e-6 {
+        return base;
+    }
+    ((f64::from(base) * scale).round() as i32).clamp(MIN_SCALED_ROW, MAX_SCALED_ROW)
 }
 
 /// 판의 높이: 네 줄과 위아래 여백 (잠금·로그인 화면)
@@ -84,10 +181,15 @@ pub fn panel_with_bar_height(row: i32) -> i32 {
 }
 
 /// 맨 윗줄 키의 미리 보기 풍선이 단축 줄이 있는 판 위로 나가는 높이. 풍선은 단축 줄을 덮고 그 위로 나간다
+#[allow(dead_code)]
 pub fn preview_room(row: i32) -> i32 {
+    preview_room_with_extra(row, 0)
+}
+
+fn preview_room_with_extra(row: i32, extra_top: i32) -> i32 {
     let key = (row - 2 * KEY_MARGIN) as f32;
     let bubble = (key * PREVIEW_HEIGHT).ceil() + PREVIEW_GAP;
-    (bubble as i32 - PANEL_PADDING - BAR_HEIGHT - KEY_MARGIN).max(0)
+    (bubble as i32 - PANEL_PADDING - BAR_HEIGHT - extra_top - KEY_MARGIN).max(0)
 }
 
 /// 키보드를 어디에 두는지
@@ -112,11 +214,32 @@ struct Placed {
 struct Touch {
     sequence: Option<gdk::EventSequence>,
     began: (usize, u8),
+    began_point: Option<graphene::Point>,
     /// 지금 손가락 아래에서 칠 키. 처음 키에서 벗어났으면 None (글자 키는 다른 글자 키로 옮겨 간다)
     over: Option<(usize, u8)>,
-    /// 지우기 되풀이
+    /// 지우기 되풀이 또는 글자 키 길게 누르기 타이머
     repeat: Option<Rc<Cell<Option<glib::SourceId>>>>,
+    /// 스페이스 막대 좌우 슬라이드 커서 이동 상태 (조합 중이 아닐 때만 활성)
+    space_anchor_x: f32,
+    space_sliding: bool,
+    /// 아래로 쓸어 내리기 / 길게 누르기로 확정된 보조 기호
+    secondary: Option<char>,
 }
+
+/// 셸 창 전용 상단 도구 막대 (잠금·로그인 화면의 Embedded에는 만들지 않는다)
+struct Toolbar {
+    container: gtk::Box,
+    size_btn: gtk::Button,
+    mode_btn: gtk::Button,
+    drag_handle: gtk::Box,
+    drag_pill: gtk::Box,
+    quick_paste_btn: gtk::Button,
+    quick_paste_text: gtk::Label,
+    hide_btn: gtk::Button,
+}
+
+type DragCallbacks = (Rc<dyn Fn()>, Rc<dyn Fn(f64, f64)>, Rc<dyn Fn()>);
+type ResizeCallbacks = (Rc<dyn Fn()>, Rc<dyn Fn(f64, f64)>, Rc<dyn Fn()>);
 
 struct Inner {
     tr: Translations,
@@ -127,13 +250,20 @@ struct Inner {
     /// 판 위의 투명한 띠 (Window)
     room: Option<gtk::Box>,
     revealer: gtk::Revealer,
+    panel: gtk::Box,
+    toolbar: Option<Toolbar>,
+    resize_grip: Option<gtk::Label>,
     grid: gtk::Grid,
-    /// 단축 줄 (Window). 칸은 키 격자와 같은 46칸이다
+    /// 단축 줄 (Window). 칸은 키 격자와 같은 46칸(분체 모드에서는 64칸)이다
     bar: Option<gtk::Grid>,
     /// 단축 줄에 내놓는 명령
     commands: Cell<Commands>,
     /// 입력기의 후보 (Window)
     candidates: CandidateView,
+    /// 입력기가 빈 문자열이 아닌 preedit 조합 중인지 (v3, 후보가 비어도 조합 보호)
+    preedit_active: Cell<bool>,
+    /// 컴포지터가 v3 preedit 보고를 지원하는지 (v1/v2 컴포지터에서는 false = fail-closed)
+    preedit_supported: Cell<bool>,
     /// 미리 보기 풍선을 띄우는 겹치기와 풍선
     host: gtk::Overlay,
     preview: gtk::Label,
@@ -145,11 +275,21 @@ struct Inner {
     /// 스페이스 막대에 옅게 보이는 지금 입력 소스 이름 (입력 소스가 둘 이상일 때, iPadOS). 병음과 ABC는 둘 다 QWERTY라
     /// 이것이 없으면 겉으로 같다
     space_label: RefCell<Option<String>>,
+    shell_controls: Cell<bool>,
+    mode: Cell<OskMode>,
+    scale: Cell<f64>,
+    screen_height: Cell<i32>,
     row: Cell<i32>,
     on_next_source: RefCell<Option<Rc<dyn Fn()>>>,
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
     on_concealed: RefCell<Option<Rc<dyn Fn()>>>,
     on_return: RefCell<Option<Rc<dyn Fn()>>>,
+    on_mode_cycle: RefCell<Option<Rc<dyn Fn()>>>,
+    on_size_cycle: RefCell<Option<Rc<dyn Fn()>>>,
+    on_drag: RefCell<Option<DragCallbacks>>,
+    on_resize: RefCell<Option<ResizeCallbacks>>,
+    on_quick_paste: RefCell<Option<Rc<dyn Fn()>>>,
+    on_expand_changed: RefCell<Option<Rc<dyn Fn(bool)>>>,
 }
 
 /// 화면 키보드 하나
@@ -170,6 +310,7 @@ impl Keyboard {
     pub fn new(sink: Rc<dyn KeySink>, room: Room) -> Self {
         install_style();
         let tr = Translations::load(TRANSLATIONS);
+        let is_window = matches!(room, Room::Window);
         let grid = gtk::Grid::builder()
             .column_homogeneous(true)
             .row_homogeneous(true)
@@ -180,8 +321,100 @@ impl Keyboard {
             .css_classes(["osk"])
             .hexpand(true)
             .build();
+        // 셸 창 전용 상단 도구 막대(기본 숨김, enable_shell_controls() 호출 시 표시). Embedded에는 두지 않는다
+        let toolbar = is_window.then(|| {
+            let size_btn = gtk::Button::builder()
+                .label("M")
+                .css_classes(["osk-tool-btn"])
+                .focusable(false)
+                .tooltip_text(tr.get("keyboard-size"))
+                .build();
+            size_btn.update_property(&[gtk::accessible::Property::Label(&tr.get("keyboard-size"))]);
+
+            let mode_btn = gtk::Button::builder()
+                .label("▬")
+                .css_classes(["osk-tool-btn"])
+                .focusable(false)
+                .tooltip_text(tr.get("keyboard-mode-docked"))
+                .build();
+            mode_btn.update_property(&[gtk::accessible::Property::Label(
+                &tr.get("keyboard-mode-docked"),
+            )]);
+
+            let drag_pill = gtk::Box::builder()
+                .css_classes(["osk-drag-pill"])
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .build();
+            let drag_handle = gtk::Box::builder()
+                .css_classes(["osk-drag-handle"])
+                .hexpand(true)
+                .halign(gtk::Align::Fill)
+                .valign(gtk::Align::Fill)
+                .focusable(false)
+                .tooltip_text(tr.get("keyboard-drag"))
+                .build();
+            drag_handle.update_property(&[gtk::accessible::Property::Label(
+                &tr.get("keyboard-drag"),
+            )]);
+            drag_handle.append(&drag_pill);
+
+            let quick_paste_a11y = tr.get("keyboard-quick-paste");
+            let quick_paste_text = gtk::Label::builder()
+                .label("")
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(18)
+                .single_line_mode(true)
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .build();
+            let quick_paste_btn = gtk::Button::builder()
+                .child(&quick_paste_text)
+                .css_classes(["osk-quick-paste"])
+                .focusable(false)
+                .visible(false)
+                .tooltip_text(&quick_paste_a11y)
+                .build();
+            // 접근성 이름에는 일반 문구만 넣고 내부 라벨은 Presentation으로 두어 클립보드 텍스트를 AT-SPI에 노출하지 않는다
+            quick_paste_btn
+                .update_property(&[gtk::accessible::Property::Label(&quick_paste_a11y)]);
+
+            let hide_btn = gtk::Button::builder()
+                .label("⌄")
+                .css_classes(["osk-tool-btn"])
+                .focusable(false)
+                .tooltip_text(tr.get("keyboard-hide"))
+                .build();
+            hide_btn.update_property(&[gtk::accessible::Property::Label(&tr.get("keyboard-hide"))]);
+
+            let container = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(4)
+                .css_classes(["osk-toolbar"])
+                .hexpand(true)
+                .visible(false)
+                .build();
+            container.set_size_request(-1, TOOLBAR_HEIGHT);
+            container.append(&size_btn);
+            container.append(&mode_btn);
+            container.append(&drag_handle);
+            container.append(&quick_paste_btn);
+            container.append(&hide_btn);
+            panel.append(&container);
+
+            Toolbar {
+                container,
+                size_btn,
+                mode_btn,
+                drag_handle,
+                drag_pill,
+                quick_paste_btn,
+                quick_paste_text,
+                hide_btn,
+            }
+        });
         // 잠금·로그인 화면에는 단축 줄을 두지 않는다(모듈 설명)
-        let bar = matches!(room, Room::Window).then(|| {
+        let bar = is_window.then(|| {
             let bar = gtk::Grid::builder()
                 .column_homogeneous(true)
                 .row_homogeneous(true)
@@ -195,12 +428,33 @@ impl Keyboard {
         let keys = gtk::Overlay::builder().child(&grid).build();
         keys.add_overlay(candidates.panel());
         panel.append(&keys);
+
+        let (revealer_child, resize_grip): (gtk::Widget, Option<gtk::Label>) = if is_window {
+            let grip = gtk::Label::builder()
+                .label("◢")
+                .css_classes(["osk-resize-grip"])
+                .halign(gtk::Align::End)
+                .valign(gtk::Align::End)
+                .focusable(false)
+                .visible(false)
+                .tooltip_text(tr.get("keyboard-resize"))
+                .build();
+            grip.update_property(&[gtk::accessible::Property::Label(
+                &tr.get("keyboard-resize"),
+            )]);
+            let panel_overlay = gtk::Overlay::builder().child(&panel).build();
+            panel_overlay.add_overlay(&grip);
+            (panel_overlay.upcast(), Some(grip))
+        } else {
+            (panel.clone().upcast(), None)
+        };
+
         let revealer = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideUp)
             .transition_duration(SLIDE)
             .reveal_child(false)
             .valign(gtk::Align::End)
-            .child(&panel)
+            .child(&revealer_child)
             .build();
         let preview = gtk::Label::builder()
             .css_classes(["osk-preview"])
@@ -235,10 +489,15 @@ impl Keyboard {
             root,
             room,
             revealer,
+            panel,
+            toolbar,
+            resize_grip,
             grid,
             bar,
             commands: Cell::default(),
             candidates,
+            preedit_active: Cell::new(false),
+            preedit_supported: Cell::new(false),
             host,
             preview,
             placed: RefCell::default(),
@@ -246,11 +505,21 @@ impl Keyboard {
             globe: Cell::new(false),
             console: Cell::new(true),
             space_label: RefCell::default(),
+            shell_controls: Cell::new(false),
+            mode: Cell::new(OskMode::Docked),
+            scale: Cell::new(SCALE_MEDIUM),
+            screen_height: Cell::new(0),
             row: Cell::new(MIN_ROW),
             on_next_source: RefCell::default(),
             on_hide: RefCell::default(),
             on_concealed: RefCell::default(),
             on_return: RefCell::default(),
+            on_mode_cycle: RefCell::default(),
+            on_size_cycle: RefCell::default(),
+            on_drag: RefCell::default(),
+            on_resize: RefCell::default(),
+            on_quick_paste: RefCell::default(),
+            on_expand_changed: RefCell::default(),
         }));
         keyboard.listen();
         keyboard.0.rebuild();
@@ -267,12 +536,142 @@ impl Keyboard {
         WeakKeyboard(Rc::downgrade(&self.0))
     }
 
+    /// 셸 창 전용 상단 도구 막대(크기/모드/드래그/숨기기)와 플로팅 크기 조절 손잡이를 켠다.
+    /// 잠금·로그인 화면(Embedded)에서는 아무 일도 하지 않는다
+    pub fn enable_shell_controls(&self) {
+        if self.0.toolbar.is_none() || self.0.shell_controls.replace(true) {
+            return;
+        }
+        if let Some(toolbar) = &self.0.toolbar {
+            toolbar.container.set_visible(true);
+        }
+        self.0.sync_mode_chrome();
+        self.0.resize();
+    }
+
+    /// 표시 형태(Docked/Floating/Split)를 바꾼다. 잠금·로그인 화면(Embedded)에서는 항상 Docked를 유지한다
+    pub fn set_mode(&self, mode: OskMode) {
+        if self.0.room.is_none() {
+            return;
+        }
+        let changed = self.0.mode.replace(mode) != mode;
+        self.0.sync_mode_chrome();
+        if changed {
+            self.0.cancel_all();
+            self.0.rebuild();
+            self.0.resize();
+            self.0.candidates.reflow_sheet();
+        }
+    }
+
+    pub fn mode(&self) -> OskMode {
+        self.0.mode.get()
+    }
+
+    /// 스케일(0.75x–1.35x)을 바꾼다
+    pub fn set_scale(&self, scale: f64) {
+        let scale = clamp_scale(scale);
+        let changed = (self.0.scale.get() - scale).abs() > 1e-4;
+        self.0.scale.set(scale);
+        if let Some(toolbar) = &self.0.toolbar {
+            toolbar.size_btn.set_label(scale_preset_label(scale));
+            let pct = (scale * 100.0).round() as i32;
+            toolbar
+                .size_btn
+                .set_tooltip_text(Some(&format!("{} ({pct}%)", self.0.tr.get("keyboard-size"))));
+        }
+        if changed {
+            let screen_h = self.0.screen_height.get();
+            let row = if screen_h > 0 {
+                scaled_row_height(screen_h, scale)
+            } else {
+                ((f64::from(MIN_ROW) * scale).round() as i32).clamp(MIN_SCALED_ROW, MAX_SCALED_ROW)
+            };
+            if self.0.row.replace(row) != row {
+                self.0.resize();
+                self.0.rebuild();
+            }
+            self.0.candidates.reflow_sheet();
+        }
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.0.scale.get()
+    }
+
+    /// 분체(Split) 모드일 때 가운데 투명 틈의 (시작 비율, 끝 비율)을 돌려준다 (0.0..=1.0).
+    /// 셸은 이 구간을 Wayland 입력 영역에서 빼서 터치·클릭이 아래 앱으로 바로 통과하게 한다
+    pub fn split_gap_ratios(&self) -> Option<(f64, f64)> {
+        (self.0.mode.get() == OskMode::Split).then(|| {
+            let total = f64::from(layout::SPLIT_COLUMNS);
+            (
+                f64::from(layout::SPLIT_LEFT_COLUMNS) / total,
+                f64::from(layout::SPLIT_LEFT_COLUMNS + layout::SPLIT_GAP_COLUMNS) / total,
+            )
+        })
+    }
+
+    pub fn connect_mode_cycle(&self, f: impl Fn() + 'static) {
+        self.0.on_mode_cycle.replace(Some(Rc::new(f)));
+    }
+
+    pub fn connect_size_cycle(&self, f: impl Fn() + 'static) {
+        self.0.on_size_cycle.replace(Some(Rc::new(f)));
+    }
+
+    pub fn connect_drag(
+        &self,
+        on_begin: impl Fn() + 'static,
+        on_offset: impl Fn(f64, f64) + 'static,
+        on_end: impl Fn() + 'static,
+    ) {
+        self.0
+            .on_drag
+            .replace(Some((Rc::new(on_begin), Rc::new(on_offset), Rc::new(on_end))));
+    }
+
+    pub fn connect_resize(
+        &self,
+        on_begin: impl Fn() + 'static,
+        on_offset: impl Fn(f64, f64) + 'static,
+        on_end: impl Fn() + 'static,
+    ) {
+        self.0
+            .on_resize
+            .replace(Some((Rc::new(on_begin), Rc::new(on_offset), Rc::new(on_end))));
+    }
+
     /// 화면 높이(논리 픽셀)에 맞춰 키 높이를 정한다
     pub fn set_screen_height(&self, height: i32) {
-        let row = row_height(height);
+        self.0.screen_height.set(height);
+        let row = scaled_row_height(height, self.0.scale.get());
         if self.0.row.replace(row) != row {
             self.0.resize();
             self.0.rebuild();
+        }
+        self.0.candidates.reflow_sheet();
+    }
+
+    /// 창 크기 조절·회전 후 펼쳐진 후보 판의 열 폭을 재계산한다
+    pub fn reflow_candidates(&self) {
+        self.0.candidates.reflow_sheet();
+    }
+
+    /// 입력기 후보 펼침 판이 현재 열려 있는지
+    pub fn is_candidates_expanded(&self) -> bool {
+        self.0.candidates.is_expanded()
+    }
+
+    /// 후보 펼침 판이 열리거나 닫힐 때 알린다 (분체 모드 입력 영역 갱신용)
+    pub fn connect_expand_changed(&self, f: impl Fn(bool) + 'static) {
+        self.0.on_expand_changed.replace(Some(Rc::new(f)));
+    }
+
+    /// 입력기 preedit 조합 활성 여부를 반영한다 (후보가 비어 있어도 조합 중이면 슬라이드·보조 기호를 차단)
+    pub fn set_preedit_active(&self, active: bool) {
+        let prev = self.0.preedit_active.replace(active);
+        if active && !prev {
+            self.0.cancel_composition_incompatible_gestures();
         }
     }
 
@@ -281,7 +680,15 @@ impl Keyboard {
     pub fn heights(&self) -> (i32, i32) {
         let row = self.0.row.get();
         if self.0.room.is_some() {
-            (preview_room(row), panel_with_bar_height(row))
+            let extra = if self.0.shell_controls.get() {
+                TOOLBAR_HEIGHT
+            } else {
+                0
+            };
+            (
+                preview_room_with_extra(row, extra),
+                panel_with_bar_height(row) + extra,
+            )
         } else {
             (0, panel_height(row))
         }
@@ -310,12 +717,48 @@ impl Keyboard {
         let had = !inner.candidates.is_empty();
         inner.candidates.update(candidates);
         let has = !inner.candidates.is_empty();
+        if has && !inner.touches.borrow().is_empty() {
+            // 조합 후보가 뜨면 스페이스 슬라이드·길게 누르기 타이머만 정리하고 일반 글자 키 누르기는 유지한다
+            inner.cancel_composition_incompatible_gestures();
+        }
         if !has {
             inner.expand(false);
         }
         if had != has {
             inner.refresh_bar();
         }
+    }
+
+    /// 셸 도구 막대의 비암호 빠른 붙여넣기 칩을 갱신하거나 숨긴다 (Embedded에서는 무시)
+    pub fn set_quick_paste(&self, preview: Option<&str>) {
+        let Some(toolbar) = &self.0.toolbar else {
+            return;
+        };
+        if !self.0.shell_controls.get() {
+            toolbar.quick_paste_text.set_label("");
+            toolbar.quick_paste_btn.set_visible(false);
+            return;
+        }
+        match preview.filter(|text| !text.is_empty()) {
+            Some(text) => {
+                toolbar.quick_paste_text.set_label(text);
+                toolbar.quick_paste_btn.set_visible(true);
+            }
+            None => {
+                toolbar.quick_paste_text.set_label("");
+                toolbar.quick_paste_btn.set_visible(false);
+            }
+        }
+    }
+
+    /// 빠른 붙여넣기 칩을 눌렀다
+    pub fn connect_quick_paste(&self, f: impl Fn() + 'static) {
+        self.0.on_quick_paste.replace(Some(Rc::new(f)));
+    }
+
+    /// 입력 칸 전환 등으로 진행 중인 터치 제스처(스페이스 슬라이드·길게 누르기)를 안전하게 초기화한다
+    pub fn reset_gestures(&self) {
+        self.0.cancel_all();
     }
 
     /// 후보를 골랐다: (후보들의 번호, 차례)
@@ -455,10 +898,187 @@ impl Keyboard {
         self.0.revealer.reveals_child()
     }
 
+    /// 후보 펼침 판(글자판 위 오버레이)이 패널 안에서 시작하는 y 오프셋 (상단 도구 막대 + 단축 줄 높이)
+    pub fn candidate_sheet_top(&self) -> i32 {
+        let toolbar_h = self
+            .0
+            .toolbar
+            .as_ref()
+            .map_or(0, |t| t.container.height().max(0));
+        let bar_h = self.0.bar.as_ref().map_or(0, |b| b.height().max(0));
+        toolbar_h + bar_h
+    }
+
+    /// 컴포지터가 v3 preedit 이벤트를 지원하는지 설정한다 (미지원 시 조합 민감 제스처 fail-closed 차단)
+    pub fn set_preedit_supported(&self, supported: bool) {
+        self.0.preedit_supported.set(supported);
+        if !supported {
+            self.0.cancel_composition_incompatible_gestures();
+        }
+    }
+
     fn listen(&self) {
         self.listen_to_presses(self.0.grid.upcast_ref());
         if let Some(bar) = &self.0.bar {
             self.listen_to_presses(bar.upcast_ref());
+        }
+        if let Some(toolbar) = &self.0.toolbar {
+            let weak = Rc::downgrade(&self.0);
+            toolbar.size_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_size_cycle);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.mode_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_mode_cycle);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.quick_paste_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_quick_paste);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.hide_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_hide);
+                }
+            });
+
+            let drag = gtk::GestureDrag::new();
+            // 플로팅 드래그 중 키보드 위젯이 고정된 전체화면 레이어 창 안에서 이동하므로,
+            // 고정된 최상위 창(root) 좌표계의 누적 변위로 변환해 1:1 추적을 보장한다
+            let drag_start_local = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let drag_start_root = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let weak_begin = Rc::downgrade(&self.0);
+            let dsl_begin = drag_start_local.clone();
+            let dsr_begin = drag_start_root.clone();
+            drag.connect_drag_begin(move |gesture, x, y| {
+                if let Some(inner) = weak_begin.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    dsl_begin.set((x, y));
+                    let root_pt = gesture
+                        .widget()
+                        .and_then(|w| {
+                            let root = w.root()?.downcast::<gtk::Widget>().ok()?;
+                            w.compute_point(&root, &graphene::Point::new(x as f32, y as f32))
+                        })
+                        .map(|p| (f64::from(p.x()), f64::from(p.y())))
+                        .unwrap_or((x, y));
+                    dsr_begin.set(root_pt);
+                    let cb = inner.on_drag.borrow().as_ref().map(|(b, _, _)| b.clone());
+                    if let Some(on_begin) = cb {
+                        on_begin();
+                    }
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            let dsl_upd = drag_start_local.clone();
+            let dsr_upd = drag_start_root.clone();
+            drag.connect_drag_update(move |gesture, dx, dy| {
+                if let Some(inner) = weak.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    let (sx, sy) = dsl_upd.get();
+                    let (rx0, ry0) = dsr_upd.get();
+                    let (root_dx, root_dy) = gesture
+                        .widget()
+                        .and_then(|w| {
+                            let root = w.root()?.downcast::<gtk::Widget>().ok()?;
+                            w.compute_point(
+                                &root,
+                                &graphene::Point::new((sx + dx) as f32, (sy + dy) as f32),
+                            )
+                        })
+                        .map(|p| (f64::from(p.x()) - rx0, f64::from(p.y()) - ry0))
+                        .unwrap_or((dx, dy));
+                    let cb = inner.on_drag.borrow().as_ref().map(|(_, u, _)| u.clone());
+                    if let Some(on_offset) = cb {
+                        on_offset(root_dx, root_dy);
+                    }
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some(inner) = weak.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    let cb = inner.on_drag.borrow().as_ref().map(|(_, _, e)| e.clone());
+                    if let Some(on_end) = cb {
+                        on_end();
+                    }
+                }
+            });
+            toolbar.drag_handle.add_controller(drag);
+        }
+        if let Some(grip) = &self.0.resize_grip {
+            let resize = gtk::GestureDrag::new();
+            // 크기 조절 중 우하단 손잡이 위젯이 이동하므로, 고정된 좌상단 기준(host 좌표계)의 누적 변위로 변환한다
+            let start_local = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let start_host = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let weak_begin = Rc::downgrade(&self.0);
+            let sl_begin = start_local.clone();
+            let sh_begin = start_host.clone();
+            resize.connect_drag_begin(move |gesture, x, y| {
+                if let Some(inner) = weak_begin.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    sl_begin.set((x, y));
+                    let host_pt = gesture
+                        .widget()
+                        .and_then(|w| {
+                            w.compute_point(&inner.host, &graphene::Point::new(x as f32, y as f32))
+                        })
+                        .map(|p| (f64::from(p.x()), f64::from(p.y())))
+                        .unwrap_or((x, y));
+                    sh_begin.set(host_pt);
+                    let cb = inner.on_resize.borrow().as_ref().map(|(b, _, _)| b.clone());
+                    if let Some(on_begin) = cb {
+                        on_begin();
+                    }
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            let sl_upd = start_local.clone();
+            let sh_upd = start_host.clone();
+            resize.connect_drag_update(move |gesture, dx, dy| {
+                if let Some(inner) = weak.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    let (sx, sy) = sl_upd.get();
+                    let (hx0, hy0) = sh_upd.get();
+                    let (host_dx, host_dy) = gesture
+                        .widget()
+                        .and_then(|w| {
+                            w.compute_point(
+                                &inner.host,
+                                &graphene::Point::new((sx + dx) as f32, (sy + dy) as f32),
+                            )
+                        })
+                        .map(|p| (f64::from(p.x()) - hx0, f64::from(p.y()) - hy0))
+                        .unwrap_or((dx, dy));
+                    let cb = inner.on_resize.borrow().as_ref().map(|(_, u, _)| u.clone());
+                    if let Some(on_offset) = cb {
+                        on_offset(host_dx, host_dy);
+                    }
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            resize.connect_drag_end(move |_, _, _| {
+                if let Some(inner) = weak.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    let cb = inner.on_resize.borrow().as_ref().map(|(_, _, e)| e.clone());
+                    if let Some(on_end) = cb {
+                        on_end();
+                    }
+                }
+            });
+            grip.add_controller(resize);
         }
         let weak = Rc::downgrade(&self.0);
         self.0
@@ -571,13 +1191,26 @@ impl Inner {
                 self.sink.send(Output::Delete);
                 Some(self.repeat_delete())
             }
+            Action::Char(c)
+                if self.board.borrow().page() == layout::Page::Letters
+                    && !self.board.borrow().ctrl()
+                    && !self.is_composing() =>
+            {
+                layout::secondary_symbol(c)
+                    .map(|sym| self.arm_long_press(sequence.clone(), at, sym))
+            }
             _ => None,
         };
+        let space_anchor_x = point.map_or(0.0, |p| p.x());
         self.touches.borrow_mut().push(Touch {
             sequence,
             began: at,
+            began_point: point,
             over: Some(at),
             repeat,
+            space_anchor_x,
+            space_sliding: false,
+            secondary: None,
         });
         if key.action == Action::Shift {
             self.apply(Action::Shift);
@@ -590,34 +1223,96 @@ impl Inner {
         sequence: &Option<gdk::EventSequence>,
         point: Option<graphene::Point>,
     ) {
-        let mut touches = self.touches.borrow_mut();
-        let Some(touch) = touches.iter_mut().find(|touch| touch.sequence == *sequence) else {
-            return;
-        };
-        let under = if touch.began.0 == BAR_ROW {
-            self.bar_slot_at(point)
-        } else {
-            self.slot_at(point)
-        };
-        let typing = |at| {
-            self.key_at(at)
-                .is_some_and(|key| matches!(key.action, Action::Char(_)))
-        };
-        let over = match under {
-            Some(at) if at == touch.began => Some(at),
-            // 글자 키에서는 다른 글자 키로 밀 수 있다 (iPadOS)
-            Some(at) if typing(touch.began) && typing(at) => Some(at),
-            _ => None,
-        };
-        if over == touch.over {
-            return;
+        let mut cursor_steps: i32 = 0;
+        {
+            let mut touches = self.touches.borrow_mut();
+            let Some(touch) = touches.iter_mut().find(|touch| touch.sequence == *sequence) else {
+                return;
+            };
+            let began_key = self.key_at(touch.began);
+            // 조합 중이 아니고 preedit 보고가 지원될 때만 스페이스 막대 좌우 슬라이드 커서 이동을 활성화한다
+            if began_key
+                .as_ref()
+                .is_some_and(|key| key.action == Action::Space)
+                && self.composition_gestures_allowed()
+                && let Some(pt) = point
+            {
+                let (steps, new_anchor, active) = space_slide_steps(
+                    touch.space_anchor_x,
+                    pt.x(),
+                    touch.space_sliding,
+                    SPACE_SLIDE_START_PX,
+                    SPACE_SLIDE_STEP_PX,
+                );
+                touch.space_anchor_x = new_anchor;
+                touch.space_sliding = active;
+                if active {
+                    touch.over = Some(touch.began);
+                    cursor_steps = steps;
+                    // 슬라이드 중에는 일반 키 이탈 판정을 건너뛴다
+                    drop(touches);
+                    if cursor_steps != 0 {
+                        let special = if cursor_steps > 0 {
+                            Special::Right
+                        } else {
+                            Special::Left
+                        };
+                        for _ in 0..cursor_steps.unsigned_abs() {
+                            self.sink.send(Output::Key(special));
+                        }
+                    }
+                    return;
+                }
+            }
+            // 길게 누르기·아래로 쓸어 내리기로 보조 기호가 확정되면 그 키에 고정한다
+            if touch.secondary.is_some() {
+                touch.over = Some(touch.began);
+                return;
+            }
+            // 글자 쪽에서 아래로 쓸어 내리면 보조 기호로 즉시 전환한다 (preedit 보고 지원 + 비조합 시)
+            if let (Some(start), Some(cur)) = (touch.began_point, point)
+                && is_flick_down(start, cur)
+                && self.board.borrow().page() == layout::Page::Letters
+                && !self.board.borrow().ctrl()
+                && self.composition_gestures_allowed()
+                && let Some(Key {
+                    action: Action::Char(c),
+                    ..
+                }) = began_key
+                && let Some(sym) = layout::secondary_symbol(c)
+            {
+                stop(touch.repeat.take());
+                touch.secondary = Some(sym);
+                touch.over = Some(touch.began);
+                drop(touches);
+                self.show_pressed();
+                return;
+            }
+            let under = if touch.began.0 == BAR_ROW {
+                self.bar_slot_at(point)
+            } else {
+                self.slot_at(point)
+            };
+            let typing = |at| {
+                self.key_at(at)
+                    .is_some_and(|key| matches!(key.action, Action::Char(_)))
+            };
+            let over = match under {
+                Some(at) if at == touch.began => Some(at),
+                // 글자 키에서는 다른 글자 키로 밀 수 있다 (iPadOS)
+                Some(at) if typing(touch.began) && typing(at) => Some(at),
+                _ => None,
+            };
+            if over == touch.over {
+                return;
+            }
+            touch.over = over;
+            // 처음 키에서 벗어나면 지우기 되풀이 및 길게 누르기 타이머를 멈춘다
+            if over != Some(touch.began) {
+                stop(touch.repeat.take());
+            }
         }
-        touch.over = over;
-        // 지우기에서 벗어나면 되풀이를 멈춘다. 돌아와도 다시 되풀이하지 않는다
-        if over.is_none() {
-            stop(touch.repeat.take());
-        }
-        drop(touches);
+        let _ = cursor_steps;
         self.show_pressed();
     }
 
@@ -630,6 +1325,14 @@ impl Inner {
         };
         stop(touch.repeat);
         self.show_pressed();
+        // 스페이스 커서 슬라이드 후 떼기에서는 공백을 입력하지 않는다
+        if touch.space_sliding {
+            return;
+        }
+        if let Some(sym) = touch.secondary {
+            self.apply(Action::Char(sym));
+            return;
+        }
         let Some(key) = touch.over.and_then(|at| self.key_at(at)) else {
             return;
         };
@@ -646,6 +1349,45 @@ impl Inner {
         }
     }
 
+    /// 글자 키를 일정 시간 길게 누르면 보조 기호로 전환하고 미리 보기 풍선을 갱신한다
+    fn arm_long_press(
+        self: &Rc<Self>,
+        sequence: Option<gdk::EventSequence>,
+        at: (usize, u8),
+        symbol: char,
+    ) -> Rc<Cell<Option<glib::SourceId>>> {
+        let source = Rc::new(Cell::new(None));
+        let (weak, slot) = (Rc::downgrade(self), source.clone());
+        let timer = glib::timeout_add_local_once(LONG_PRESS_DELAY, move || {
+            slot.set(None);
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if !inner.composition_gestures_allowed()
+                || inner.board.borrow().page() != layout::Page::Letters
+                || inner.board.borrow().ctrl()
+            {
+                return;
+            }
+            let mut activated = false;
+            {
+                let mut touches = inner.touches.borrow_mut();
+                if let Some(touch) = touches
+                    .iter_mut()
+                    .find(|t| t.sequence == sequence && t.began == at && t.over == Some(at))
+                {
+                    touch.secondary = Some(symbol);
+                    activated = true;
+                }
+            }
+            if activated {
+                inner.show_pressed();
+            }
+        });
+        source.set(Some(timer));
+        source
+    }
+
     /// 후보를 글자판 자리에 펼치거나 접는다. 펼친 동안 글자판은 보이지 않고 눌리지 않는다
     fn expand(&self, expanded: bool) {
         if self.candidates.is_expanded() == expanded {
@@ -658,6 +1400,43 @@ impl Inner {
         self.grid.set_can_target(!expanded);
         self.grid
             .update_state(&[gtk::accessible::State::Hidden(expanded)]);
+        let cb = self.on_expand_changed.borrow().clone();
+        if let Some(cb) = cb {
+            cb(expanded);
+        }
+    }
+
+    fn is_composing(&self) -> bool {
+        !self.candidates.is_empty() || self.preedit_active.get()
+    }
+
+    fn composition_gestures_allowed(&self) -> bool {
+        self.preedit_supported.get() && !self.is_composing()
+    }
+
+    /// 조합(후보·preedit)이 시작되면 스페이스 슬라이드와 글자 키 길게 누르기/보조 기호만 해제하고,
+    /// 일반 키 입력(손가락을 떼는 순간 문자 출력)은 끊지 않는다
+    fn cancel_composition_incompatible_gestures(&self) {
+        let mut touches = self.touches.borrow_mut();
+        let mut idx = 0;
+        while idx < touches.len() {
+            if touches[idx].space_sliding {
+                let removed = touches.remove(idx);
+                stop(removed.repeat);
+                continue;
+            }
+            let began = touches[idx].began;
+            let is_char = self
+                .key_at(began)
+                .is_some_and(|key| matches!(key.action, Action::Char(_)));
+            if is_char {
+                stop(touches[idx].repeat.take());
+                touches[idx].secondary = None;
+            }
+            idx += 1;
+        }
+        drop(touches);
+        self.show_pressed();
     }
 
     fn strip(&self) -> Strip {
@@ -749,14 +1528,15 @@ impl Inner {
             placed
                 .iter()
                 .find(|key| Some(key.at) == touch.over && matches!(key.key.action, Action::Char(_)))
+                .map(|key| (key, touch.secondary))
         });
         match typing {
-            Some(key) => self.show_preview(key),
+            Some((key, secondary)) => self.show_preview(key, secondary),
             None => self.preview.set_visible(false),
         }
     }
 
-    fn show_preview(&self, key: &Placed) {
+    fn show_preview(&self, key: &Placed, secondary: Option<char>) {
         // 보이는 키는 칸에서 둘레의 여백(KEY_MARGIN)을 뺀 자리다. 키를 다시 만든 직후에도 맞도록 격자로 셈한다
         let slot = self.slot_rect(key.at, key.key.width);
         let margin = KEY_MARGIN as f32;
@@ -768,24 +1548,72 @@ impl Inner {
             self.preview.set_visible(false);
             return;
         };
+        let shown_secondary = secondary.map(|sym| layout::shown(self.board.borrow().script(), sym));
+        let preview_text = shown_secondary.as_deref().unwrap_or(label.as_str());
         let (face_width, face_height) = (slot.width() - 2.0 * margin, slot.height() - 2.0 * margin);
         let width = (face_width * PREVIEW_WIDTH).round();
         let height = (face_height * PREVIEW_HEIGHT).round();
         let room = (self.host.width() as f32 - width).max(0.0);
         let x = (origin.x() + (face_width - width) / 2.0).clamp(0.0, room);
         let y = (origin.y() - height - PREVIEW_GAP).max(0.0);
-        self.preview.set_label(label);
+        self.preview.set_label(preview_text);
         self.preview.set_size_request(width as i32, height as i32);
         self.preview.set_margin_start(x as i32);
         self.preview.set_margin_top(y as i32);
         self.preview.set_visible(true);
     }
 
-    /// 격자 좌표에서 그 자리 키의 칸. 격자는 46칸 × 4줄의 같은 크기 칸이므로 셈으로 안다. 키를 다시 만든
+    fn active_columns(&self) -> u8 {
+        if self.mode.get() == OskMode::Split {
+            layout::SPLIT_COLUMNS
+        } else {
+            COLUMNS
+        }
+    }
+
+    fn sync_mode_chrome(&self) {
+        let mode = self.mode.get();
+        let controls = self.shell_controls.get();
+        match mode {
+            OskMode::Floating => {
+                self.panel.add_css_class("floating");
+                self.panel.remove_css_class("split");
+            }
+            OskMode::Split => {
+                self.panel.remove_css_class("floating");
+                self.panel.add_css_class("split");
+            }
+            OskMode::Docked => {
+                self.panel.remove_css_class("floating");
+                self.panel.remove_css_class("split");
+            }
+        }
+        if let Some(toolbar) = &self.toolbar {
+            let (glyph, label_id) = match mode {
+                OskMode::Floating => ("❐", "keyboard-mode-floating"),
+                OskMode::Docked => ("▬", "keyboard-mode-docked"),
+                OskMode::Split => ("◫", "keyboard-mode-split"),
+            };
+            let label = self.tr.get(label_id);
+            toolbar.mode_btn.set_label(glyph);
+            toolbar.mode_btn.set_tooltip_text(Some(&label));
+            toolbar
+                .mode_btn
+                .update_property(&[gtk::accessible::Property::Label(&label)]);
+            let draggable = controls && mode == OskMode::Floating;
+            toolbar.drag_handle.set_can_target(draggable);
+            toolbar.drag_pill.set_visible(draggable);
+        }
+        if let Some(grip) = &self.resize_grip {
+            grip.set_visible(controls && mode == OskMode::Floating);
+        }
+    }
+
+    /// 격자 좌표에서 그 자리 키의 칸. 격자는 46칸(분체 모드에서는 64칸) × 4줄의 같은 크기 칸이므로 셈으로 안다. 키를 다시 만든
     /// 직후(Shift를 누른 뒤 등)에는 새 위젯이 다음 프레임에야 배치되므로, 위젯의 자리를 읽으면 빨리 친 키가 다른 키로 간다.
     /// 단축 줄은 키 격자 바로 위이고 칸의 너비가 같다
     fn slot_rect(&self, at: (usize, u8), width: u8) -> graphene::Rect {
-        let column = self.grid.width() as f32 / f32::from(COLUMNS);
+        let column = self.grid.width() as f32 / f32::from(self.active_columns());
         if at.0 == BAR_ROW {
             return graphene::Rect::new(
                 f32::from(at.1) * column,
@@ -804,12 +1632,21 @@ impl Inner {
     }
 
     /// 그 점의 키 자리. 먼저 그 점의 줄을 정하고 그 줄에서 가장 가까운 키를 고른다: 둘째 줄의 들여쓴 자리는 a(ㅁ)다.
-    /// 판의 여백이나 키 사이의 틈을 눌러도 키다
+    /// 판의 여백이나 키 사이의 틈을 눌러도 키다. 분체 모드의 가운데 투명 틈은 어느 키로도 잡지 않는다
     fn slot_at(&self, point: Option<graphene::Point>) -> Option<(usize, u8)> {
         let point = point?;
         let row_height = self.grid.height() as f32 / 4.0;
         if row_height <= 0.0 {
             return None;
+        }
+        if self.mode.get() == OskMode::Split {
+            let column = self.grid.width() as f32 / f32::from(layout::SPLIT_COLUMNS);
+            let gap_start = f32::from(layout::SPLIT_LEFT_COLUMNS) * column;
+            let gap_end =
+                f32::from(layout::SPLIT_LEFT_COLUMNS + layout::SPLIT_GAP_COLUMNS) * column;
+            if point.x() >= gap_start && point.x() <= gap_end {
+                return None;
+            }
         }
         let row = (point.y() / row_height).floor().clamp(0.0, 3.0) as usize;
         let mut nearest: Option<((usize, u8), f32)> = None;
@@ -849,9 +1686,15 @@ impl Inner {
     fn resize(&self) {
         let row = self.row.get();
         if let Some(room) = &self.room {
-            room.set_size_request(-1, preview_room(row));
+            let extra = if self.shell_controls.get() {
+                TOOLBAR_HEIGHT
+            } else {
+                0
+            };
+            let top_room = preview_room_with_extra(row, extra);
+            room.set_size_request(-1, top_room);
             self.root
-                .set_size_request(-1, preview_room(row) + panel_with_bar_height(row));
+                .set_size_request(-1, top_room + panel_with_bar_height(row) + extra);
         }
     }
 
@@ -861,26 +1704,48 @@ impl Inner {
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
-        let rows = self.board.borrow().rows(self.globe.get());
+        let rows = if self.mode.get() == OskMode::Split {
+            self.board.borrow().split_rows(self.globe.get())
+        } else {
+            self.board.borrow().rows(self.globe.get())
+        };
         let mut placed = Vec::new();
         self.rebuild_bar(&mut placed);
         for (row_index, row) in rows.iter().enumerate() {
             let mut column = 0u8;
             for slot in row {
-                if let Slot::Key(key) = slot {
-                    let slot_widget = self.key_widget(key, false);
-                    self.grid.attach(
-                        &slot_widget,
-                        i32::from(column),
-                        row_index as i32,
-                        i32::from(key.width),
-                        1,
-                    );
-                    placed.push(Placed {
-                        slot: slot_widget,
-                        key: key.clone(),
-                        at: (row_index, column),
-                    });
+                match slot {
+                    Slot::Key(key) => {
+                        let slot_widget = self.key_widget(key, false);
+                        self.grid.attach(
+                            &slot_widget,
+                            i32::from(column),
+                            row_index as i32,
+                            i32::from(key.width),
+                            1,
+                        );
+                        placed.push(Placed {
+                            slot: slot_widget,
+                            key: key.clone(),
+                            at: (row_index, column),
+                        });
+                    }
+                    Slot::Gap(width) if self.mode.get() == OskMode::Split => {
+                        // 분체 모드에서 가운데 투명 틈의 열 너비를 정확히 유지하기 위해 투명 자리채움을 둔다
+                        let gap = gtk::Box::builder()
+                            .can_target(false)
+                            .accessible_role(gtk::AccessibleRole::Presentation)
+                            .hexpand(true)
+                            .build();
+                        self.grid.attach(
+                            &gap,
+                            i32::from(column),
+                            row_index as i32,
+                            i32::from(*width),
+                            1,
+                        );
+                    }
+                    Slot::Gap(_) | Slot::Candidates(_) => {}
                 }
                 column += slot.width();
             }
@@ -898,7 +1763,7 @@ impl Inner {
         self.show_pressed();
     }
 
-    /// 단축 줄의 단추를 새로 만든다. 격자는 놓인 칸만 세므로 빈 칸도 채워 46칸을 지킨다: 내놓지 않는 단추의 자리가
+    /// 단축 줄의 단추를 새로 만든다. 격자는 놓인 칸만 세므로 빈 칸도 채워 46칸(분체 모드 64칸)을 지킨다: 내놓지 않는 단추의 자리가
     /// 비어 있어도 다른 단추가 움직이지 않는다
     fn rebuild_bar(&self, placed: &mut Vec<Placed>) {
         let Some(bar) = &self.bar else {
@@ -912,7 +1777,12 @@ impl Inner {
         // 한글이면 붙여넣기 옆에 한자 키를 둔다
         let hanja = self.board.borrow().script() == Script::Hangul;
         let (commands, console) = (self.commands.get(), self.console.get());
-        for slot in layout::bar(commands, hanja, console, ctrl, self.strip()) {
+        let bar_slots = if self.mode.get() == OskMode::Split {
+            layout::split_bar(commands, hanja, console, ctrl, self.strip())
+        } else {
+            layout::bar(commands, hanja, console, ctrl, self.strip())
+        };
+        for slot in bar_slots {
             let widget: gtk::Widget = match &slot {
                 Slot::Key(key) => {
                     let widget = self.key_widget(key, true);
@@ -925,6 +1795,7 @@ impl Inner {
                 }
                 Slot::Gap(_) => {
                     let gap = gtk::Box::builder()
+                        .can_target(false)
                         .accessible_role(gtk::AccessibleRole::Presentation)
                         .hexpand(true)
                         .build();
@@ -1119,6 +1990,56 @@ mod tests {
         // 단축 줄이 들어와도 셸의 창 높이(띠와 판)는 그대로다(68 + 280): 띠가 그만큼 줄었다
         assert_eq!(preview_room(68) + panel_with_bar_height(68), 348);
         assert_eq!(preview_room(MAX_ROW) + panel_with_bar_height(MAX_ROW), 411);
+    }
+
+    #[test]
+    fn scale_clamping_and_presets_work_cleanly() {
+        assert_eq!(clamp_scale(0.5), MIN_SCALE);
+        assert_eq!(clamp_scale(2.0), MAX_SCALE);
+        assert_eq!(clamp_scale(f64::NAN), SCALE_MEDIUM);
+        assert_eq!(clamp_scale(f64::INFINITY), SCALE_MEDIUM);
+        assert_eq!(scale_preset_label(SCALE_SMALL), "S");
+        assert_eq!(scale_preset_label(SCALE_MEDIUM), "M");
+        assert_eq!(scale_preset_label(SCALE_LARGE), "L");
+        assert_eq!(next_scale_preset(SCALE_SMALL), SCALE_MEDIUM);
+        assert_eq!(next_scale_preset(SCALE_MEDIUM), SCALE_LARGE);
+        assert_eq!(next_scale_preset(SCALE_LARGE), SCALE_SMALL);
+        // TB375FC logical 920px: base row 78px
+        assert_eq!(scaled_row_height(920, 1.0), 78);
+        assert_eq!(scaled_row_height(920, SCALE_SMALL), 66);
+        assert_eq!(scaled_row_height(920, SCALE_LARGE), 94);
+        assert!(scaled_row_height(920, MIN_SCALE) >= MIN_SCALED_ROW);
+        assert!(scaled_row_height(920, MAX_SCALE) <= MAX_SCALED_ROW);
+    }
+
+    #[test]
+    fn space_slide_steps_tracks_threshold_direction_and_non_finite_guards() {
+        // 임계값 미만 이동은 슬라이드를 켜지 않는다 (일반 스페이스 입력 유지)
+        assert_eq!(space_slide_steps(100.0, 117.0, false, 18.0, 24.0), (0, 100.0, false));
+        // 오른쪽 임계값 돌파 -> 즉시 +1, 기준점을 현재 위치로 갱신
+        assert_eq!(space_slide_steps(100.0, 120.0, false, 18.0, 24.0), (1, 120.0, true));
+        // 이후 24px마다 추가 이동
+        assert_eq!(space_slide_steps(120.0, 143.0, true, 18.0, 24.0), (0, 120.0, true));
+        assert_eq!(space_slide_steps(120.0, 145.0, true, 18.0, 24.0), (1, 144.0, true));
+        // 왼쪽으로 50px 되돌아가면 -2 스텝
+        assert_eq!(space_slide_steps(144.0, 94.0, true, 18.0, 24.0), (-2, 96.0, true));
+        // 비유한 좌표 및 잘못된 스텝 크기는 안전하게 무시
+        assert_eq!(space_slide_steps(f32::NAN, 100.0, false, 18.0, 24.0), (0, 0.0, false));
+        assert_eq!(space_slide_steps(100.0, f32::INFINITY, true, 18.0, 24.0), (0, 100.0, true));
+        assert_eq!(space_slide_steps(100.0, 150.0, true, 18.0, 0.0), (0, 100.0, true));
+    }
+
+    #[test]
+    fn flick_down_requires_predominantly_downward_drag() {
+        let start = graphene::Point::new(100.0, 40.0);
+        // 아래로 26px: 활성
+        assert!(is_flick_down(start, graphene::Point::new(106.0, 66.0)));
+        // 위로 쓸어 올리기 (단축 줄 방향): 비활성
+        assert!(!is_flick_down(start, graphene::Point::new(100.0, -20.0)));
+        // 가로 슬라이드 (다른 글자 키로 밀기): 비활성
+        assert!(!is_flick_down(start, graphene::Point::new(150.0, 66.0)));
+        // 짧은 터치 흔들림: 비활성
+        assert!(!is_flick_down(start, graphene::Point::new(100.0, 55.0)));
     }
 
     /// 보낸 키를 적어 둔다
