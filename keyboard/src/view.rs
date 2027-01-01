@@ -262,6 +262,8 @@ struct Inner {
     candidates: CandidateView,
     /// 입력기가 빈 문자열이 아닌 preedit 조합 중인지 (v3, 후보가 비어도 조합 보호)
     preedit_active: Cell<bool>,
+    /// 컴포지터가 v3 preedit 보고를 지원하는지 (v1/v2 컴포지터에서는 false = fail-closed)
+    preedit_supported: Cell<bool>,
     /// 미리 보기 풍선을 띄우는 겹치기와 풍선
     host: gtk::Overlay,
     preview: gtk::Label,
@@ -495,6 +497,7 @@ impl Keyboard {
             commands: Cell::default(),
             candidates,
             preedit_active: Cell::new(false),
+            preedit_supported: Cell::new(false),
             host,
             preview,
             placed: RefCell::default(),
@@ -895,6 +898,25 @@ impl Keyboard {
         self.0.revealer.reveals_child()
     }
 
+    /// 후보 펼침 판(글자판 위 오버레이)이 패널 안에서 시작하는 y 오프셋 (상단 도구 막대 + 단축 줄 높이)
+    pub fn candidate_sheet_top(&self) -> i32 {
+        let toolbar_h = self
+            .0
+            .toolbar
+            .as_ref()
+            .map_or(0, |t| t.container.height().max(0));
+        let bar_h = self.0.bar.as_ref().map_or(0, |b| b.height().max(0));
+        toolbar_h + bar_h
+    }
+
+    /// 컴포지터가 v3 preedit 이벤트를 지원하는지 설정한다 (미지원 시 조합 민감 제스처 fail-closed 차단)
+    pub fn set_preedit_supported(&self, supported: bool) {
+        self.0.preedit_supported.set(supported);
+        if !supported {
+            self.0.cancel_composition_incompatible_gestures();
+        }
+    }
+
     fn listen(&self) {
         self.listen_to_presses(self.0.grid.upcast_ref());
         if let Some(bar) = &self.0.bar {
@@ -1177,11 +1199,11 @@ impl Inner {
                 return;
             };
             let began_key = self.key_at(touch.began);
-            // 조합 중이 아닐 때만 스페이스 막대 좌우 슬라이드 커서 이동을 활성화한다
+            // 조합 중이 아니고 preedit 보고가 지원될 때만 스페이스 막대 좌우 슬라이드 커서 이동을 활성화한다
             if began_key
                 .as_ref()
                 .is_some_and(|key| key.action == Action::Space)
-                && !self.is_composing()
+                && self.composition_gestures_allowed()
                 && let Some(pt) = point
             {
                 let (steps, new_anchor, active) = space_slide_steps(
@@ -1216,12 +1238,12 @@ impl Inner {
                 touch.over = Some(touch.began);
                 return;
             }
-            // 글자 쪽에서 아래로 쓸어 내리면 보조 기호로 즉시 전환한다
+            // 글자 쪽에서 아래로 쓸어 내리면 보조 기호로 즉시 전환한다 (preedit 보고 지원 + 비조합 시)
             if let (Some(start), Some(cur)) = (touch.began_point, point)
                 && is_flick_down(start, cur)
                 && self.board.borrow().page() == layout::Page::Letters
                 && !self.board.borrow().ctrl()
-                && !self.is_composing()
+                && self.composition_gestures_allowed()
                 && let Some(Key {
                     action: Action::Char(c),
                     ..
@@ -1310,7 +1332,7 @@ impl Inner {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if inner.is_composing()
+            if !inner.composition_gestures_allowed()
                 || inner.board.borrow().page() != layout::Page::Letters
                 || inner.board.borrow().ctrl()
             {
@@ -1355,6 +1377,10 @@ impl Inner {
 
     fn is_composing(&self) -> bool {
         !self.candidates.is_empty() || self.preedit_active.get()
+    }
+
+    fn composition_gestures_allowed(&self) -> bool {
+        self.preedit_supported.get() && !self.is_composing()
     }
 
     /// 조합(후보·preedit)이 시작되면 스페이스 슬라이드와 글자 키 길게 누르기/보조 기호만 해제하고,

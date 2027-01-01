@@ -2884,6 +2884,24 @@ impl BuntState {
 impl SelectionHandler for BuntState {
     type SelectionUserData = Arc<Image>;
 
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if ty == SelectionTarget::Clipboard {
+            let token = source.as_ref().and_then(|src| {
+                src.mime_types().iter().find_map(|mime| {
+                    mime.strip_prefix("application/x-buntos-quick-paste-")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|&t| t != 0)
+                })
+            });
+            self.osk.set_quick_paste_selection_token(token);
+        }
+    }
+
     fn send_selection(
         &mut self,
         _ty: SelectionTarget,

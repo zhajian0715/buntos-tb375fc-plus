@@ -54,7 +54,7 @@ new file mode 100644
 index 000000000..a2a13bc93
 --- /dev/null
 +++ b/drivers/iio/light/tb375fc_scp.c
-@@ -0,0 +1,898 @@
+@@ -0,0 +1,899 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TB375FC (MT6897) SCP sensor hub: ambient light as an IIO device.

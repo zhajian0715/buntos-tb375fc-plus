@@ -286,36 +286,85 @@ fn is_secret(hint: WEnum<ContentHint>, purpose: WEnum<ContentPurpose>) -> bool {
     ) || matches!(hint, WEnum::Value(hint) if hint.contains(ContentHint::HiddenText))
 }
 
-/// 빠른 붙여넣기 칩을 허용할 수 있는 명시적 안전 content_type인지 (fail-closed).
-/// 앱이 set_content_type을 알리지 않았거나, 알 수 없는 enum 값, 암호/PIN/터미널, HiddenText 또는
-/// SensitiveData(사생활 보호 창) 힌트가 있으면 모두 거부한다.
-fn is_safe_quick_paste_content_type(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickPasteContentSafety {
+    /// 암호·PIN·터미널·HiddenText·SensitiveData 또는 알 수 없는 값
+    Unsafe,
+    /// ContentPurpose::Normal (Firefox 등 암호 칸에서도 (0,0)을 보내는 모호 클라이언트에는 거부)
+    Normal,
+    /// Url·Email·Number·Name 등 명시적 비암호 특수 목적
+    ExplicitNonNormal,
+}
+
+/// 암호 칸에서도 set_content_type(0, 0)을 보낼 수 있는 웹 브라우저·WebView·비밀번호 관리자 클라이언트인지
+fn is_ambiguous_password_client(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const AMBIGUOUS: &[&str] = &[
+        "firefox",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "zen",
+        "torbrowser",
+        "chromium",
+        "chrome",
+        "brave",
+        "vivaldi",
+        "edge",
+        "epiphany",
+        "webkit",
+        "opera",
+        "midori",
+        "keepass",
+        "bitwarden",
+        "1password",
+    ];
+    AMBIGUOUS.iter().any(|needle| lower.contains(needle))
+}
+
+/// 빠른 붙여넣기 칩을 허용할 수 있는 명시적 안전 content_type 분류 (fail-closed).
+fn classify_quick_paste_content_type(
     hint: WEnum<ContentHint>,
     purpose: WEnum<ContentPurpose>,
-) -> bool {
+) -> QuickPasteContentSafety {
     let WEnum::Value(hint) = hint else {
-        return false;
+        return QuickPasteContentSafety::Unsafe;
     };
     let WEnum::Value(purpose) = purpose else {
-        return false;
+        return QuickPasteContentSafety::Unsafe;
     };
     if hint.contains(ContentHint::HiddenText) || hint.contains(ContentHint::SensitiveData) {
-        return false;
+        return QuickPasteContentSafety::Unsafe;
     }
-    matches!(
-        purpose,
-        ContentPurpose::Normal
-            | ContentPurpose::Alpha
-            | ContentPurpose::Digits
-            | ContentPurpose::Number
-            | ContentPurpose::Phone
-            | ContentPurpose::Url
-            | ContentPurpose::Email
-            | ContentPurpose::Name
-            | ContentPurpose::Date
-            | ContentPurpose::Time
-            | ContentPurpose::Datetime
-    )
+    match purpose {
+        ContentPurpose::Normal => QuickPasteContentSafety::Normal,
+        ContentPurpose::Alpha
+        | ContentPurpose::Digits
+        | ContentPurpose::Number
+        | ContentPurpose::Phone
+        | ContentPurpose::Url
+        | ContentPurpose::Email
+        | ContentPurpose::Name
+        | ContentPurpose::Date
+        | ContentPurpose::Time
+        | ContentPurpose::Datetime => QuickPasteContentSafety::ExplicitNonNormal,
+        _ => QuickPasteContentSafety::Unsafe,
+    }
+}
+
+fn is_safe_quick_paste_for_client(
+    hint: WEnum<ContentHint>,
+    purpose: WEnum<ContentPurpose>,
+    app_id: &str,
+) -> bool {
+    match classify_quick_paste_content_type(hint, purpose) {
+        QuickPasteContentSafety::Unsafe => false,
+        QuickPasteContentSafety::Normal => !is_ambiguous_password_client(app_id),
+        QuickPasteContentSafety::ExplicitNonNormal => true,
+    }
 }
 
 impl OskKey {
@@ -402,14 +451,20 @@ pub struct OskState {
     terminal: Option<ObjectId>,
     /// 암호 칸이라고 알린 글 입력 객체 (set_content_type, [`is_secret`])
     secret: Option<ObjectId>,
-    /// 명시적 안전 content_type을 알린 글 입력 객체 (빠른 붙여넣기 칩 fail-closed 판정용)
-    content_type_safe: Option<ObjectId>,
+    /// 명시적 안전 content_type을 알린 글 입력 객체와 안전 등급 (빠른 붙여넣기 칩 fail-closed 판정용)
+    content_type_safe: Option<(ObjectId, QuickPasteContentSafety)>,
     /// 마지막으로 알린 단축 줄의 명령
     commands: EditCommands,
     /// 마지막으로 알린 입력기 preedit 조합 상태
     published_preedit: bool,
-    /// 마지막으로 알린 빠른 붙여넣기 칩 허용 상태
-    published_quick_paste: bool,
+    /// 마지막으로 알린 빠른 붙여넣기 칩 허용 상태와 포커스 세대 번호
+    published_quick_paste: (bool, u32),
+    /// 현재 활성 글 입력 대상의 단조 증가 세대 번호 (포커스·활성·content_type·잠금 변경 시 증가)
+    focus_generation: u32,
+    /// 마지막으로 관측한 (활성 text_input ID, 포커스 표면 ID)
+    last_focus_identity: Option<(ObjectId, Option<ObjectId>)>,
+    /// 현재 활성 클립보드 선택이 빠른 붙여넣기용 토큰 MIME을 갖고 있을 때 그 토큰
+    quick_paste_selection_token: Option<u32>,
     /// 마지막으로 알린 글 커서 사각형 (표면 루트와 전역 논리 좌표)
     last_cursor: Option<(WlSurface, Rectangle<i32, Logical>)>,
     /// 조용한 재터치 타이머 세대 번호 (새 입력·취소·Enable·Disable이 오면 무효화)
@@ -435,7 +490,10 @@ impl OskState {
             content_type_safe: None,
             commands: EditCommands::ALL,
             published_preedit: false,
-            published_quick_paste: false,
+            published_quick_paste: (false, 0),
+            focus_generation: 1,
+            last_focus_identity: None,
+            quick_paste_selection_token: None,
             last_cursor: None,
             quiet_tap_turn: 0,
             last_shown_at: std::cell::Cell::new(None),
@@ -450,6 +508,15 @@ impl OskState {
 
     pub(crate) fn blur_enabled(&self) -> bool {
         self.presentation.blur
+    }
+
+    pub(crate) fn set_quick_paste_selection_token(&mut self, token: Option<u32>) {
+        self.quick_paste_selection_token = token;
+    }
+
+    fn bump_focus_generation(&mut self) {
+        let next = self.focus_generation.wrapping_add(1);
+        self.focus_generation = if next == 0 { 1 } else { next };
     }
 
     /// 글 입력 객체가 내용의 종류를 알렸다 (ime.rs)
@@ -471,10 +538,26 @@ impl OskState {
             matches!(purpose, WEnum::Value(ContentPurpose::Terminal)),
         );
         remember(&mut self.secret, is_secret(hint, purpose));
-        remember(
-            &mut self.content_type_safe,
-            is_safe_quick_paste_content_type(hint, purpose),
-        );
+        let safety = classify_quick_paste_content_type(hint, purpose);
+        let next_safe = match safety {
+            QuickPasteContentSafety::Unsafe => None,
+            QuickPasteContentSafety::Normal | QuickPasteContentSafety::ExplicitNonNormal => {
+                Some((text_input.id(), safety))
+            }
+        };
+        if next_safe.is_some() {
+            if self.content_type_safe != next_safe {
+                self.content_type_safe = next_safe;
+                self.bump_focus_generation();
+            }
+        } else if self
+            .content_type_safe
+            .as_ref()
+            .is_some_and(|(id, _)| *id == text_input.id())
+        {
+            self.content_type_safe = None;
+            self.bump_focus_generation();
+        }
     }
 }
 
@@ -810,7 +893,11 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                     // text_input 처리 시 최신 정책을 보장한다
                     send_commands(resource, state.osk.commands);
                     send_preedit(resource, state.osk.published_preedit);
-                    send_quick_paste_eligible(resource, state.osk.published_quick_paste);
+                    send_quick_paste_eligible(
+                        resource,
+                        state.osk.published_quick_paste.0,
+                        state.osk.published_quick_paste.1,
+                    );
                     resource.text_input(u32::from(state.osk.published));
                     state.osk.watchers.push(resource.clone());
                 }
@@ -839,8 +926,11 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                     state.queue_redraw_all();
                 }
             }
-            bunt_osk_v1::Request::QuickPaste => {
-                if let Err(refused) = state.on_screen_quick_paste() {
+            bunt_osk_v1::Request::QuickPaste {
+                generation,
+                selection_token,
+            } => {
+                if let Err(refused) = state.on_screen_quick_paste(generation, selection_token) {
                     tracing::debug!("on-screen keyboard: dropped quick_paste: {refused:?}");
                 }
             }
@@ -877,9 +967,9 @@ fn send_preedit(watcher: &BuntOskV1, active: bool) {
     }
 }
 
-fn send_quick_paste_eligible(watcher: &BuntOskV1, eligible: bool) {
+fn send_quick_paste_eligible(watcher: &BuntOskV1, eligible: bool, generation: u32) {
     if watcher.version() >= bunt_osk_v1::EVT_QUICK_PASTE_ELIGIBLE_SINCE {
-        watcher.quick_paste_eligible(u32::from(eligible));
+        watcher.quick_paste_eligible(u32::from(eligible), if eligible { generation } else { 0 });
     }
 }
 
@@ -1007,15 +1097,38 @@ impl BuntState {
             .tapped(to_app, std::time::Instant::now());
     }
 
-    /// 빠른 붙여넣기 칩 실행: 실행 시점에 포커스·잠금·암호/터미널·content_type·preedit 조건을 다시 검증한다
-    fn on_screen_quick_paste(&mut self) -> Result<(), KeysRefused> {
+    /// 빠른 붙여넣기 칩 실행: 실행 시점에 포커스 세대·활성 클립보드 선택 토큰·잠금·암호/터미널·content_type·preedit을
+    /// 모두 다시 검증한다. 대상 칸이 바뀌었거나 다른 클라이언트가 클립보드를 덮어썼으면 조용히 거부한다
+    fn on_screen_quick_paste(
+        &mut self,
+        generation: u32,
+        selection_token: u32,
+    ) -> Result<(), KeysRefused> {
         if self.session_lock.is_locked() {
             return Err(KeysRefused::Locked);
         }
-        if !self.quick_paste_eligible() {
+        let current_focus = self.current_focus_identity();
+        if current_focus != self.osk.last_focus_identity {
+            self.osk.last_focus_identity = current_focus;
+            self.osk.bump_focus_generation();
+        }
+        if generation == 0
+            || generation != self.osk.focus_generation
+            || selection_token == 0
+            || self.osk.quick_paste_selection_token != Some(selection_token)
+            || !self.quick_paste_eligible()
+        {
             return Err(KeysRefused::NotOffered(EditCommand::Paste));
         }
         self.on_screen_command(EditCommand::Paste)
+    }
+
+    fn current_focus_identity(&self) -> Option<(ObjectId, Option<ObjectId>)> {
+        let mut ti_id = None;
+        self.seat
+            .text_input()
+            .with_active_text_input(|text_input, _| ti_id = Some(text_input.id()));
+        ti_id.map(|id| (id, self.keyboard_focus().map(|s| s.id())))
     }
 
     /// 지금 켜진 글 입력이 암호 칸이라고 알렸는지
@@ -1030,16 +1143,25 @@ impl BuntState {
         found
     }
 
-    /// 지금 켜진 글 입력이 명시적 안전 content_type을 알렸는지
+    /// 지금 켜진 글 입력이 명시적 안전 content_type을 알렸는지 (모호한 브라우저 Normal 칸은 거부)
     fn safe_content_type_field(&self) -> bool {
-        let Some(safe) = &self.osk.content_type_safe else {
+        let Some((safe_id, safety)) = &self.osk.content_type_safe else {
             return false;
         };
         let mut found = false;
         self.seat
             .text_input()
-            .with_active_text_input(|text_input, _| found = text_input.id() == *safe);
-        found
+            .with_active_text_input(|text_input, _| found = text_input.id() == *safe_id);
+        if !found {
+            return false;
+        }
+        match safety {
+            QuickPasteContentSafety::Unsafe => false,
+            QuickPasteContentSafety::ExplicitNonNormal => true,
+            QuickPasteContentSafety::Normal => self.keyboard_focus().is_some_and(|surface| {
+                !is_ambiguous_password_client(&self.focus_info(&surface).app_id)
+            }),
+        }
     }
 
     /// 현재 포커스된 글 칸이 빠른 붙여넣기 칩을 허용하는지 (fail-closed)
@@ -1081,11 +1203,28 @@ impl BuntState {
                 send_preedit(watcher, preedit);
             }
         }
+        let current_focus = if active {
+            self.current_focus_identity()
+        } else {
+            None
+        };
+        if current_focus != self.osk.last_focus_identity {
+            self.osk.last_focus_identity = current_focus;
+            self.osk.bump_focus_generation();
+        }
         let quick_paste = self.quick_paste_eligible();
-        if quick_paste != self.osk.published_quick_paste {
-            self.osk.published_quick_paste = quick_paste;
+        let quick_paste_state = (
+            quick_paste,
+            if quick_paste {
+                self.osk.focus_generation
+            } else {
+                0
+            },
+        );
+        if quick_paste_state != self.osk.published_quick_paste {
+            self.osk.published_quick_paste = quick_paste_state;
             for watcher in &self.osk.watchers {
-                send_quick_paste_eligible(watcher, quick_paste);
+                send_quick_paste_eligible(watcher, quick_paste_state.0, quick_paste_state.1);
             }
         }
         if active != self.osk.published {
@@ -1239,9 +1378,15 @@ impl BuntState {
         if self.osk.terminal.as_ref() == Some(&text_input.id()) {
             self.osk.terminal = None;
         }
-        if self.osk.content_type_safe.as_ref() == Some(&text_input.id()) {
+        if self
+            .osk
+            .content_type_safe
+            .as_ref()
+            .is_some_and(|(id, _)| *id == text_input.id())
+        {
             self.osk.content_type_safe = None;
         }
+        self.osk.bump_focus_generation();
         self.osk.tap.enable_in_cycle = true;
         let handle = self.seat.text_input();
         let mut again = false;
@@ -1745,45 +1890,73 @@ mod tests {
     #[test]
     fn safe_quick_paste_requires_explicit_non_secret_non_terminal_content_type() {
         let none = WEnum::Value(ContentHint::None);
-        assert!(is_safe_quick_paste_content_type(
+        // 네이티브 일반 앱의 Normal 칸은 허용
+        assert!(is_safe_quick_paste_for_client(
             none,
-            WEnum::Value(ContentPurpose::Normal)
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
         ));
-        assert!(is_safe_quick_paste_content_type(
+        // Firefox·Chromium 등 암호 칸에서도 (0,0)을 보낼 수 있는 모호 클라이언트의 Normal 칸은 거부
+        assert!(!is_safe_quick_paste_for_client(
             none,
-            WEnum::Value(ContentPurpose::Email)
+            WEnum::Value(ContentPurpose::Normal),
+            "firefox"
         ));
-        assert!(is_safe_quick_paste_content_type(
+        assert!(!is_safe_quick_paste_for_client(
             none,
-            WEnum::Value(ContentPurpose::Url)
+            WEnum::Value(ContentPurpose::Normal),
+            "org.mozilla.firefox"
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        assert!(!is_safe_quick_paste_for_client(
             none,
-            WEnum::Value(ContentPurpose::Password)
+            WEnum::Value(ContentPurpose::Normal),
+            ""
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        // 명시적 비암호 특수 목적(Email/Url)은 브라우저에서도 허용
+        assert!(is_safe_quick_paste_for_client(
             none,
-            WEnum::Value(ContentPurpose::Pin)
+            WEnum::Value(ContentPurpose::Email),
+            "firefox"
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        assert!(is_safe_quick_paste_for_client(
             none,
-            WEnum::Value(ContentPurpose::Terminal)
+            WEnum::Value(ContentPurpose::Url),
+            "firefox"
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Password),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Pin),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Terminal),
+            "org.buntos.Notes"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
             WEnum::Value(ContentHint::HiddenText),
-            WEnum::Value(ContentPurpose::Normal)
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        assert!(!is_safe_quick_paste_for_client(
             WEnum::Value(ContentHint::SensitiveData),
-            WEnum::Value(ContentPurpose::Normal)
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        assert!(!is_safe_quick_paste_for_client(
             WEnum::Unknown(0x1000_0000),
-            WEnum::Value(ContentPurpose::Normal)
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.Notes"
         ));
-        assert!(!is_safe_quick_paste_content_type(
+        assert!(!is_safe_quick_paste_for_client(
             none,
-            WEnum::Unknown(99)
+            WEnum::Unknown(99),
+            "org.buntos.Notes"
         ));
     }
 

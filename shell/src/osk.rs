@@ -245,16 +245,18 @@ impl OskConfig {
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
+        // create_new(true)가 실패하면 기존 파일을 건드리지 않도록 생성 성공 이후에만 정리한다
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
             file.write_all(serialized.as_bytes())?;
             file.flush()?;
             file.sync_all()?;
             Ok(())
         })();
+        drop(file);
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp);
             return Err(err);
@@ -263,10 +265,8 @@ impl OskConfig {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
     }
@@ -373,7 +373,8 @@ fn apply_floating_drag(
 
 /// 창의 Wayland 입력 영역 사각형 목록을 계산한다.
 /// 분체(Split) 모드에서는 가운데 투명 틈을 제외한 좌·우 두 사각형을 돌려주어 아래 앱으로 입력이 바로 통과한다.
-/// 단, 후보 펼침 판이 열렸을 때는 6열 전체가 터치·클릭을 받아야 하므로 전체 폭을 반환한다.
+/// 후보 펼침 판이 열렸을 때는 실제 후보 판이 덮는 글자판 영역(sheet_top..panel)만 전체 폭으로 복원하고,
+/// 상단 단축 줄의 투명 중앙 틈(0..sheet_top)은 그대로 통과시킨다.
 /// 극단적으로 좁은 창(왼쪽 날개 < 120px)에서만 상단 도구 막대 단추가 가려지지 않도록 도구 막대 띠를 추가한다.
 #[allow(clippy::too_many_arguments)]
 fn input_rects(
@@ -385,18 +386,38 @@ fn input_rects(
     panel: i32,
     split_gap: Option<(f64, f64)>,
     candidates_expanded: bool,
+    sheet_top: i32,
 ) -> Vec<(i32, i32, i32, i32)> {
     if width <= 0 || panel <= 0 {
         return Vec::new();
     }
     let y = dy + room;
     if mode == OskMode::Split
-        && !candidates_expanded
         && let Some((gap_start, gap_end)) = split_gap
     {
         let left_w = (f64::from(width) * gap_start.clamp(0.0, 1.0)).floor() as i32;
         let right_x = (f64::from(width) * gap_end.clamp(0.0, 1.0)).ceil() as i32;
         let right_w = (width - right_x).max(0);
+        if candidates_expanded {
+            let strip_h = sheet_top.clamp(0, panel);
+            let sheet_h = panel - strip_h;
+            let mut rects = Vec::with_capacity(4);
+            if strip_h > 0 {
+                if left_w > 0 {
+                    rects.push((dx, y, left_w, strip_h));
+                }
+                if right_w > 0 {
+                    rects.push((dx + right_x, y, right_w, strip_h));
+                }
+                if left_w < 120 {
+                    rects.push((dx, y, width, TOOLBAR_HEIGHT.min(strip_h)));
+                }
+            }
+            if sheet_h > 0 {
+                rects.push((dx, y + strip_h, width, sheet_h));
+            }
+            return rects;
+        }
         let mut rects = Vec::with_capacity(3);
         if left_w > 0 {
             rects.push((dx, y, left_w, panel));
@@ -425,6 +446,8 @@ struct Inner {
     text_input_active: Cell<bool>,
     /// 컴포지터 v3가 명시적으로 알린 빠른 붙여넣기 허용 여부 (초기 false = fail-closed)
     compositor_quick_paste_eligible: Cell<bool>,
+    /// 컴포지터 v3가 발급한 빠른 붙여넣기 포커스 세대 번호 (0 = 미승인)
+    quick_paste_generation: Cell<u32>,
     /// 현재 입력 칸에 대해 컴포지터가 명시적으로 알린 edit_commands (수신 전 None = fail-closed)
     last_commands: Cell<Option<Commands>>,
     /// 현재 입력기 후보 표시 여부 (조합 중에는 빠른 붙여넣기 칩을 숨긴다)
@@ -482,6 +505,7 @@ impl Osk {
         keyboard.set_scale(config.scale);
 
         // layer_window가 키보드를 받지 않게(KeyboardMode::None) 둔다
+        keyboard.set_preedit_supported(compositor.supports_presentation());
         let window = crate::layer_window(app, NAMESPACE);
         window.set_layer(Layer::Overlay);
         window.set_exclusive_zone(-1);
@@ -497,6 +521,7 @@ impl Osk {
             config: Cell::new(config),
             text_input_active: Cell::new(false),
             compositor_quick_paste_eligible: Cell::new(false),
+            quick_paste_generation: Cell::new(0),
             last_commands: Cell::new(None),
             has_candidates: Cell::new(false),
             has_preedit: Cell::new(false),
@@ -934,6 +959,7 @@ impl Osk {
                 panel,
                 inner.keyboard.split_gap_ratios(),
                 inner.keyboard.is_candidates_expanded(),
+                inner.keyboard.candidate_sheet_top(),
             ) {
                 let _ = region.union_rectangle(&gtk::cairo::RectangleInt::new(x, y, w, h));
             }
@@ -964,6 +990,7 @@ impl Osk {
                     self.0.has_candidates.set(false);
                     if !active {
                         self.0.compositor_quick_paste_eligible.set(false);
+                        self.0.quick_paste_generation.set(0);
                         self.0.has_preedit.set(false);
                         self.0.keyboard.set_preedit_active(false);
                         self.0.pending_quick_paste.set(None);
@@ -990,8 +1017,16 @@ impl Osk {
                     self.0.keyboard.set_preedit_active(active);
                     dirty_quick_paste = true;
                 }
-                TextInputEvent::QuickPasteEligible(eligible) => {
-                    self.0.compositor_quick_paste_eligible.set(eligible);
+                TextInputEvent::QuickPasteEligible {
+                    eligible,
+                    generation,
+                } => {
+                    self.0
+                        .compositor_quick_paste_eligible
+                        .set(eligible && generation != 0);
+                    self.0
+                        .quick_paste_generation
+                        .set(if eligible { generation } else { 0 });
                     dirty_quick_paste = true;
                 }
             }
@@ -1073,16 +1108,21 @@ impl Osk {
             self.sync_quick_paste();
             return;
         }
-        // pick()은 컴포지터와 roundtrip으로 선택 반영을 동기화한 뒤 성공 시에만 true를 돌려준다.
-        // 실패하면 붙여넣기 키를 보내지 않아 이전 클립보드 내용이 잘못 붙여넣어지는 사고를 막는다.
-        inner.dismissed_clipboard_id.set(Some(item_id));
-        inner.pending_quick_paste.set(None);
-        inner.keyboard.set_quick_paste(None);
-        if !inner.clipboard.pick(item_id) {
+        let generation = inner.quick_paste_generation.get();
+        if generation == 0 {
             self.sync_quick_paste();
             return;
         }
-        inner.compositor.quick_paste();
+        // pick_for_quick_paste()는 고유 선택 토큰 MIME을 싣고 컴포지터 roundtrip 후에도 소스가
+        // 취소·대체되지 않았는지 확인한 뒤 토큰을 돌려준다.
+        inner.dismissed_clipboard_id.set(Some(item_id));
+        inner.pending_quick_paste.set(None);
+        inner.keyboard.set_quick_paste(None);
+        let Some(selection_token) = inner.clipboard.pick_for_quick_paste(item_id) else {
+            self.sync_quick_paste();
+            return;
+        };
+        inner.compositor.quick_paste(generation, selection_token);
     }
 
     fn read_every(&self, interval: Duration) {
@@ -1388,7 +1428,7 @@ mod tests {
     #[test]
     fn split_mode_input_region_excludes_center_corridor() {
         let gap = Some((22.0 / 64.0, 38.0 / 64.0));
-        let rects = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap, false);
+        let rects = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap, false, 88);
         assert_eq!(rects.len(), 2);
         let (lx, ly, lw, lh) = rects[0];
         let (rx, ry, rw, rh) = rects[1];
@@ -1400,12 +1440,20 @@ mod tests {
         // 가운데 368px 구간(506..874)은 입력 영역에서 완전히 제외되어 아래 앱으로 통과한다
         assert!(rx - (lx + lw) == 368);
 
-        // 후보 펼침 판이 열리면 6열 전체가 입력을 받아야 하므로 전체 폭을 반환한다
-        let expanded = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap, true);
-        assert_eq!(expanded, vec![(0, 12, 1472, 360)]);
+        // 후보 펼침 판이 열리면 상단 도구·단축 줄(88px)의 투명 중앙 틈은 그대로 통과시키고,
+        // 실제 후보 판이 덮는 글자판 영역(y=12+88..372)만 전체 폭을 받는다
+        let expanded = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap, true, 88);
+        assert_eq!(
+            expanded,
+            vec![
+                (0, 12, 506, 88),
+                (874, 12, 1472 - 874, 88),
+                (0, 100, 1472, 272),
+            ]
+        );
 
         // Floating/Docked 모드는 단일 사각형
-        let docked = input_rects(OskMode::Docked, 0, 0, 20, 1472, 360, None, false);
+        let docked = input_rects(OskMode::Docked, 0, 0, 20, 1472, 360, None, false, 88);
         assert_eq!(docked, vec![(0, 20, 1472, 360)]);
     }
 

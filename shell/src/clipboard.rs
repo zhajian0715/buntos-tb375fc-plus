@@ -154,15 +154,31 @@ impl ClipboardHistory {
         self.0.listeners.borrow_mut().push(Box::new(listener));
     }
 
-    /// 고른 항목을 클립보드에 넣는다. 컴포지터와 roundtrip으로 선택 반영을 확인한 뒤 true를 돌려준다
+    /// 고른 항목을 클립보드에 넣는다. 컴포지터와 roundtrip으로 선택 반영과 소유권을 확인한 뒤 true를 돌려준다
     pub fn pick(&self, id: u64) -> bool {
+        self.pick_with_token(id, None)
+    }
+
+    /// 빠른 붙여넣기 전용: 고유 선택 토큰 MIME을 함께 제안하고 roundtrip 이후에도 해당 소스가
+    /// 취소되지 않고 현재 활성 선택으로 유지되는지 검증한 뒤 토큰을 돌려준다
+    pub fn pick_for_quick_paste(&self, id: u64) -> Option<u32> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
+        let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if token == 0 {
+            token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed).max(1);
+        }
+        self.pick_with_token(id, Some(token)).then_some(token)
+    }
+
+    fn pick_with_token(&self, id: u64, quick_paste_token: Option<u32>) -> bool {
         let Some(item) = self.0.history.borrow().get(id) else {
             return false;
         };
         let Some(link) = self.0.link.borrow().clone() else {
             return false;
         };
-        let Ok(events) = link.offer(item) else {
+        let Ok(events) = link.offer(item, quick_paste_token) else {
             return false;
         };
         for event in events {
@@ -538,8 +554,8 @@ impl Link {
     }
 
     /// 항목을 클립보드에 내놓고 컴포지터와 roundtrip으로 선택 설정을 동기화한다.
-    /// 장치 연결이 끊겼거나 roundtrip에 실패하면 Err를 돌려준다.
-    fn offer(&self, item: Rc<Item>) -> Result<Vec<Event>, String> {
+    /// 장치 연결이 끊겼거나 roundtrip 실패, 또는 roundtrip 도중 소스가 취소/대체되면 Err를 돌려준다.
+    fn offer(&self, item: Rc<Item>, quick_paste_token: Option<u32>) -> Result<Vec<Event>, String> {
         let mut queue = self.queue.borrow_mut();
         let mut state = self.state.borrow_mut();
         let (Some(manager), Some(device)) = (state.manager.as_ref(), state.device.as_ref()) else {
@@ -550,9 +566,17 @@ impl Link {
             source.offer((*mime).to_owned());
         }
         source.offer(OWN_MIME.to_owned());
+        if let Some(token) = quick_paste_token {
+            source.offer(format!("application/x-buntos-quick-paste-{token}"));
+        }
         device.set_selection(Some(&source));
-        state.sources.push((source, item));
+        state.sources.push((source.clone(), item));
         queue.roundtrip(&mut state).map_err(|err| err.to_string())?;
+        // roundtrip 후에도 우리가 제안한 소스가 취소되지 않았는지 확인한다
+        let still_active = state.sources.iter().any(|(known, _)| known == &source);
+        if !still_active {
+            return Err("clipboard selection source was cancelled before confirmation".into());
+        }
         Ok(std::mem::take(&mut state.events))
     }
 }

@@ -85,8 +85,8 @@ pub enum TextInputEvent {
     Candidates(Candidates),
     /// 입력기가 조합 중인 글자(preedit)를 표시하고 있는지 (v3)
     Preedit(bool),
-    /// 현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 (v3, fail-closed)
-    QuickPasteEligible(bool),
+    /// 현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 및 포커스 세대 번호 (v3, fail-closed)
+    QuickPasteEligible { eligible: bool, generation: u32 },
 }
 
 /// 컴포지터의 화면 키보드. 복제해도 같은 연결을 가리킨다. 버릴 때 destroy를 보내지 않는다: 연결은 GTK의 것이라
@@ -183,11 +183,11 @@ impl CompositorKeyboard {
         }
     }
 
-    /// 빠른 붙여넣기 칩 실행 요청. 컴포지터가 실행 시점에 포커스·암호·터미널·조합 여부를 다시 확인한다.
+    /// 빠른 붙여넣기 칩 실행 요청. 컴포지터가 실행 시점에 포커스 세대·클립보드 선택 토큰·암호·터미널·조합 여부를 다시 확인한다.
     /// 옛 컴포지터(판 1~2)에서는 fail-closed로 아무 것도 보내지 않는다
-    pub fn quick_paste(&self) {
+    pub fn quick_paste(&self, generation: u32, selection_token: u32) {
         if self.0.osk.version() >= bunt_osk_v1::REQ_QUICK_PASTE_SINCE {
-            self.0.osk.quick_paste();
+            self.0.osk.quick_paste(generation, selection_token);
             self.flush();
         }
     }
@@ -260,9 +260,13 @@ impl Dispatch<BuntOskV1, ()> for Events {
                 highlighted: usize::try_from(highlighted).ok(),
             }),
             bunt_osk_v1::Event::Preedit { active } => TextInputEvent::Preedit(active != 0),
-            bunt_osk_v1::Event::QuickPasteEligible { eligible } => {
-                TextInputEvent::QuickPasteEligible(eligible != 0)
-            }
+            bunt_osk_v1::Event::QuickPasteEligible {
+                eligible,
+                generation,
+            } => TextInputEvent::QuickPasteEligible {
+                eligible: eligible != 0,
+                generation,
+            },
         });
     }
 }
@@ -361,8 +365,15 @@ mod tests {
                     let mut pressed = state.pressed.lock().unwrap();
                     pressed.push(format!("present {mode_name} {blur}"));
                 }
-                served::Request::QuickPaste => {
-                    state.pressed.lock().unwrap().push("quick_paste".into());
+                served::Request::QuickPaste {
+                    generation,
+                    selection_token,
+                } => {
+                    state
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .push(format!("quick_paste {generation} {selection_token}"));
                 }
                 served::Request::Destroy => {}
             }
@@ -432,10 +443,16 @@ mod tests {
                                             watcher.preedit(u32::from(*active));
                                         }
                                     }
-                                    TextInputEvent::QuickPasteEligible(eligible) => {
+                                    TextInputEvent::QuickPasteEligible {
+                                        eligible,
+                                        generation,
+                                    } => {
                                         if watcher.version() >= served::EVT_QUICK_PASTE_ELIGIBLE_SINCE
                                         {
-                                            watcher.quick_paste_eligible(u32::from(*eligible));
+                                            watcher.quick_paste_eligible(
+                                                u32::from(*eligible),
+                                                *generation,
+                                            );
                                         }
                                     }
                                 }
@@ -632,9 +649,12 @@ mod tests {
         keyboard.set_presentation(OskMode::Floating, false);
         keyboard.set_presentation(OskMode::Split, false);
         keyboard.set_presentation(OskMode::Docked, true);
-        keyboard.quick_paste();
+        keyboard.quick_paste(7, 42);
         server.announce(TextInputEvent::Preedit(true));
-        server.announce(TextInputEvent::QuickPasteEligible(true));
+        server.announce(TextInputEvent::QuickPasteEligible {
+            eligible: true,
+            generation: 7,
+        });
         read_socket(&keyboard);
         assert_eq!(
             server.wait_for_keys(4),
@@ -642,12 +662,15 @@ mod tests {
                 "present floating 0",
                 "present split 0",
                 "present docked 1",
-                "quick_paste"
+                "quick_paste 7 42"
             ]
         );
         let evs = keyboard.take_text_input();
         assert!(evs.contains(&TextInputEvent::Preedit(true)));
-        assert!(evs.contains(&TextInputEvent::QuickPasteEligible(true)));
+        assert!(evs.contains(&TextInputEvent::QuickPasteEligible {
+            eligible: true,
+            generation: 7,
+        }));
     }
 
     #[test]
@@ -658,7 +681,7 @@ mod tests {
         let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
         assert!(!keyboard.supports_presentation());
         keyboard.set_presentation(OskMode::Floating, false);
-        keyboard.quick_paste();
+        keyboard.quick_paste(7, 42);
         keyboard.send(Output::Char('a'));
         read_socket(&keyboard);
         assert_eq!(server.wait_for_keys(1), ["a"]);

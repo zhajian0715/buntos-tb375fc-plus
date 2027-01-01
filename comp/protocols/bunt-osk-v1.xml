@@ -131,9 +131,12 @@
 
     <request name="quick_paste" since="3">
       <description summary="빠른 붙여넣기 칩을 실행한다">
-        컴포지터가 실행 시점에 현재 포커스가 비암호·비터미널·활성 일반 텍스트 칸이고 조합 중이 아닌지
+        컴포지터가 실행 시점에 포커스 세대 번호(generation)와 활성 클립보드 선택 토큰(selection_token)이
+        모두 일치하고, 현재 포커스가 비암호·비터미널·활성 안전 텍스트 칸이며 조합 중이 아닌지
         다시 확인한 뒤에만 붙여넣기 명령을 보낸다. 조건이 맞지 않으면 조용히 버린다.
       </description>
+      <arg name="generation" type="uint" summary="quick_paste_eligible 이벤트로 받은 포커스 세대 번호"/>
+      <arg name="selection_token" type="uint" summary="클립보드 제안 MIME에 실은 선택 소유권 토큰"/>
     </request>
 
     <event name="preedit" since="3">
@@ -146,9 +149,11 @@
     <event name="quick_paste_eligible" since="3">
       <description summary="현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 (fail-closed)">
         활성 글 입력 칸이 비암호·비터미널이며 앱이 명시적 안전 content_type을 알렸고 잠기지 않았으며
-        조합 중이 아닐 때만 1이다. 포커스 이탈·잠금·미분류 칸에서는 즉시 0을 보낸다.
+        조합 중이 아닐 때만 eligible=1과 0이 아닌 포커스 세대 번호(generation)를 보낸다.
+        포커스 이탈·잠금·미분류 칸·암호 모호 클라이언트에서는 즉시 eligible=0, generation=0을 보낸다.
       </description>
       <arg name="eligible" type="uint" summary="허용되면 1, 아니면 0"/>
+      <arg name="generation" type="uint" summary="현재 포커스 세대 번호 (거부 시 0)"/>
     </event>
   </interface>
 </protocol>

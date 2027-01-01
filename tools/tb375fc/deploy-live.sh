@@ -256,25 +256,48 @@ verify_wrapper() {
     echo "Missing stock binary ${stock}; cannot validate ${wrapper}!" >&2
     exit 1
   fi
+  local resolved
+  resolved="$(PATH="/usr/local/bin:/usr/bin:/bin" command -v "$name" || true)"
+  if [ "$resolved" != "$wrapper" ]; then
+    echo "Wrapper ${wrapper} does not take PATH precedence for ${name} (resolved: ${resolved:-none})!" >&2
+    exit 1
+  fi
   bash -n "$wrapper" || { echo "Wrapper ${wrapper} has invalid shell syntax!" >&2; exit 1; }
   local actual_sha
   actual_sha="$(sha256sum "$stock" | awk '{print $1}')"
   python3 - "$wrapper" "$stock" "$target" "$actual_sha" <<'PY'
-import re, sys
+import sys
 wrapper, stock, target, actual_sha = sys.argv[1:5]
-text = open(wrapper, "r", encoding="utf-8").read()
-lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
-body = "\n".join(lines)
-pat = re.compile(
-    r"if\b.*?sha256sum\b.*?" + re.escape(actual_sha) + r"\s+" + re.escape(stock)
-    + r".*?\bthen\b.*?\bexec\s+[\"']?" + re.escape(target) + r"[\"']?(?:\s|$)",
-    re.DOTALL,
-)
-if not pat.search(body):
+lines = [
+    ln.strip()
+    for ln in open(wrapper, "r", encoding="utf-8").read().splitlines()
+    if ln.strip() and not ln.lstrip().startswith("#")
+]
+expected_head = [
+    f"if [ -x {target} ] && /usr/bin/sha256sum --status -c - <<'VERIFY'",
+    f"{actual_sha}  {stock}",
+    "VERIFY",
+    "then",
+]
+expected_tail = [
+    f'exec {target} "$@"',
+    "fi",
+    f'exec {stock} "$@"',
+]
+if len(lines) < len(expected_head) + len(expected_tail):
+    raise SystemExit(f"Wrapper {wrapper} is shorter than canonical guard structure; refusing to deploy!")
+if lines[:4] != expected_head or lines[-3:] != expected_tail:
     raise SystemExit(
-        f"Wrapper {wrapper} does not canonically guard exec {target} with current SHA-256 "
-        f"{actual_sha} of {stock}; refusing to deploy!"
+        f"Wrapper {wrapper} does not match canonical SHA-256 guard for {stock} ({actual_sha}) -> {target}; refusing to deploy!"
     )
+middle = lines[4:-3]
+# Allow only the known optional GSK_CACHE_TIMEOUT env block inside the guarded branch.
+if middle and middle != [
+    'if [ -z "${GSK_CACHE_TIMEOUT+x}" ]; then',
+    "export GSK_CACHE_TIMEOUT=90 BUNT_SHELL_LOCAL_CACHE=1",
+    "fi",
+]:
+    raise SystemExit(f"Wrapper {wrapper} contains unexpected statements in guarded branch: {middle!r}")
 PY
 }
 
@@ -336,6 +359,12 @@ MANIFEST="${GEN_DIR}/manifest.tsv"
 DEPLOY_COMMITTED=0
 AB_RESTARTED=0
 GREETER_ENABLED_BY_US=0
+ROOT_WP_STOPPED=0
+ROOT_FC_STOPPED=0
+TMUX_SOURCED=0
+GREETD_STOPPED=0
+COMP_RELOADED=0
+SHELL_RESTARTED=0
 PREV_POLL_MS=""
 POLL_MS_CHANGED=0
 PREV_SYSCTL_FILE="${GEN_DIR}/prev-sysctl.conf"
@@ -349,7 +378,6 @@ TMP_GREETD_CFG=""
 declare -A RECORDED_PATHS=()
 
 restore_greetd() {
-  local failed=0
   if [ -n "$TMP_GREETD_CFG" ]; then
     rm -f "$TMP_GREETD_CFG" || true
     TMP_GREETD_CFG=""
@@ -359,7 +387,14 @@ restore_greetd() {
       echo "ERROR: original greetd backup ${ORIG_GREETD_CFG} is missing or empty!" >&2
       return 1
     fi
-    if ! mv -f "$ORIG_GREETD_CFG" /etc/greetd/config.toml; then
+    local tmp_restore
+    tmp_restore="$(mktemp /etc/greetd/.config.toml.restore.XXXXXX 2>/dev/null || true)"
+    if [ -z "$tmp_restore" ]; then
+      echo "ERROR: failed to create temp file to restore /etc/greetd/config.toml (backup ${ORIG_GREETD_CFG} retained)" >&2
+      return 1
+    fi
+    if ! cp -a "$ORIG_GREETD_CFG" "$tmp_restore" || ! sync "$tmp_restore" || ! mv -f "$tmp_restore" /etc/greetd/config.toml; then
+      rm -f "$tmp_restore" || true
       echo "ERROR: failed to restore /etc/greetd/config.toml from ${ORIG_GREETD_CFG} (backup retained)" >&2
       return 1
     fi
@@ -367,14 +402,16 @@ restore_greetd() {
       local restored_sha
       restored_sha="$(sha256sum /etc/greetd/config.toml | awk '{print $1}')"
       if [ "$restored_sha" != "$ORIG_GREETD_SHA" ]; then
-        echo "ERROR: restored /etc/greetd/config.toml SHA-256 mismatch (${restored_sha} != ${ORIG_GREETD_SHA})!" >&2
-        failed=1
+        echo "ERROR: restored /etc/greetd/config.toml SHA-256 mismatch (${restored_sha} != ${ORIG_GREETD_SHA}); backup ${ORIG_GREETD_CFG} retained!" >&2
+        return 1
       fi
     fi
+    # Only discard backup reference AFTER restored digest verification passes.
+    rm -f "$ORIG_GREETD_CFG" || true
     ORIG_GREETD_CFG=""
     ORIG_GREETD_SHA=""
   fi
-  return "$failed"
+  return 0
 }
 
 rollback_generation() {
@@ -390,69 +427,142 @@ rollback_generation() {
     return 0
   fi
   echo "ERROR: deploy failed (rc=${rc}); rolling back generation ${GEN_ID}..." >&2
-  if [ -f "$MANIFEST" ]; then
-    # Restore in reverse order of mutation without pipe-subshell so failure count is accurate.
-    while IFS=$'\t' read -r kind dst; do
-      [ -n "$dst" ] || continue
-      if [ "$kind" = "EX" ]; then
-        local src="${GEN_DIR}/files${dst}"
-        if [ -e "$src" ] || [ -L "$src" ]; then
-          local dir base tmp
-          dir="$(dirname "$dst")"
-          base="$(basename "$dst")"
-          if ! install -d -m 0755 "$dir"; then
-            rollback_failures=$((rollback_failures + 1))
-            continue
-          fi
-          tmp="$(mktemp "${dir}/.${base}.rollback.XXXXXX" 2>/dev/null || true)"
-          if [ -z "$tmp" ]; then
-            rollback_failures=$((rollback_failures + 1))
-            continue
-          fi
-          if cp -a "$src" "$tmp" && { [ -L "$tmp" ] || sync "$tmp"; } && mv -f "$tmp" "$dst"; then
-            :
+  if [ ! -f "$MANIFEST" ]; then
+    echo "ERROR: rollback manifest ${MANIFEST} is missing!" >&2
+    rollback_failures=$((rollback_failures + 1))
+  else
+    # Capture tac output to a temp file so tac failures are never masked by process substitution.
+    local rev_manifest
+    rev_manifest="$(mktemp "${GEN_DIR}/.rev-manifest.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$rev_manifest" ] || ! tac "$MANIFEST" > "$rev_manifest"; then
+      echo "ERROR: failed to reverse rollback manifest ${MANIFEST}" >&2
+      rm -f "$rev_manifest" || true
+      rollback_failures=$((rollback_failures + 1))
+    else
+      while IFS=$'\t' read -r kind dst; do
+        [ -n "$dst" ] || continue
+        if [ "$kind" = "EX" ]; then
+          local src="${GEN_DIR}/files${dst}"
+          if [ -e "$src" ] || [ -L "$src" ]; then
+            local dir base tmp
+            dir="$(dirname "$dst")"
+            base="$(basename "$dst")"
+            if ! install -d -m 0755 "$dir"; then
+              rollback_failures=$((rollback_failures + 1))
+              continue
+            fi
+            tmp="$(mktemp "${dir}/.${base}.rollback.XXXXXX" 2>/dev/null || true)"
+            if [ -z "$tmp" ]; then
+              rollback_failures=$((rollback_failures + 1))
+              continue
+            fi
+            if cp -a "$src" "$tmp" && { [ -L "$tmp" ] || sync "$tmp"; } && mv -f "$tmp" "$dst"; then
+              :
+            else
+              rm -f "$tmp" || true
+              rollback_failures=$((rollback_failures + 1))
+            fi
           else
-            rm -f "$tmp" || true
+            echo "ERROR: rollback backup missing for ${dst}" >&2
             rollback_failures=$((rollback_failures + 1))
           fi
-        else
-          echo "ERROR: rollback backup missing for ${dst}" >&2
-          rollback_failures=$((rollback_failures + 1))
-        fi
-      elif [ "$kind" = "NEW" ]; then
-        if [ -e "$dst" ] || [ -L "$dst" ]; then
-          if ! rm -f "$dst"; then
-            rollback_failures=$((rollback_failures + 1))
+        elif [ "$kind" = "NEW" ]; then
+          if [ -e "$dst" ] || [ -L "$dst" ]; then
+            if ! rm -f "$dst"; then
+              rollback_failures=$((rollback_failures + 1))
+            fi
           fi
         fi
-      fi
-    done < <(tac "$MANIFEST")
-
-    if [ "$GREETER_ENABLED_BY_US" -eq 1 ]; then
-      systemctl disable buntos-greeter-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
-    fi
-    systemctl daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
-    systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || true
-    systemctl --user -M "${TARGET_USER}@" daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
-
-    if [ "$POLL_MS_CHANGED" -eq 1 ] && [ -n "$PREV_POLL_MS" ] && [ -w /sys/module/tb375fc_scp/parameters/poll_ms ]; then
-      printf '%s\n' "$PREV_POLL_MS" > /sys/module/tb375fc_scp/parameters/poll_ms || rollback_failures=$((rollback_failures + 1))
-    fi
-    if [ "$SYSCTL_APPLIED" -eq 1 ] && [ -s "$PREV_SYSCTL_FILE" ]; then
-      sysctl -p "$PREV_SYSCTL_FILE" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
-    fi
-    if [ "$GSETTINGS_CHANGED" -eq 1 ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
-      su - "$TARGET_USER" -c "
-        export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
-        export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
-        [ -n \"\$1\" ] && gsettings set org.buntos.shell dock-autohide \"\$1\"
-        [ -n \"\$2\" ] && gsettings set org.buntos.shell control-center-layout \"\$2\"
-      " _ "$PREV_DOCK_AUTOHIDE" "$PREV_CC_LAYOUT" || rollback_failures=$((rollback_failures + 1))
-    fi
-    if [ "$AB_RESTARTED" -eq 1 ]; then
-      systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+      done < "$rev_manifest"
+      rm -f "$rev_manifest" || true
     fi
   fi
+
+  if [ "$GREETER_ENABLED_BY_US" -eq 1 ]; then
+    systemctl disable buntos-greeter-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+  systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || true
+  if [ "$ROOT_WP_STOPPED" -eq 1 ]; then
+    systemctl --user -M root@ start wireplumber.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+  fi
+  if [ "$ROOT_FC_STOPPED" -eq 1 ]; then
+    systemctl --user -M root@ start filter-chain.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+  fi
+  systemctl --user -M "${TARGET_USER}@" daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+
+  if [ "$POLL_MS_CHANGED" -eq 1 ]; then
+    if [ -n "$PREV_POLL_MS" ] && [ -w /sys/module/tb375fc_scp/parameters/poll_ms ]; then
+      printf '%s\n' "$PREV_POLL_MS" > /sys/module/tb375fc_scp/parameters/poll_ms || rollback_failures=$((rollback_failures + 1))
+    else
+      echo "ERROR: cannot restore previous SCP poll_ms (${PREV_POLL_MS:-unset})" >&2
+      rollback_failures=$((rollback_failures + 1))
+    fi
+  fi
+  if [ "$SYSCTL_APPLIED" -eq 1 ]; then
+    if [ -s "$PREV_SYSCTL_FILE" ]; then
+      sysctl -p "$PREV_SYSCTL_FILE" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+    else
+      echo "ERROR: previous sysctl snapshot ${PREV_SYSCTL_FILE} is missing or empty" >&2
+      rollback_failures=$((rollback_failures + 1))
+    fi
+  fi
+  if [ "$TMUX_SOURCED" -eq 1 ] && [ -f "${TARGET_HOME}/.tmux.conf" ]; then
+    su - "$TARGET_USER" -c "tmux source-file '${TARGET_HOME}/.tmux.conf'" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+  fi
+  if [ "$GSETTINGS_CHANGED" -eq 1 ]; then
+    if [ ! -S "/run/user/${TARGET_UID}/bus" ]; then
+      echo "ERROR: session D-Bus unavailable; cannot restore GSettings" >&2
+      rollback_failures=$((rollback_failures + 1))
+    else
+      if [ -n "$PREV_DOCK_AUTOHIDE" ]; then
+        su - "$TARGET_USER" -c "
+          export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+          export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
+          gsettings set org.buntos.shell dock-autohide \"\$1\"
+        " _ "$PREV_DOCK_AUTOHIDE" || rollback_failures=$((rollback_failures + 1))
+      fi
+      if [ -n "$PREV_CC_LAYOUT" ]; then
+        su - "$TARGET_USER" -c "
+          export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+          export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
+          gsettings set org.buntos.shell control-center-layout \"\$1\"
+        " _ "$PREV_CC_LAYOUT" || rollback_failures=$((rollback_failures + 1))
+      fi
+    fi
+  fi
+  if [ "$AB_RESTARTED" -eq 1 ]; then
+    systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+  fi
+  # Runtime session recovery against the restored binaries (HIGH-3).
+  if [ "$COMP_RELOADED" -eq 1 ] || [ "$GREETD_STOPPED" -eq 1 ]; then
+    rm -f /run/greetd.run || true
+    if ! systemctl restart greetd.service >/dev/null 2>&1 || ! systemctl is-active --quiet greetd.service; then
+      echo "ERROR: failed to recover greetd.service against restored compositor binary" >&2
+      rollback_failures=$((rollback_failures + 1))
+    fi
+  elif [ "$SHELL_RESTARTED" -eq 1 ]; then
+    local rb_comp_pid rb_shell_pid rb_new_shell=""
+    rb_comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
+    rb_shell_pid="$( [ -n "$rb_comp_pid" ] && pgrep -u "$TARGET_UID" -P "$rb_comp_pid" -f 'bunt-shell' | head -n1 || true )"
+    if [ -n "$rb_shell_pid" ]; then
+      kill -TERM "$rb_shell_pid" >/dev/null 2>&1 || true
+      for _ in $(seq 1 25); do
+        sleep 0.2
+        local cand
+        cand="$(pgrep -u "$TARGET_UID" -P "$rb_comp_pid" -f 'bunt-shell' | head -n1 || true)"
+        if [ -n "$cand" ] && [ "$cand" != "$rb_shell_pid" ]; then
+          rb_new_shell="$cand"
+          break
+        fi
+      done
+      if [ -z "$rb_new_shell" ]; then
+        echo "ERROR: bunt-shell did not recover against restored binary during rollback" >&2
+        rollback_failures=$((rollback_failures + 1))
+      fi
+    fi
+  fi
+
   if [ "$rollback_failures" -eq 0 ]; then
     echo "Rollback of generation ${GEN_ID} succeeded cleanly (backup preserved at ${GEN_DIR})." >&2
   else
@@ -574,7 +684,14 @@ if ! systemctl is-enabled --quiet buntos-greeter-brightness.service 2>/dev/null;
   GREETER_ENABLED_BY_US=1
 fi
 systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || true
-systemctl --user -M root@ stop wireplumber.service filter-chain.service >/dev/null 2>&1 || true
+if systemctl --user -M root@ is-active --quiet wireplumber.service 2>/dev/null; then
+  ROOT_WP_STOPPED=1
+  systemctl --user -M root@ stop wireplumber.service >/dev/null 2>&1 || true
+fi
+if systemctl --user -M root@ is-active --quiet filter-chain.service 2>/dev/null; then
+  ROOT_FC_STOPPED=1
+  systemctl --user -M root@ stop filter-chain.service >/dev/null 2>&1 || true
+fi
 systemctl --user -M "${TARGET_USER}@" daemon-reload
 
 # Restart auto-brightness ONLY if it was already active; NEVER force-create ~/.config/buntos/auto-brightness.
@@ -606,8 +723,11 @@ install -d -m 0755 -o "$TARGET_USER" -g "${TARGET_GID}" "${TARGET_HOME}/.config/
 atomic_install "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644 "$TARGET_USER" "$TARGET_GID"
 atomic_install "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 0644 "$TARGET_USER" "$TARGET_GID"
 
-# Hot-source tmux.conf if a user tmux server is active.
-su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1 && tmux source-file '${TARGET_HOME}/.tmux.conf' || true"
+# Hot-source tmux.conf if a user tmux server is active (journaled for rollback).
+if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
+  TMUX_SOURCED=1
+  su - "$TARGET_USER" -c "tmux source-file '${TARGET_HOME}/.tmux.conf'" >/dev/null 2>&1 || true
+fi
 
 # 6. Update user GSettings (dock-autohide='maximized' + gap-free 4-column tablet row in control-center-layout).
 if [ -S "/run/user/${TARGET_UID}/bus" ]; then
@@ -670,8 +790,10 @@ if [ "$RELOAD_COMP" -eq 1 ]; then
   mv -f "$TMP_GREETD_CFG" /etc/greetd/config.toml
   TMP_GREETD_CFG=""
 
+  GREETD_STOPPED=1
   systemctl stop greetd.service
   rm -f /run/greetd.run
+  COMP_RELOADED=1
   systemctl start greetd.service
 
   new_comp_pid=""
@@ -703,6 +825,7 @@ elif [ "$RELOAD_SHELL" -eq 1 ] && [ -n "$comp_pid" ]; then
   else
     old_shell_pid="$(pgrep -u "$TARGET_UID" -P "$comp_pid" -f 'bunt-shell' | head -n1 || true)"
     if [ -n "$old_shell_pid" ]; then
+      SHELL_RESTARTED=1
       kill -TERM "$old_shell_pid"
       new_shell_pid=""
       for _ in $(seq 1 25); do
@@ -744,6 +867,15 @@ verify_sha /usr/local/libexec/tb375fc/bunt-shell "$EXPECTED_SHELL_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-settings "$EXPECTED_SETTINGS_SHA"
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
 verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
+
+# Verify effective PATH resolution for both wrapper-launched apps (MEDIUM-3).
+for app in bunt-shell bunt-settings; do
+  resolved_app="$(PATH="/usr/local/bin:/usr/bin:/bin" command -v "$app" || true)"
+  if [ "$resolved_app" != "/usr/local/bin/${app}" ] || [ ! -x "/usr/local/libexec/tb375fc/${app}" ]; then
+    echo "ERROR: effective launcher resolution failed for ${app} (resolved=${resolved_app:-none})" >&2
+    exit 1
+  fi
+done
 
 test -f /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
 test -f /etc/systemd/system/buntos-greeter-brightness.service
