@@ -949,11 +949,27 @@ impl Keyboard {
             });
 
             let drag = gtk::GestureDrag::new();
+            // 플로팅 드래그 중 키보드 위젯이 고정된 전체화면 레이어 창 안에서 이동하므로,
+            // 고정된 최상위 창(root) 좌표계의 누적 변위로 변환해 1:1 추적을 보장한다
+            let drag_start_local = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let drag_start_root = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
             let weak_begin = Rc::downgrade(&self.0);
-            drag.connect_drag_begin(move |_, _, _| {
+            let dsl_begin = drag_start_local.clone();
+            let dsr_begin = drag_start_root.clone();
+            drag.connect_drag_begin(move |gesture, x, y| {
                 if let Some(inner) = weak_begin.upgrade()
                     && inner.mode.get() == OskMode::Floating
                 {
+                    dsl_begin.set((x, y));
+                    let root_pt = gesture
+                        .widget()
+                        .and_then(|w| {
+                            let root = w.root()?.downcast::<gtk::Widget>().ok()?;
+                            w.compute_point(&root, &graphene::Point::new(x as f32, y as f32))
+                        })
+                        .map(|p| (f64::from(p.x()), f64::from(p.y())))
+                        .unwrap_or((x, y));
+                    dsr_begin.set(root_pt);
                     let cb = inner.on_drag.borrow().as_ref().map(|(b, _, _)| b.clone());
                     if let Some(on_begin) = cb {
                         on_begin();
@@ -961,13 +977,28 @@ impl Keyboard {
                 }
             });
             let weak = Rc::downgrade(&self.0);
-            drag.connect_drag_update(move |_, dx, dy| {
+            let dsl_upd = drag_start_local.clone();
+            let dsr_upd = drag_start_root.clone();
+            drag.connect_drag_update(move |gesture, dx, dy| {
                 if let Some(inner) = weak.upgrade()
                     && inner.mode.get() == OskMode::Floating
                 {
+                    let (sx, sy) = dsl_upd.get();
+                    let (rx0, ry0) = dsr_upd.get();
+                    let (root_dx, root_dy) = gesture
+                        .widget()
+                        .and_then(|w| {
+                            let root = w.root()?.downcast::<gtk::Widget>().ok()?;
+                            w.compute_point(
+                                &root,
+                                &graphene::Point::new((sx + dx) as f32, (sy + dy) as f32),
+                            )
+                        })
+                        .map(|p| (f64::from(p.x()) - rx0, f64::from(p.y()) - ry0))
+                        .unwrap_or((dx, dy));
                     let cb = inner.on_drag.borrow().as_ref().map(|(_, u, _)| u.clone());
                     if let Some(on_offset) = cb {
-                        on_offset(dx, dy);
+                        on_offset(root_dx, root_dy);
                     }
                 }
             });

@@ -19,6 +19,8 @@ LIMA_RELEASE_DIR="${BUNTOS_LIMA_RELEASE_DIR:-/var/tmp/buntos-build/cargo-target/
 RELOAD_SHELL=1
 RELOAD_COMP=0
 DRY_RUN=0
+SEED_USER_DEFAULTS=0
+ALLOW_DIRTY=0
 
 usage() {
   cat <<'EOF'
@@ -31,6 +33,8 @@ Options:
   --release-dir <path>     Path to cargo release dir inside Lima/Linux
   --no-reload-shell        Stage bunt-shell without triggering 500ms hot-respawn
   --reload-comp            Also terminate bunt-comp to reload the full Wayland session (CLOSES APPS!)
+  --seed-user-defaults     Explicitly overwrite user foot.ini/.tmux.conf and apply tablet GSettings defaults
+  --allow-dirty            Allow deploying from a dirty git working tree (not recommended for production)
   --dry-run                Validate inputs, strip staging bundle, and run remote preflight without mutating
   -h, --help               Show this help
 EOF
@@ -54,6 +58,10 @@ while [ "$#" -gt 0 ]; do
       RELOAD_SHELL=0; shift ;;
     --reload-comp)
       RELOAD_COMP=1; shift ;;
+    --seed-user-defaults)
+      SEED_USER_DEFAULTS=1; shift ;;
+    --allow-dirty)
+      ALLOW_DIRTY=1; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -68,6 +76,21 @@ done
 if [[ ! "$TARGET_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
   echo "deploy-live.sh: invalid --user '${TARGET_USER}'" >&2
   exit 2
+fi
+
+DEPLOY_GIT_REV="unknown"
+DEPLOY_GIT_BRANCH="unknown"
+if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
+    echo "deploy-live.sh: refusing to deploy from a dirty git working tree in ${REPO_ROOT}!" >&2
+    echo "  Commit/merge your changes first, or pass --allow-dirty for temporary testing." >&2
+    exit 1
+  fi
+  DEPLOY_GIT_REV="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)"
+  DEPLOY_GIT_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD)"
+  if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
+    DEPLOY_GIT_REV="${DEPLOY_GIT_REV}-dirty"
+  fi
 fi
 
 REQUIRED_FILES=(
@@ -351,7 +374,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-echo "[3/5] Uploading staging payload to ${HOST}..."
+cat > "${STAGE_DIR}/payload/deploy.rev" <<EOF
+rev=${DEPLOY_GIT_REV}
+branch=${DEPLOY_GIT_BRANCH}
+deployed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+
+echo "[3/5] Uploading staging payload to ${HOST} (${DEPLOY_GIT_BRANCH}@${DEPLOY_GIT_REV})..."
 REMOTE_STAGE="$(ssh "${SSH_OPTS[@]}" "$HOST" 'mktemp -d /tmp/tb375fc-stage.XXXXXX')"
 cleanup_remote() {
   ssh "${SSH_OPTS[@]}" "$HOST" "rm -rf '${REMOTE_STAGE}'" >/dev/null 2>&1 || true
@@ -367,7 +396,7 @@ COPYFILE_DISABLE=1 tar "${TAR_XATTR_OPTS[@]}" -C "${STAGE_DIR}/payload" -czf - .
 
 echo "[4/5] Applying transactional installs, live activations & in-transaction verification on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' bash -s" <<'APPLY'
+  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' bash -s" <<'APPLY'
 set -euo pipefail
 
 # M3: Hold an exclusive lock across backup, install, activation, verification, commit, and pruning.
@@ -999,17 +1028,23 @@ atomic_install "${REMOTE_STAGE}/sysctl/90-tb375fc-quiet.conf" \
 SYSCTL_APPLIED=1
 sysctl -p /etc/sysctl.d/90-tb375fc-quiet.conf >/dev/null
 
-# 5. User foot.ini & .tmux.conf (preserve auto-brightness user config untouched).
+# 5. User foot.ini & .tmux.conf (NEVER overwrite existing user settings unless --seed-user-defaults is passed).
+atomic_install "${REMOTE_STAGE}/deploy.rev" /etc/buntos/tb375fc-deploy.rev 0644 root root
 install -d -m 0755 -o "$TARGET_USER" -g "${TARGET_GID}" "${TARGET_HOME}/.config/foot" "${TARGET_HOME}/.config/buntos"
-atomic_install "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644 "$TARGET_USER" "$TARGET_GID"
-if [ -f "${TARGET_HOME}/.tmux.conf" ]; then
-  TMUX_CONF_EXISTED=1
+if [ ! -f "${TARGET_HOME}/.config/foot/foot.ini" ] || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
+  atomic_install "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644 "$TARGET_USER" "$TARGET_GID"
+else
+  echo "  preserving existing ${TARGET_HOME}/.config/foot/foot.ini"
 fi
-atomic_install "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 0644 "$TARGET_USER" "$TARGET_GID"
+if [ ! -f "${TARGET_HOME}/.tmux.conf" ] || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
+  if [ -f "${TARGET_HOME}/.tmux.conf" ]; then
+    TMUX_CONF_EXISTED=1
+  fi
+  atomic_install "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 0644 "$TARGET_USER" "$TARGET_GID"
 
-# Snapshot live tmux state before hot-sourcing tmux.conf so rollback restores exact prior options & bindings (MED-2).
-if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
-  python3 - "$TARGET_USER" "$PREV_TMUX_RESTORE" <<'PY'
+  # Snapshot live tmux state before hot-sourcing tmux.conf so rollback restores exact prior options & bindings (MED-2).
+  if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
+    python3 - "$TARGET_USER" "$PREV_TMUX_RESTORE" <<'PY'
 import re, shlex, subprocess, sys
 user, out_path = sys.argv[1:3]
 def run_tmux_strict(args):
@@ -1094,12 +1129,15 @@ for table, key in key_specs:
 with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("\n".join(lines) + "\n")
 PY
-  TMUX_SOURCED=1
-  su - "$TARGET_USER" -c "tmux source-file '${TARGET_HOME}/.tmux.conf'" >/dev/null 2>&1 || true
+    TMUX_SOURCED=1
+    su - "$TARGET_USER" -c "tmux source-file '${TARGET_HOME}/.tmux.conf'" >/dev/null 2>&1 || true
+  fi
+else
+  echo "  preserving existing ${TARGET_HOME}/.tmux.conf"
 fi
 
-# 6. Update user GSettings (dock-autohide='maximized' + gap-free 4-column tablet row in control-center-layout).
-if [ -S "/run/user/${TARGET_UID}/bus" ]; then
+# 6. User GSettings: preserve all user preferences on routine deploys; only apply tablet defaults with --seed-user-defaults.
+if [ "$SEED_USER_DEFAULTS" -eq 1 ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
   PREV_DOCK_AUTOHIDE="$(su - "$TARGET_USER" -c "
     export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
     export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'

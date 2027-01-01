@@ -783,8 +783,10 @@ impl Osk {
         let (left, top) = apply_floating_drag(inner.drag_start_pos.get(), dx, dy, max_left, max_top);
         if (left, top) != inner.floating_pos.get() {
             inner.floating_pos.set((left, top));
-            inner.window.set_margin(Edge::Left, left);
-            inner.window.set_margin(Edge::Top, top);
+            let kb = inner.keyboard.widget();
+            kb.set_margin_start(left);
+            kb.set_margin_top(top);
+            self.apply_input_region();
         }
     }
 
@@ -856,12 +858,13 @@ impl Osk {
         let total_h = room + panel;
         match mode {
             OskMode::Floating => {
-                inner.window.set_anchor(Edge::Bottom, false);
-                inner.window.set_anchor(Edge::Right, false);
-                inner.window.set_anchor(Edge::Top, true);
-                inner.window.set_anchor(Edge::Left, true);
-                inner.window.set_margin(Edge::Bottom, 0);
-                inner.window.set_margin(Edge::Right, 0);
+                // 전체 화면에 고정된 투명 레이어 표면을 유지하고 내부 키보드 위젯만 여백으로 배치한다.
+                // Wayland 표면 원점이 드래그 중 움직이지 않아 포인터·터치 좌표가 정확히 1:1로 따라온다.
+                for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+                    inner.window.set_anchor(edge, true);
+                    inner.window.set_margin(edge, 0);
+                }
+                inner.window.set_default_size(-1, -1);
                 let (screen_w, screen_h) =
                     monitor_size(&inner.window).unwrap_or((1472, 920));
                 let win_w = floating_window_width(screen_w, cfg.scale);
@@ -874,12 +877,19 @@ impl Osk {
                     cfg.pos_y_ratio,
                 );
                 inner.floating_pos.set((left, top));
-                inner.keyboard.widget().set_size_request(win_w, total_h);
-                inner.window.set_default_size(win_w, total_h);
-                inner.window.set_margin(Edge::Left, left);
-                inner.window.set_margin(Edge::Top, top);
+                let kb = inner.keyboard.widget();
+                kb.set_halign(gtk::Align::Start);
+                kb.set_valign(gtk::Align::Start);
+                kb.set_size_request(win_w, total_h);
+                kb.set_margin_start(left);
+                kb.set_margin_top(top);
             }
             OskMode::Docked | OskMode::Split => {
+                let kb = inner.keyboard.widget();
+                kb.set_halign(gtk::Align::Fill);
+                kb.set_valign(gtk::Align::Fill);
+                kb.set_margin_start(0);
+                kb.set_margin_top(0);
                 inner.window.set_anchor(Edge::Top, false);
                 inner.window.set_anchor(Edge::Bottom, true);
                 inner.window.set_anchor(Edge::Left, true);
@@ -887,7 +897,7 @@ impl Osk {
                 for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
                     inner.window.set_margin(edge, 0);
                 }
-                inner.keyboard.widget().set_size_request(-1, total_h);
+                kb.set_size_request(-1, total_h);
                 inner.window.set_default_size(-1, total_h);
             }
         }
@@ -950,12 +960,26 @@ impl Osk {
             let (room, panel) = inner.keyboard.heights();
             let (dx, dy) = inner.window.surface_transform();
             let mode = self.effective_mode();
+            let (base_x, base_y, target_w) = if mode == OskMode::Floating {
+                let (left, top) = inner.floating_pos.get();
+                let kb_w = inner.keyboard.widget().width();
+                let w = if kb_w > 0 {
+                    kb_w
+                } else {
+                    monitor_size(&inner.window)
+                        .map(|(sw, _)| floating_window_width(sw, inner.config.get().scale))
+                        .unwrap_or(0)
+                };
+                (dx.floor() as i32 + left, dy.floor() as i32 + top, w)
+            } else {
+                (dx.floor() as i32, dy.floor() as i32, inner.window.width())
+            };
             for (x, y, w, h) in input_rects(
                 mode,
-                dx.floor() as i32,
-                dy.floor() as i32,
+                base_x,
+                base_y,
                 room,
-                inner.window.width(),
+                target_w,
                 panel,
                 inner.keyboard.split_gap_ratios(),
                 inner.keyboard.is_candidates_expanded(),
