@@ -27,7 +27,6 @@ pub const PX_PER_MM: f64 = 5.3809;
 pub const MIN_WIDTH_MM: f64 = 58.0;
 pub const MAX_WIDTH_MM: f64 = 92.0;
 pub const DEFAULT_PROTO_B_WIDTH_MM: f64 = 72.0;
-pub const DEFAULT_PROTO_A_WIDTH_MM: f64 = 68.0;
 pub const DEFAULT_PROTO_C_WING_MM: f64 = 56.0;
 
 pub const MIN_ROW_HEIGHT_PX: i32 = 34;

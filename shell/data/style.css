@@ -27,7 +27,9 @@ window.bunt-clipboard.background,
 window.bunt-wallpaper,
 window.bunt-wallpaper.background,
 window.bunt-agent-control,
-window.bunt-agent-control.background {
+window.bunt-agent-control.background,
+window.bunt-tablet-ux,
+window.bunt-tablet-ux.background {
   background: none;
   background-color: transparent;
   box-shadow: none;
@@ -2198,5 +2200,69 @@ button.osk-tuner-seg.active {
   font-weight: 600;
   font-feature-settings: "tnum";
   color: var(--label);
+}
+
+/* Tablet UX v2 persistent edge pill, floating orb, and radial workflow fan */
+.tablet-ux-pill-hit {
+  background: transparent;
+}
+
+.tablet-ux-pill {
+  border-radius: var(--radius-capsule);
+  background: color-mix(in srgb, var(--accent) 68%, var(--glass-strong));
+  box-shadow: var(--shadow-card), 0 0 0 1px var(--glass-outline);
+  opacity: 0.78;
+}
+
+.tablet-ux-pill:hover,
+.tablet-ux-pill:active {
+  opacity: 1.0;
+}
+
+.tablet-ux-orb {
+  border-radius: 22px;
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: var(--shadow-menu), 0 0 0 1px var(--glass-outline);
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.tablet-ux-radial {
+  padding: 10px;
+  border-radius: var(--radius-xl);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: var(--shadow-menu), 0 0 0 1px var(--glass-outline);
+  color: var(--label);
+}
+
+button.tablet-ux-radial-item {
+  min-height: 46px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--control-bg);
+  box-shadow: none;
+  color: var(--label);
+}
+
+button.tablet-ux-radial-item:hover {
+  background: var(--hover);
+}
+
+button.tablet-ux-radial-item:active {
+  background: var(--pressed);
+}
+
+.tablet-ux-radial-label {
+  font-size: var(--text-callout);
+  font-weight: 600;
+}
+
+.tablet-ux-radial-hint {
+  font-size: var(--text-footnote);
+  color: var(--label-secondary);
 }
 

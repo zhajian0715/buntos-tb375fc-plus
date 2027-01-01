@@ -675,10 +675,6 @@ impl Osk {
         &self.0.window
     }
 
-    pub fn compositor(&self) -> CompositorKeyboard {
-        self.0.compositor.clone()
-    }
-
     pub fn is_up(&self) -> bool {
         self.0.rules.get().is_up()
     }

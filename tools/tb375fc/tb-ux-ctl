@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""tb-ux-ctl: TB375FC Tablet UX v2 preflight validator & zero-polling hot-reload CLI.
+
+Used by both the user and the on-tablet AI agent to validate `~/.config/buntos/tablet-ux.toml`,
+`~/.config/buntos/tablet-ux.css`, and custom scripts before installing them into
+`~/.config/buntos/actions.d/` and triggering `gio::FileMonitor` hot-reload in `bunt-shell`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:
+    tomllib = None  # type: ignore[assignment]
+
+VALID_PROTOTYPES = {"proto_b", "proto_a", "proto_c", "docked"}
+VALID_HANDS = {"left", "right"}
+VALID_WING_DIRS = {"auto", "inner", "top", "bottom", "left", "right"}
+VALID_MORPHS = {"edge_pill", "floating_orb", "hidden"}
+VALID_ACTION_KINDS = {
+    "chord",
+    "text",
+    "key",
+    "window",
+    "toggle_osk",
+    "launch",
+    "screenshot",
+    "script",
+}
+SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+# Basic safety preflight blacklist to catch destructive or compositor-killing mistakes
+DANGEROUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("禁止操作 greetd 登录管理器", re.compile(r"\bgreetd\b", re.IGNORECASE)),
+    (
+        "禁止强制杀掉 bunt-comp 合成器",
+        re.compile(r"\b(pkill|killall|kill)\b[^\n]*\bbunt-comp\b", re.IGNORECASE),
+    ),
+    (
+        "禁止递归删除根目录",
+        re.compile(r"\brm\s+-[^\n]*r[^\n]*f[^\n]*\s+/(?:\s|$|\*)", re.IGNORECASE),
+    ),
+    ("禁止格式化块设备 (mkfs)", re.compile(r"\bmkfs(?:\.\w+)?\b", re.IGNORECASE)),
+    ("禁止直接写块设备 (dd -> /dev/)", re.compile(r"\bdd\b[^\n]*\bof=/dev/", re.IGNORECASE)),
+    (
+        "禁止将根目录权限改为 777",
+        re.compile(r"\bchmod\b[^\n]*\b777\b[^\n]*\s+/(?:\s|$)", re.IGNORECASE),
+    ),
+    ("禁止 fork 炸弹", re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:")),
+]
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "buntos"
+    return Path.home() / ".config" / "buntos"
+
+
+def state_dir() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return Path(xdg) / "buntos"
+    return Path.home() / ".local" / "state" / "buntos"
+
+
+def default_config_path() -> Path:
+    return config_dir() / "tablet-ux.toml"
+
+
+def default_css_path() -> Path:
+    return config_dir() / "tablet-ux.css"
+
+
+def default_actions_dir() -> Path:
+    return config_dir() / "actions.d"
+
+
+def default_status_path() -> Path:
+    return state_dir() / "tablet-ux-status.json"
+
+
+def _check_num(
+    errors: list[str],
+    table: dict[str, Any],
+    key: str,
+    lo: float,
+    hi: float,
+    prefix: str,
+) -> None:
+    if key not in table:
+        return
+    val = table[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        errors.append(f"{prefix}.{key} 必须是数字")
+        return
+    if val < lo or val > hi:
+        errors.append(f"{prefix}.{key}={val} 超出安全范围 [{lo}, {hi}]")
+
+
+def _validate_action(errors: list[str], action: Any, ctx: str) -> None:
+    if not isinstance(action, dict):
+        errors.append(f"{ctx}.action 必须是表结构")
+        return
+    kind = action.get("kind")
+    if kind not in VALID_ACTION_KINDS:
+        errors.append(f"{ctx}.action.kind={kind!r} 不在允许集合 {sorted(VALID_ACTION_KINDS)} 中")
+        return
+    if kind == "script":
+        name = action.get("name")
+        if not isinstance(name, str) or not SCRIPT_NAME_RE.match(name):
+            errors.append(f"{ctx}.action.name={name!r} 非法（只允许单文件名且不能以 '.' 开头）")
+        timeout = action.get("timeout_sec")
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or not (1 <= timeout <= 60):
+                errors.append(f"{ctx}.action.timeout_sec={timeout!r} 必须是 1..=60 之间的整数")
+    elif kind == "chord":
+        if not isinstance(action.get("mods"), list) or not isinstance(action.get("key"), str):
+            errors.append(f"{ctx}.action (chord) 需要 mods(list) 和 key(str)")
+    elif kind == "text":
+        if not isinstance(action.get("text"), str):
+            errors.append(f"{ctx}.action (text) 需要 text(str)")
+    elif kind == "key":
+        if not isinstance(action.get("key"), str) or not action["key"]:
+            errors.append(f"{ctx}.action (key) 需要非空 key(str)")
+    elif kind == "window":
+        if action.get("action") not in {"tile_left", "tile_right", "maximize", "restore"}:
+            errors.append(f"{ctx}.action (window) 仅支持 tile_left/tile_right/maximize/restore")
+    elif kind == "launch":
+        if not isinstance(action.get("desktop_id"), str) or not action["desktop_id"]:
+            errors.append(f"{ctx}.action (launch) 需要非空 desktop_id(str)")
+
+
+def validate_config_file(path: Path) -> list[str]:
+    errors: list[str] = []
+    if tomllib is None:
+        return ["当前 Python 缺少 tomllib（需要 Python 3.11+）"]
+    if not path.is_file():
+        return [f"配置文件不存在: {path}"]
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = tomllib.loads(raw)
+    except Exception as exc:
+        return [f"TOML 语法解析失败: {exc}"]
+
+    sv = data.get("schema_version", 1)
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv not in (1, 2):
+        errors.append(f"schema_version={sv!r} 不受支持（允许 1 或 2）")
+
+    kb = data.get("keyboard", {})
+    if not isinstance(kb, dict):
+        errors.append("[keyboard] 必须是表结构")
+    else:
+        proto = kb.get("prototype")
+        if proto is not None and proto not in VALID_PROTOTYPES:
+            errors.append(f"keyboard.prototype={proto!r} 无效")
+        hand = kb.get("hand")
+        if hand is not None and hand not in VALID_HANDS:
+            errors.append(f"keyboard.hand={hand!r} 无效")
+        wdir = kb.get("wing_direction")
+        if wdir is not None and wdir not in VALID_WING_DIRS:
+            errors.append(f"keyboard.wing_direction={wdir!r} 无效")
+        _check_num(errors, kb, "width_mm", 58.0, 92.0, "keyboard")
+        _check_num(errors, kb, "row_height_px", 34, 50, "keyboard")
+        _check_num(errors, kb, "palm_guard_mm", 0.0, 14.0, "keyboard")
+        _check_num(errors, kb, "joystick_max_hz", 8.0, 26.0, "keyboard")
+        _check_num(errors, kb, "opacity", 0.55, 0.98, "keyboard")
+
+    pers = data.get("persistent", {})
+    if not isinstance(pers, dict):
+        errors.append("[persistent] 必须是表结构")
+    else:
+        morph = pers.get("morph")
+        if morph is not None and morph not in VALID_MORPHS:
+            errors.append(f"persistent.morph={morph!r} 无效")
+        side = pers.get("side")
+        if side is not None and side not in VALID_HANDS:
+            errors.append(f"persistent.side={side!r} 无效")
+        _check_num(errors, pers, "y_ratio", 0.15, 0.88, "persistent")
+        _check_num(errors, pers, "orb_x_ratio", 0.04, 0.96, "persistent")
+        _check_num(errors, pers, "hold_ms", 100, 600, "persistent")
+        items = pers.get("radial_items", [])
+        if not isinstance(items, list):
+            errors.append("persistent.radial_items 必须是数组")
+        else:
+            if len(items) > 8:
+                errors.append(f"persistent.radial_items 最多 8 项，当前 {len(items)} 项")
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+                    errors.append(f"persistent.radial_items[{idx}] 缺少有效 label")
+                    continue
+                _validate_action(errors, item.get("action"), f"persistent.radial_items[{idx}]")
+
+    profiles = data.get("profiles", {})
+    if not isinstance(profiles, dict):
+        errors.append("[profiles] 必须是表结构")
+    else:
+        for pname, prof in profiles.items():
+            if not isinstance(prof, dict):
+                errors.append(f"profiles.{pname} 必须是表结构")
+                continue
+            shortcuts = prof.get("shortcuts", [])
+            if not isinstance(shortcuts, list):
+                errors.append(f"profiles.{pname}.shortcuts 必须是数组")
+                continue
+            for idx, item in enumerate(shortcuts):
+                if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+                    errors.append(f"profiles.{pname}.shortcuts[{idx}] 缺少有效 label")
+                    continue
+                _validate_action(
+                    errors, item.get("action"), f"profiles.{pname}.shortcuts[{idx}]"
+                )
+
+    return errors
+
+
+def validate_css_file(path: Path) -> list[str]:
+    if not path.is_file():
+        return [f"CSS 文件不存在: {path}"]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        return [f"CSS 读取失败: {exc}"]
+    errors: list[str] = []
+    if re.search(r"@import\s+url\s*\(\s*['\"]?https?://", text, re.IGNORECASE):
+        errors.append("禁止在本地 tablet-ux.css 中使用远程 @import url")
+    depth = 0
+    in_comment = False
+    i = 0
+    n = len(text)
+    while i < n:
+        if not in_comment and text[i : i + 2] == "/*":
+            in_comment = True
+            i += 2
+            continue
+        if in_comment:
+            if text[i : i + 2] == "*/":
+                in_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                errors.append("CSS 花括号不匹配（出现多余的 '}'）")
+                break
+        i += 1
+    if in_comment:
+        errors.append("CSS 注释未闭合（缺少 '*/'）")
+    if depth > 0:
+        errors.append(f"CSS 花括号未闭合（缺少 {depth} 个 '}}'）")
+    return errors
+
+
+def validate_script_file(path: Path, check_perms: bool = False) -> list[str]:
+    errors: list[str] = []
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return [f"无法访问脚本 {path}: {exc}"]
+    if not stat.S_ISREG(st.st_mode):
+        return [f"脚本必须是普通文件（禁止符号链接/目录）: {path}"]
+    if check_perms:
+        if st.st_uid != os.geteuid():
+            errors.append(f"脚本所有者 UID ({st.st_uid}) 与当前用户 ({os.geteuid()}) 不一致")
+        if (st.st_mode & 0o100) == 0:
+            errors.append("脚本缺少所有者可执行权限 (chmod 700)")
+        if (st.st_mode & 0o022) != 0:
+            errors.append(f"脚本权限过宽 ({oct(st.st_mode & 0o777)})，禁止组/其他用户可写")
+
+    try:
+        content = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        return [f"脚本不是有效的 UTF-8 文本: {exc}"]
+    if not content.strip():
+        return ["脚本内容为空"]
+
+    first_line = content.splitlines()[0].strip()
+    if not first_line.startswith("#!"):
+        errors.append("脚本第一行必须包含 shebang（例如 #!/usr/bin/env bash 或 #!/usr/bin/env python3）")
+
+    for reason, pattern in DANGEROUS_PATTERNS:
+        if pattern.search(content):
+            errors.append(f"命中安全准入黑名单: {reason}")
+
+    # Syntax preflight check by shebang / extension
+    is_python = "python" in first_line or path.suffix == ".py"
+    is_shell = (
+        any(tok in first_line for tok in ("bash", "/sh", " sh"))
+        or path.suffix in {".sh", ".bash"}
+    )
+    if is_python:
+        try:
+            compile(content, str(path), "exec")
+        except SyntaxError as exc:
+            errors.append(f"Python 语法预检失败: line {exc.lineno}: {exc.msg}")
+    elif is_shell:
+        shell_bin = "bash" if ("bash" in first_line or path.suffix == ".bash") else "sh"
+        if shutil.which(shell_bin):
+            res = subprocess.run(
+                [shell_bin, "-n", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                msg = (res.stderr or res.stdout).strip()
+                errors.append(f"{shell_bin} -n 语法预检失败: {msg}")
+    return errors
+
+
+def install_action_script(src: Path, name: str | None) -> tuple[bool, str]:
+    errors = validate_script_file(src, check_perms=False)
+    if errors:
+        return False, "\n".join(errors)
+    target_name = name or src.name
+    if not SCRIPT_NAME_RE.match(target_name):
+        return (
+            False,
+            f"目标脚本名 {target_name!r} 非法（仅允许 [A-Za-z0-9._-] 且不能以 '.' 开头）",
+        )
+    dest_dir = default_actions_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_dir, 0o700)
+    dest = dest_dir / target_name
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_name}.", dir=str(dest_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(src.read_bytes())
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o700)
+        os.replace(tmp_path, dest)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        return False, f"原子安装失败: {exc}"
+    return True, str(dest)
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    path = default_status_path()
+    if not path.is_file():
+        print(json.dumps({"ok": False, "error": f"状态文件不存在: {path}"}, ensure_ascii=False))
+        return 1
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"状态文件解析失败: {exc}"}, ensure_ascii=False))
+        return 1
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0 if data.get("ok") else 1
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    path = Path(args.path) if args.path else default_config_path()
+    errors = validate_config_file(path)
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    print(f"OK: {path}")
+    return 0
+
+
+def cmd_validate_css(args: argparse.Namespace) -> int:
+    path = Path(args.path) if args.path else default_css_path()
+    errors = validate_css_file(path)
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    print(f"OK: {path}")
+    return 0
+
+
+def cmd_validate_script(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    errors = validate_script_file(path, check_perms=args.check_perms)
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    print(f"OK: {path}")
+    return 0
+
+
+def cmd_install_action(args: argparse.Namespace) -> int:
+    ok, msg = install_action_script(Path(args.src), args.name)
+    if not ok:
+        print(f"ERROR:\n{msg}", file=sys.stderr)
+        return 1
+    print(f"INSTALLED: {msg}")
+    return 0
+
+
+def cmd_reload(_args: argparse.Namespace) -> int:
+    cfg_path = default_config_path()
+    errors = validate_config_file(cfg_path)
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    # Atomic rewrite triggers gio::FileMonitor in bunt-shell with 0 polling
+    raw = cfg_path.read_bytes()
+    fd, tmp_name = tempfile.mkstemp(prefix=".tablet-ux.", dir=str(cfg_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, cfg_path)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        print(f"ERROR: 触发热加载失败: {exc}", file=sys.stderr)
+        return 1
+    print(f"RELOADED: {cfg_path}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tb-ux-ctl",
+        description="TB375FC Tablet UX v2 preflight validator & hot-reload controller",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s_status = sub.add_parser("status", help="Print bunt-shell Tablet UX reload status JSON")
+    s_status.set_defaults(func=cmd_status)
+
+    s_val = sub.add_parser("validate", help="Validate tablet-ux.toml schema and safe bounds")
+    s_val.add_argument("path", nargs="?", help="Optional config path (default ~/.config/buntos/tablet-ux.toml)")
+    s_val.set_defaults(func=cmd_validate)
+
+    s_css = sub.add_parser("validate-css", help="Validate tablet-ux.css syntax")
+    s_css.add_argument("path", nargs="?", help="Optional CSS path (default ~/.config/buntos/tablet-ux.css)")
+    s_css.set_defaults(func=cmd_validate_css)
+
+    s_scr = sub.add_parser("validate-script", help="Preflight-validate a custom action script")
+    s_scr.add_argument("path", help="Script path to validate")
+    s_scr.add_argument("--check-perms", action="store_true", help="Also verify UID and 0700-safe mode")
+    s_scr.set_defaults(func=cmd_validate_script)
+
+    s_inst = sub.add_parser("install-action", help="Validate and atomically install a script into actions.d")
+    s_inst.add_argument("src", help="Source script file")
+    s_inst.add_argument("--name", help="Optional target filename inside actions.d")
+    s_inst.set_defaults(func=cmd_install_action)
+
+    s_rel = sub.add_parser("reload", help="Validate tablet-ux.toml and trigger inotify hot-reload")
+    s_rel.set_defaults(func=cmd_reload)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

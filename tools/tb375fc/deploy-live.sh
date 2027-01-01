@@ -95,6 +95,7 @@ fi
 
 REQUIRED_FILES=(
   "${REPO_ROOT}/tools/tb375fc/tb-app-launch"
+  "${REPO_ROOT}/tools/tb375fc/tb-ux-ctl"
   "${REPO_ROOT}/tools/tb375fc/WeChatAppEx-wrapper"
   "${REPO_ROOT}/tools/tb375fc/90-buntos-wayland"
   "${REPO_ROOT}/tools/tb375fc/foot.ini"
@@ -159,9 +160,10 @@ cp -f "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/auto-brigh
       "${STAGE_DIR}/payload/libexec/auto-brightness"
 cp -f "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/greeter-brightness" \
       "${STAGE_DIR}/payload/libexec/greeter-brightness"
-chmod 0755 "${STAGE_DIR}/payload/libexec/auto-brightness" "${STAGE_DIR}/payload/libexec/greeter-brightness"
-python3 -m py_compile "${STAGE_DIR}/payload/libexec/auto-brightness" "${STAGE_DIR}/payload/libexec/greeter-brightness"
-rm -rf "${STAGE_DIR}/payload/libexec/__pycache__"
+cp -f "${REPO_ROOT}/tools/tb375fc/tb-ux-ctl" "${STAGE_DIR}/payload/tools/tb-ux-ctl"
+chmod 0755 "${STAGE_DIR}/payload/libexec/auto-brightness" "${STAGE_DIR}/payload/libexec/greeter-brightness" "${STAGE_DIR}/payload/tools/tb-ux-ctl"
+python3 -m py_compile "${STAGE_DIR}/payload/libexec/auto-brightness" "${STAGE_DIR}/payload/libexec/greeter-brightness" "${STAGE_DIR}/payload/tools/tb-ux-ctl"
+rm -rf "${STAGE_DIR}/payload/libexec/__pycache__" "${STAGE_DIR}/payload/tools/__pycache__"
 
 # Verify every staged binary is a valid non-empty AArch64 ELF (e_machine == 0xB7 == 183)
 # and record SHA-256 digests for post-deploy verification.
@@ -190,8 +192,8 @@ for name in ("bunt-comp", "bunt-shell", "bunt-settings"):
     digests[name] = h.hexdigest()
     print(f"  verified {name}: ELF64 AArch64, {st.st_size / (1024*1024):.2f} MiB, sha256={digests[name][:12]}")
 
-for helper in ("auto-brightness", "greeter-brightness"):
-    hp = os.path.join(payload, "libexec", helper)
+for subdir, helper in (("libexec", "auto-brightness"), ("libexec", "greeter-brightness"), ("tools", "tb-ux-ctl")):
+    hp = os.path.join(payload, subdir, helper)
     with open(hp, "rb") as f:
         digests[helper] = hashlib.sha256(f.read()).hexdigest()
     print(f"  verified {helper}: Python syntax OK, sha256={digests[helper][:12]}")
@@ -202,6 +204,7 @@ with open(os.path.join(payload, "digests.env"), "w", encoding="utf-8") as out:
     out.write(f"EXPECTED_SETTINGS_SHA='{digests['bunt-settings']}'\n")
     out.write(f"EXPECTED_AB_SHA='{digests['auto-brightness']}'\n")
     out.write(f"EXPECTED_GB_SHA='{digests['greeter-brightness']}'\n")
+    out.write(f"EXPECTED_UX_CTL_SHA='{digests['tb-ux-ctl']}'\n")
 PY
 
 # shellcheck disable=SC1091
@@ -396,7 +399,7 @@ COPYFILE_DISABLE=1 tar "${TAR_XATTR_OPTS[@]}" -C "${STAGE_DIR}/payload" -czf - .
 
 echo "[4/5] Applying transactional installs, live activations & in-transaction verification on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' bash -s" <<'APPLY'
+  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA}' bash -s" <<'APPLY'
 set -euo pipefail
 
 # M3: Hold an exclusive lock across backup, install, activation, verification, commit, and pruning.
@@ -942,8 +945,9 @@ atomic_install "${REMOTE_STAGE}/bin/bunt-settings" /usr/local/libexec/tb375fc/bu
 atomic_install "${REMOTE_STAGE}/libexec/auto-brightness" /usr/local/libexec/tb375fc/auto-brightness 0755 root root
 atomic_install "${REMOTE_STAGE}/libexec/greeter-brightness" /usr/local/libexec/tb375fc/greeter-brightness 0755 root root
 
-# 2. Launcher, Chromium flags & idempotent WeChatAppEx wrapper.
+# 2. Launcher, Tablet UX preflight controller, Chromium flags & idempotent WeChatAppEx wrapper.
 atomic_install "${REMOTE_STAGE}/tools/tb-app-launch" /usr/local/bin/tb-app-launch 0755 root root
+atomic_install "${REMOTE_STAGE}/tools/tb-ux-ctl" /usr/local/bin/tb-ux-ctl 0755 root root
 atomic_install "${REMOTE_STAGE}/tools/90-buntos-wayland" /etc/chromium.d/90-buntos-wayland 0644 root root
 
 WECHAT_DIR="/opt/wechat/RadiumWMPF/runtime"
@@ -1031,6 +1035,7 @@ sysctl -p /etc/sysctl.d/90-tb375fc-quiet.conf >/dev/null
 # 5. User foot.ini & .tmux.conf (NEVER overwrite existing user settings unless --seed-user-defaults is passed).
 atomic_install "${REMOTE_STAGE}/deploy.rev" /etc/buntos/tb375fc-deploy.rev 0644 root root
 install -d -m 0755 -o "$TARGET_USER" -g "${TARGET_GID}" "${TARGET_HOME}/.config/foot" "${TARGET_HOME}/.config/buntos"
+install -d -m 0700 -o "$TARGET_USER" -g "${TARGET_GID}" "${TARGET_HOME}/.config/buntos/actions.d"
 if [ ! -f "${TARGET_HOME}/.config/foot/foot.ini" ] || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
   atomic_install "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644 "$TARGET_USER" "$TARGET_GID"
 else
@@ -1275,6 +1280,7 @@ verify_sha /usr/local/libexec/tb375fc/bunt-shell "$EXPECTED_SHELL_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-settings "$EXPECTED_SETTINGS_SHA"
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
 verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
+verify_sha /usr/local/bin/tb-ux-ctl "$EXPECTED_UX_CTL_SHA"
 
 # Verify effective target-user session & live compositor PATH resolution for both wrapper-launched apps (HIGH-3).
 session_path="$(systemctl --user -M "${TARGET_USER}@" show-environment 2>/dev/null | sed -n 's/^PATH=//p' | head -n1 || true)"
@@ -1387,6 +1393,7 @@ ls -lh /usr/bin/bunt-comp \
        /usr/local/libexec/tb375fc/bunt-settings \
        /usr/local/libexec/tb375fc/auto-brightness \
        /usr/local/bin/tb-app-launch \
+       /usr/local/bin/tb-ux-ctl \
        /etc/modprobe.d/tb375fc-scp.conf \
        /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
 if [ -d /opt/wechat/RadiumWMPF/runtime ]; then

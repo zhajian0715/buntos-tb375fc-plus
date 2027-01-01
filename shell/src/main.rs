@@ -75,6 +75,8 @@ mod notification_policy;
 mod input_mode;
 // 화면 키보드 창 (터치 모드에서 글 칸을 누르면 뜬다)
 mod osk;
+// 태블릿 UX v2 상주 엣지 캡슐/플로팅 볼 + 무폴링 핫리로드
+mod tablet_ux;
 // 태블릿 UX v2 선언적 설정 (tablet-ux.toml)
 mod tablet_ux_config;
 // 하루 한 번 업데이트 확인과 알림
@@ -172,6 +174,8 @@ fn main() -> glib::ExitCode {
         let clipboard_history = clipboard::ClipboardHistory::start();
         // 화면 키보드는 메뉴 막대의 입력 소스와 클립보드 기록(비암호 칸 빠른 붙여넣기)을 따른다. 컴포지터가 셸로 띄우지 않았으면 없다
         let keyboard = osk::Osk::start(app, &input_sources, &clipboard_history);
+        // 태블릿 UX v2 상주 워크플로 런처 + inotify 핫리로드
+        let tablet_ux = tablet_ux::TabletUx::start(app, keyboard.as_ref(), &clipboard_history);
         // 로고 메뉴의 강제 종료…, 잠자기, 화면 잠금, 로그아웃… 동작. 메뉴 막대보다 먼저 단다
         let session = session::Session::new(app, &tr);
         let menubar = menubar::build(
@@ -232,8 +236,9 @@ fn main() -> glib::ExitCode {
         ];
         // 데스크탑의 단축 메뉴도 밝게·어둡게를 따른다
         windows.extend(desktop.map(|desktop| desktop.window().clone()));
-        // 화면 키보드 창은 있을 때만 다크 모드를 따른다
+        // 화면 키보드 창과 태블릿 UX 상주 창도 다크 모드를 따른다
         windows.extend(keyboard.map(|keyboard| keyboard.window().clone()));
+        windows.push(tablet_ux.window().clone());
         follow_color_scheme(windows);
     });
     app.run()
