@@ -61,6 +61,7 @@ struct Inner {
     /// 글자 모양을 고르는 언어 (간체와 한국 한자는 같은 글자도 모양이 다르다)
     language: RefCell<Option<pango::Language>>,
     on_select: RefCell<Option<OnSelect>>,
+    last_sheet_width: Cell<i32>,
 }
 
 impl CandidateView {
@@ -99,6 +100,7 @@ impl CandidateView {
             shown: RefCell::default(),
             language: RefCell::default(),
             on_select: RefCell::default(),
+            last_sheet_width: Cell::new(0),
         }))
     }
 
@@ -164,8 +166,20 @@ impl CandidateView {
             inner.panel.vadjustment().set_value(0.0);
         } else {
             clear(&inner.sheet);
+            inner.last_sheet_width.set(0);
         }
         inner.panel.set_visible(expanded);
+    }
+
+    /// 창 크기 조절이나 화면 회전으로 너비가 바뀌었을 때 펼쳐진 후보 판의 열 폭을 다시 계산한다
+    pub fn reflow_sheet(&self) {
+        if !self.is_expanded() {
+            return;
+        }
+        let width = self.0.row.root().map_or(0, |root| root.width());
+        if width > 0 && width != self.0.last_sheet_width.get() {
+            self.0.fill_sheet();
+        }
     }
 }
 
@@ -291,6 +305,7 @@ impl Inner {
             self.sheet.attach(&rule, i32::from(column), 0, 1, 1);
         }
         let width = self.row.root().map_or(0, |root| root.width());
+        self.last_sheet_width.set(width);
         let column_width = width as f32 / f32::from(PANEL_COLUMNS);
         let shown = self.shown.borrow();
         let spans = shown

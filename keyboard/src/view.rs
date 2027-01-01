@@ -238,7 +238,7 @@ struct Toolbar {
     hide_btn: gtk::Button,
 }
 
-type DragCallbacks = (Rc<dyn Fn(f64, f64)>, Rc<dyn Fn()>);
+type DragCallbacks = (Rc<dyn Fn()>, Rc<dyn Fn(f64, f64)>, Rc<dyn Fn()>);
 type ResizeCallbacks = (Rc<dyn Fn()>, Rc<dyn Fn(f64, f64)>, Rc<dyn Fn()>);
 
 struct Inner {
@@ -260,6 +260,8 @@ struct Inner {
     commands: Cell<Commands>,
     /// 입력기의 후보 (Window)
     candidates: CandidateView,
+    /// 입력기가 빈 문자열이 아닌 preedit 조합 중인지 (v3, 후보가 비어도 조합 보호)
+    preedit_active: Cell<bool>,
     /// 미리 보기 풍선을 띄우는 겹치기와 풍선
     host: gtk::Overlay,
     preview: gtk::Label,
@@ -285,6 +287,7 @@ struct Inner {
     on_drag: RefCell<Option<DragCallbacks>>,
     on_resize: RefCell<Option<ResizeCallbacks>>,
     on_quick_paste: RefCell<Option<Rc<dyn Fn()>>>,
+    on_expand_changed: RefCell<Option<Rc<dyn Fn(bool)>>>,
 }
 
 /// 화면 키보드 하나
@@ -491,6 +494,7 @@ impl Keyboard {
             bar,
             commands: Cell::default(),
             candidates,
+            preedit_active: Cell::new(false),
             host,
             preview,
             placed: RefCell::default(),
@@ -512,6 +516,7 @@ impl Keyboard {
             on_drag: RefCell::default(),
             on_resize: RefCell::default(),
             on_quick_paste: RefCell::default(),
+            on_expand_changed: RefCell::default(),
         }));
         keyboard.listen();
         keyboard.0.rebuild();
@@ -552,6 +557,7 @@ impl Keyboard {
             self.0.cancel_all();
             self.0.rebuild();
             self.0.resize();
+            self.0.candidates.reflow_sheet();
         }
     }
 
@@ -582,6 +588,7 @@ impl Keyboard {
                 self.0.resize();
                 self.0.rebuild();
             }
+            self.0.candidates.reflow_sheet();
         }
     }
 
@@ -611,12 +618,13 @@ impl Keyboard {
 
     pub fn connect_drag(
         &self,
-        on_delta: impl Fn(f64, f64) + 'static,
+        on_begin: impl Fn() + 'static,
+        on_offset: impl Fn(f64, f64) + 'static,
         on_end: impl Fn() + 'static,
     ) {
         self.0
             .on_drag
-            .replace(Some((Rc::new(on_delta), Rc::new(on_end))));
+            .replace(Some((Rc::new(on_begin), Rc::new(on_offset), Rc::new(on_end))));
     }
 
     pub fn connect_resize(
@@ -637,6 +645,30 @@ impl Keyboard {
         if self.0.row.replace(row) != row {
             self.0.resize();
             self.0.rebuild();
+        }
+        self.0.candidates.reflow_sheet();
+    }
+
+    /// 창 크기 조절·회전 후 펼쳐진 후보 판의 열 폭을 재계산한다
+    pub fn reflow_candidates(&self) {
+        self.0.candidates.reflow_sheet();
+    }
+
+    /// 입력기 후보 펼침 판이 현재 열려 있는지
+    pub fn is_candidates_expanded(&self) -> bool {
+        self.0.candidates.is_expanded()
+    }
+
+    /// 후보 펼침 판이 열리거나 닫힐 때 알린다 (분체 모드 입력 영역 갱신용)
+    pub fn connect_expand_changed(&self, f: impl Fn(bool) + 'static) {
+        self.0.on_expand_changed.replace(Some(Rc::new(f)));
+    }
+
+    /// 입력기 preedit 조합 활성 여부를 반영한다 (후보가 비어 있어도 조합 중이면 슬라이드·보조 기호를 차단)
+    pub fn set_preedit_active(&self, active: bool) {
+        let prev = self.0.preedit_active.replace(active);
+        if active && !prev {
+            self.0.cancel_composition_incompatible_gestures();
         }
     }
 
@@ -683,8 +715,8 @@ impl Keyboard {
         inner.candidates.update(candidates);
         let has = !inner.candidates.is_empty();
         if has && !inner.touches.borrow().is_empty() {
-            // 조합 후보가 뜨면 진행 중인 스페이스 슬라이드·길게 누르기를 즉시 중단한다
-            inner.cancel_all();
+            // 조합 후보가 뜨면 스페이스 슬라이드·길게 누르기 타이머만 정리하고 일반 글자 키 누르기는 유지한다
+            inner.cancel_composition_incompatible_gestures();
         }
         if !has {
             inner.expand(false);
@@ -895,14 +927,25 @@ impl Keyboard {
             });
 
             let drag = gtk::GestureDrag::new();
+            let weak_begin = Rc::downgrade(&self.0);
+            drag.connect_drag_begin(move |_, _, _| {
+                if let Some(inner) = weak_begin.upgrade()
+                    && inner.mode.get() == OskMode::Floating
+                {
+                    let cb = inner.on_drag.borrow().as_ref().map(|(b, _, _)| b.clone());
+                    if let Some(on_begin) = cb {
+                        on_begin();
+                    }
+                }
+            });
             let weak = Rc::downgrade(&self.0);
             drag.connect_drag_update(move |_, dx, dy| {
                 if let Some(inner) = weak.upgrade()
                     && inner.mode.get() == OskMode::Floating
                 {
-                    let cb = inner.on_drag.borrow().as_ref().map(|(u, _)| u.clone());
-                    if let Some(on_delta) = cb {
-                        on_delta(dx, dy);
+                    let cb = inner.on_drag.borrow().as_ref().map(|(_, u, _)| u.clone());
+                    if let Some(on_offset) = cb {
+                        on_offset(dx, dy);
                     }
                 }
             });
@@ -911,7 +954,7 @@ impl Keyboard {
                 if let Some(inner) = weak.upgrade()
                     && inner.mode.get() == OskMode::Floating
                 {
-                    let cb = inner.on_drag.borrow().as_ref().map(|(_, e)| e.clone());
+                    let cb = inner.on_drag.borrow().as_ref().map(|(_, _, e)| e.clone());
                     if let Some(on_end) = cb {
                         on_end();
                     }
@@ -1098,7 +1141,7 @@ impl Inner {
             Action::Char(c)
                 if self.board.borrow().page() == layout::Page::Letters
                     && !self.board.borrow().ctrl()
-                    && self.candidates.is_empty() =>
+                    && !self.is_composing() =>
             {
                 layout::secondary_symbol(c)
                     .map(|sym| self.arm_long_press(sequence.clone(), at, sym))
@@ -1138,7 +1181,7 @@ impl Inner {
             if began_key
                 .as_ref()
                 .is_some_and(|key| key.action == Action::Space)
-                && self.candidates.is_empty()
+                && !self.is_composing()
                 && let Some(pt) = point
             {
                 let (steps, new_anchor, active) = space_slide_steps(
@@ -1178,7 +1221,7 @@ impl Inner {
                 && is_flick_down(start, cur)
                 && self.board.borrow().page() == layout::Page::Letters
                 && !self.board.borrow().ctrl()
-                && self.candidates.is_empty()
+                && !self.is_composing()
                 && let Some(Key {
                     action: Action::Char(c),
                     ..
@@ -1267,7 +1310,7 @@ impl Inner {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if !inner.candidates.is_empty()
+            if inner.is_composing()
                 || inner.board.borrow().page() != layout::Page::Letters
                 || inner.board.borrow().ctrl()
             {
@@ -1304,6 +1347,39 @@ impl Inner {
         self.grid.set_can_target(!expanded);
         self.grid
             .update_state(&[gtk::accessible::State::Hidden(expanded)]);
+        let cb = self.on_expand_changed.borrow().clone();
+        if let Some(cb) = cb {
+            cb(expanded);
+        }
+    }
+
+    fn is_composing(&self) -> bool {
+        !self.candidates.is_empty() || self.preedit_active.get()
+    }
+
+    /// 조합(후보·preedit)이 시작되면 스페이스 슬라이드와 글자 키 길게 누르기/보조 기호만 해제하고,
+    /// 일반 키 입력(손가락을 떼는 순간 문자 출력)은 끊지 않는다
+    fn cancel_composition_incompatible_gestures(&self) {
+        let mut touches = self.touches.borrow_mut();
+        let mut idx = 0;
+        while idx < touches.len() {
+            if touches[idx].space_sliding {
+                let removed = touches.remove(idx);
+                stop(removed.repeat);
+                continue;
+            }
+            let began = touches[idx].began;
+            let is_char = self
+                .key_at(began)
+                .is_some_and(|key| matches!(key.action, Action::Char(_)));
+            if is_char {
+                stop(touches[idx].repeat.take());
+                touches[idx].secondary = None;
+            }
+            idx += 1;
+        }
+        drop(touches);
+        self.show_pressed();
     }
 
     fn strip(&self) -> Strip {

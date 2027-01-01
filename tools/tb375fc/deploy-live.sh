@@ -213,7 +213,7 @@ cat > "${STAGE_DIR}/payload/systemd/buntos-greeter-brightness.service" <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 [Unit]
 Description=Set comfortable TB375FC greeter brightness before login
-After=systemd-modules-load.service systemd-backlight@backlight:backlight.service
+After=systemd-modules-load.service buntos-display.service systemd-backlight@backlight:backlight.service
 Before=greetd.service
 
 [Service]
@@ -256,21 +256,26 @@ verify_wrapper() {
     echo "Missing stock binary ${stock}; cannot validate ${wrapper}!" >&2
     exit 1
   fi
-  if ! grep -Eq "^[[:space:]]*exec[[:space:]]+${target}([[:space:]]|\$)" "$wrapper"; then
-    echo "Wrapper ${wrapper} does not exec ${target}; refusing to deploy!" >&2
-    exit 1
-  fi
-  local expected_sha actual_sha
-  expected_sha="$(awk -v s="$stock" '$2 == s && $1 ~ /^[0-9a-f]{64}$/ {print $1; exit}' "$wrapper")"
-  if [ -z "$expected_sha" ]; then
-    echo "Wrapper ${wrapper} is missing a valid SHA-256 digest for ${stock}; refusing to deploy!" >&2
-    exit 1
-  fi
+  bash -n "$wrapper" || { echo "Wrapper ${wrapper} has invalid shell syntax!" >&2; exit 1; }
+  local actual_sha
   actual_sha="$(sha256sum "$stock" | awk '{print $1}')"
-  if [ "$expected_sha" != "$actual_sha" ]; then
-    echo "SHA256 mismatch on ${stock} (${actual_sha} != ${expected_sha}); ${target} would be bypassed!" >&2
-    exit 1
-  fi
+  python3 - "$wrapper" "$stock" "$target" "$actual_sha" <<'PY'
+import re, sys
+wrapper, stock, target, actual_sha = sys.argv[1:5]
+text = open(wrapper, "r", encoding="utf-8").read()
+lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+body = "\n".join(lines)
+pat = re.compile(
+    r"if\b.*?sha256sum\b.*?" + re.escape(actual_sha) + r"\s+" + re.escape(stock)
+    + r".*?\bthen\b.*?\bexec\s+[\"']?" + re.escape(target) + r"[\"']?(?:\s|$)",
+    re.DOTALL,
+)
+if not pat.search(body):
+    raise SystemExit(
+        f"Wrapper {wrapper} does not canonically guard exec {target} with current SHA-256 "
+        f"{actual_sha} of {stock}; refusing to deploy!"
+    )
+PY
 }
 
 verify_wrapper bunt-shell
@@ -298,10 +303,18 @@ fi
 COPYFILE_DISABLE=1 tar "${TAR_XATTR_OPTS[@]}" -C "${STAGE_DIR}/payload" -czf - . | \
   ssh "${SSH_OPTS[@]}" "$HOST" "tar -C '${REMOTE_STAGE}' -xzf -"
 
-echo "[4/5] Applying transactional installs & live non-disruptive activations on ${HOST}..."
+echo "[4/5] Applying transactional installs, live activations & in-transaction verification on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' bash -s" <<'APPLY'
+  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' bash -s" <<'APPLY'
 set -euo pipefail
+
+# M3: Hold an exclusive lock across backup, install, activation, verification, commit, and pruning.
+install -d -m 0755 /var/lock
+exec 9>/var/lock/tb375fc-deploy.lock
+if ! flock -n 9; then
+  echo "ERROR: another deploy-live.sh instance holds /var/lock/tb375fc-deploy.lock" >&2
+  exit 1
+fi
 
 TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_GID="$(id -g "$TARGET_USER")"
@@ -322,35 +335,64 @@ MANIFEST="${GEN_DIR}/manifest.tsv"
 
 DEPLOY_COMMITTED=0
 AB_RESTARTED=0
+GREETER_ENABLED_BY_US=0
+PREV_POLL_MS=""
+POLL_MS_CHANGED=0
+PREV_SYSCTL_FILE="${GEN_DIR}/prev-sysctl.conf"
+SYSCTL_APPLIED=0
+GSETTINGS_CHANGED=0
+PREV_DOCK_AUTOHIDE=""
+PREV_CC_LAYOUT=""
 ORIG_GREETD_CFG=""
+ORIG_GREETD_SHA=""
 TMP_GREETD_CFG=""
 declare -A RECORDED_PATHS=()
 
 restore_greetd() {
-  if [ -n "$ORIG_GREETD_CFG" ]; then
-    if [ -s "$ORIG_GREETD_CFG" ]; then
-      mv -f "$ORIG_GREETD_CFG" /etc/greetd/config.toml || true
-    else
-      rm -f "$ORIG_GREETD_CFG" || true
-    fi
-    ORIG_GREETD_CFG=""
-  fi
+  local failed=0
   if [ -n "$TMP_GREETD_CFG" ]; then
     rm -f "$TMP_GREETD_CFG" || true
     TMP_GREETD_CFG=""
   fi
+  if [ -n "$ORIG_GREETD_CFG" ]; then
+    if [ ! -s "$ORIG_GREETD_CFG" ]; then
+      echo "ERROR: original greetd backup ${ORIG_GREETD_CFG} is missing or empty!" >&2
+      return 1
+    fi
+    if ! mv -f "$ORIG_GREETD_CFG" /etc/greetd/config.toml; then
+      echo "ERROR: failed to restore /etc/greetd/config.toml from ${ORIG_GREETD_CFG} (backup retained)" >&2
+      return 1
+    fi
+    if [ -n "$ORIG_GREETD_SHA" ]; then
+      local restored_sha
+      restored_sha="$(sha256sum /etc/greetd/config.toml | awk '{print $1}')"
+      if [ "$restored_sha" != "$ORIG_GREETD_SHA" ]; then
+        echo "ERROR: restored /etc/greetd/config.toml SHA-256 mismatch (${restored_sha} != ${ORIG_GREETD_SHA})!" >&2
+        failed=1
+      fi
+    fi
+    ORIG_GREETD_CFG=""
+    ORIG_GREETD_SHA=""
+  fi
+  return "$failed"
 }
 
 rollback_generation() {
   local rc=$?
-  restore_greetd
+  local rollback_failures=0
+  if ! restore_greetd; then
+    rollback_failures=$((rollback_failures + 1))
+  fi
   if [ "$DEPLOY_COMMITTED" -eq 1 ]; then
+    if [ "$rollback_failures" -ne 0 ]; then
+      exit 1
+    fi
     return 0
   fi
   echo "ERROR: deploy failed (rc=${rc}); rolling back generation ${GEN_ID}..." >&2
   if [ -f "$MANIFEST" ]; then
-    # Restore in reverse order of mutation.
-    tac "$MANIFEST" | while IFS=$'\t' read -r kind dst; do
+    # Restore in reverse order of mutation without pipe-subshell so failure count is accurate.
+    while IFS=$'\t' read -r kind dst; do
       [ -n "$dst" ] || continue
       if [ "$kind" = "EX" ]; then
         local src="${GEN_DIR}/files${dst}"
@@ -358,25 +400,64 @@ rollback_generation() {
           local dir base tmp
           dir="$(dirname "$dst")"
           base="$(basename "$dst")"
-          install -d -m 0755 "$dir" || true
-          tmp="$(mktemp "${dir}/.${base}.rollback.XXXXXX")" || continue
+          if ! install -d -m 0755 "$dir"; then
+            rollback_failures=$((rollback_failures + 1))
+            continue
+          fi
+          tmp="$(mktemp "${dir}/.${base}.rollback.XXXXXX" 2>/dev/null || true)"
+          if [ -z "$tmp" ]; then
+            rollback_failures=$((rollback_failures + 1))
+            continue
+          fi
           if cp -a "$src" "$tmp" && { [ -L "$tmp" ] || sync "$tmp"; } && mv -f "$tmp" "$dst"; then
             :
           else
             rm -f "$tmp" || true
+            rollback_failures=$((rollback_failures + 1))
           fi
+        else
+          echo "ERROR: rollback backup missing for ${dst}" >&2
+          rollback_failures=$((rollback_failures + 1))
         fi
       elif [ "$kind" = "NEW" ]; then
-        rm -f "$dst" || true
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+          if ! rm -f "$dst"; then
+            rollback_failures=$((rollback_failures + 1))
+          fi
+        fi
       fi
-    done || true
-    systemctl --user -M "${TARGET_USER}@" daemon-reload >/dev/null 2>&1 || true
-    if [ "$AB_RESTARTED" -eq 1 ]; then
-      systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service >/dev/null 2>&1 || true
+    done < <(tac "$MANIFEST")
+
+    if [ "$GREETER_ENABLED_BY_US" -eq 1 ]; then
+      systemctl disable buntos-greeter-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
     fi
-    sysctl -p /etc/sysctl.d/90-tb375fc-quiet.conf >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+    systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || true
+    systemctl --user -M "${TARGET_USER}@" daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+
+    if [ "$POLL_MS_CHANGED" -eq 1 ] && [ -n "$PREV_POLL_MS" ] && [ -w /sys/module/tb375fc_scp/parameters/poll_ms ]; then
+      printf '%s\n' "$PREV_POLL_MS" > /sys/module/tb375fc_scp/parameters/poll_ms || rollback_failures=$((rollback_failures + 1))
+    fi
+    if [ "$SYSCTL_APPLIED" -eq 1 ] && [ -s "$PREV_SYSCTL_FILE" ]; then
+      sysctl -p "$PREV_SYSCTL_FILE" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+    fi
+    if [ "$GSETTINGS_CHANGED" -eq 1 ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
+      su - "$TARGET_USER" -c "
+        export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+        export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
+        [ -n \"\$1\" ] && gsettings set org.buntos.shell dock-autohide \"\$1\"
+        [ -n \"\$2\" ] && gsettings set org.buntos.shell control-center-layout \"\$2\"
+      " _ "$PREV_DOCK_AUTOHIDE" "$PREV_CC_LAYOUT" || rollback_failures=$((rollback_failures + 1))
+    fi
+    if [ "$AB_RESTARTED" -eq 1 ]; then
+      systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+    fi
   fi
-  echo "Rollback of generation ${GEN_ID} finished (backup preserved at ${GEN_DIR})." >&2
+  if [ "$rollback_failures" -eq 0 ]; then
+    echo "Rollback of generation ${GEN_ID} succeeded cleanly (backup preserved at ${GEN_DIR})." >&2
+  else
+    echo "INCOMPLETE ROLLBACK of generation ${GEN_ID}: ${rollback_failures} step(s) failed (backup preserved at ${GEN_DIR})." >&2
+  fi
   exit "$rc"
 }
 
@@ -425,10 +506,15 @@ atomic_install() {
   fi
 }
 
-# Capture existing auto-brightness active state BEFORE any unit reload (respect user ON/OFF choice).
+# Capture pre-deploy service & compositor continuity baseline (M5).
 AB_WAS_ACTIVE=0
 if systemctl --user -M "${TARGET_USER}@" is-active --quiet buntos-auto-brightness.service 2>/dev/null; then
   AB_WAS_ACTIVE=1
+fi
+OLD_COMP_PID="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
+COMP_WAS_RUNNING=0
+if [ -n "$OLD_COMP_PID" ]; then
+  COMP_WAS_RUNNING=1
 fi
 
 # 1. Stage stripped release binaries & auto-brightness daemon (NEVER touch /usr/bin/bunt-shell or /usr/bin/bunt-settings!).
@@ -449,6 +535,7 @@ if [ -d "$WECHAT_DIR" ] && { [ -e "${WECHAT_DIR}/WeChatAppEx" ] || [ -e "${WECHA
       echo "Refusing to wrap ${WECHAT_DIR}/WeChatAppEx: not an ELF binary and WeChatAppEx.real is missing!" >&2
       exit 1
     fi
+    record_backup "${WECHAT_DIR}/WeChatAppEx.real"
     ln "${WECHAT_DIR}/WeChatAppEx" "${WECHAT_DIR}/WeChatAppEx.real"
   else
     if ! is_elf "${WECHAT_DIR}/WeChatAppEx.real"; then
@@ -476,14 +563,19 @@ atomic_install "${REMOTE_STAGE}/modprobe/tb375fc-scp.conf" \
   /etc/modprobe.d/tb375fc-scp.conf 0644 root root
 
 if [ -w /sys/module/tb375fc_scp/parameters/poll_ms ]; then
+  PREV_POLL_MS="$(cat /sys/module/tb375fc_scp/parameters/poll_ms 2>/dev/null || true)"
+  POLL_MS_CHANGED=1
   printf '500\n' > /sys/module/tb375fc_scp/parameters/poll_ms || true
 fi
 
-systemctl daemon-reload >/dev/null 2>&1 || true
-systemctl enable buntos-greeter-brightness.service >/dev/null 2>&1 || true
+systemctl daemon-reload
+if ! systemctl is-enabled --quiet buntos-greeter-brightness.service 2>/dev/null; then
+  systemctl enable buntos-greeter-brightness.service >/dev/null
+  GREETER_ENABLED_BY_US=1
+fi
 systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || true
 systemctl --user -M root@ stop wireplumber.service filter-chain.service >/dev/null 2>&1 || true
-systemctl --user -M "${TARGET_USER}@" daemon-reload >/dev/null 2>&1 || true
+systemctl --user -M "${TARGET_USER}@" daemon-reload
 
 # Restart auto-brightness ONLY if it was already active; NEVER force-create ~/.config/buntos/auto-brightness.
 if [ "$AB_WAS_ACTIVE" -eq 1 ]; then
@@ -491,8 +583,22 @@ if [ "$AB_WAS_ACTIVE" -eq 1 ]; then
   systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service
 fi
 
+# Capture previous live sysctl values before applying 90-tb375fc-quiet.conf (M1).
+: > "$PREV_SYSCTL_FILE"
+while IFS= read -r line; do
+  line="${line%%#*}"
+  key="$(printf '%s' "$line" | awk -F= 'NF>=2 {gsub(/^[ \t]+|[ \t]+$/, "", $1); print $1}')"
+  if [ -n "$key" ]; then
+    prev_val="$(sysctl -n "$key" 2>/dev/null || true)"
+    if [ -n "$prev_val" ]; then
+      printf '%s = %s\n' "$key" "$prev_val" >> "$PREV_SYSCTL_FILE"
+    fi
+  fi
+done < "${REMOTE_STAGE}/sysctl/90-tb375fc-quiet.conf"
+
 atomic_install "${REMOTE_STAGE}/sysctl/90-tb375fc-quiet.conf" \
   /etc/sysctl.d/90-tb375fc-quiet.conf 0644 root root
+SYSCTL_APPLIED=1
 sysctl -p /etc/sysctl.d/90-tb375fc-quiet.conf >/dev/null
 
 # 5. User foot.ini & .tmux.conf (preserve auto-brightness user config untouched).
@@ -505,6 +611,17 @@ su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1 && tmux source-file '
 
 # 6. Update user GSettings (dock-autohide='maximized' + gap-free 4-column tablet row in control-center-layout).
 if [ -S "/run/user/${TARGET_UID}/bus" ]; then
+  PREV_DOCK_AUTOHIDE="$(su - "$TARGET_USER" -c "
+    export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+    export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
+    gsettings get org.buntos.shell dock-autohide
+  ")"
+  PREV_CC_LAYOUT="$(su - "$TARGET_USER" -c "
+    export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+    export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
+    gsettings get org.buntos.shell control-center-layout
+  ")"
+  GSETTINGS_CHANGED=1
   su - "$TARGET_USER" -c "
     set -euo pipefail
     export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
@@ -535,9 +652,10 @@ PY
 fi
 
 # 7. Zero-window-loss hot-reload of bunt-shell (default), or full auto-relogin compositor reload (--reload-comp).
-comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
+comp_pid="$OLD_COMP_PID"
 if [ "$RELOAD_COMP" -eq 1 ]; then
   echo "  reloading full Wayland compositor session for ${TARGET_USER} via greetd auto-relogin..."
+  ORIG_GREETD_SHA="$(sha256sum /etc/greetd/config.toml | awk '{print $1}')"
   orig_greetd_staging="$(mktemp /etc/greetd/.config.toml.orig.XXXXXX)"
   if ! cp -a /etc/greetd/config.toml "$orig_greetd_staging" || [ ! -s "$orig_greetd_staging" ]; then
     rm -f "$orig_greetd_staging"
@@ -550,6 +668,7 @@ if [ "$RELOAD_COMP" -eq 1 ]; then
   printf '\n[initial_session]\ncommand = "/usr/libexec/buntos/session"\nuser = "%s"\n' "$TARGET_USER" >> "$TMP_GREETD_CFG"
   chmod 0644 "$TMP_GREETD_CFG"
   mv -f "$TMP_GREETD_CFG" /etc/greetd/config.toml
+  TMP_GREETD_CFG=""
 
   systemctl stop greetd.service
   rm -f /run/greetd.run
@@ -608,18 +727,8 @@ elif [ "$RELOAD_SHELL" -eq 1 ] && [ -n "$comp_pid" ]; then
   fi
 fi
 
-# Commit transaction and retain only the 5 most recent backup generations.
-DEPLOY_COMMITTED=1
-find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort | head -n -5 | xargs -r rm -rf --
-echo "  generation ${GEN_ID} committed (backup retained at ${GEN_DIR})"
-APPLY
-
-echo "[5/5] Verifying post-deploy state, SHA-256 digests & running /proc/<pid>/exe on ${HOST}..."
-ssh "${SSH_OPTS[@]}" "$HOST" \
-  "TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' bash -s" <<'VERIFY_POST'
-set -euo pipefail
-TARGET_UID="$(id -u "$TARGET_USER")"
-
+# 8. Mandatory post-deploy verification INSIDE the rollback-protected transaction (H1, M5).
+echo "[5/5] Verifying SHA-256 digests, unit continuity & running /proc/<pid>/exe before commit..."
 verify_sha() {
   local path="$1" expected="$2"
   local actual
@@ -640,20 +749,12 @@ test -f /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
 test -f /etc/systemd/system/buntos-greeter-brightness.service
 test -f /etc/modprobe.d/tb375fc-scp.conf
 
-ls -lh /usr/bin/bunt-comp \
-       /usr/local/libexec/tb375fc/bunt-shell \
-       /usr/local/libexec/tb375fc/bunt-settings \
-       /usr/local/libexec/tb375fc/auto-brightness \
-       /usr/local/bin/tb-app-launch \
-       /etc/modprobe.d/tb375fc-scp.conf \
-       /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
-
-if [ -d /opt/wechat/RadiumWMPF/runtime ]; then
-  ls -lh /opt/wechat/RadiumWMPF/runtime/WeChatAppEx /opt/wechat/RadiumWMPF/runtime/WeChatAppEx.real
-fi
-
 ab_state="$(systemctl --user -M "${TARGET_USER}@" is-active buntos-auto-brightness.service 2>/dev/null || true)"
-echo "buntos-auto-brightness.service=${ab_state:-inactive}"
+echo "  buntos-auto-brightness.service=${ab_state:-inactive}"
+if [ "$AB_WAS_ACTIVE" -eq 1 ] && [ "$ab_state" != "active" ]; then
+  echo "ERROR: buntos-auto-brightness.service was active before deploy but is now '${ab_state:-inactive}'" >&2
+  exit 1
+fi
 if [ "$ab_state" = "active" ]; then
   ab_pid="$(systemctl --user -M "${TARGET_USER}@" show -p MainPID --value buntos-auto-brightness.service)"
   if [ -z "$ab_pid" ] || [ "$ab_pid" = "0" ] || [ ! -r "/proc/${ab_pid}/cmdline" ]; then
@@ -668,29 +769,32 @@ if [ "$ab_state" = "active" ]; then
   echo "  verified auto-brightness PID ${ab_pid}: ${ab_cmd}"
 fi
 
-comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
-if [ -z "$comp_pid" ]; then
-  if [ "$RELOAD_COMP" -eq 1 ]; then
-    echo "ERROR: bunt-comp is not running after --reload-comp" >&2
+now_comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
+if [ -z "$now_comp_pid" ]; then
+  if [ "$RELOAD_COMP" -eq 1 ] || [ "$COMP_WAS_RUNNING" -eq 1 ]; then
+    echo "ERROR: bunt-comp is not running after deploy" >&2
     exit 1
   fi
 else
-  comp_exe="$(readlink -f "/proc/${comp_pid}/exe" || true)"
-  echo "  bunt-comp PID ${comp_pid} exe=${comp_exe}"
-  if [ "$RELOAD_COMP" -eq 1 ] && [ "$comp_exe" != "/usr/bin/bunt-comp" ]; then
-    echo "ERROR: bunt-comp PID ${comp_pid} exe=${comp_exe} (expected /usr/bin/bunt-comp)" >&2
+  if [ "$RELOAD_COMP" -eq 0 ] && [ "$COMP_WAS_RUNNING" -eq 1 ] && [ "$now_comp_pid" != "$OLD_COMP_PID" ]; then
+    echo "ERROR: bunt-comp PID changed without --reload-comp (${OLD_COMP_PID} -> ${now_comp_pid})" >&2
     exit 1
   fi
-  TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+  comp_exe="$(readlink -f "/proc/${now_comp_pid}/exe" || true)"
+  echo "  bunt-comp PID ${now_comp_pid} exe=${comp_exe}"
+  if [ "$RELOAD_COMP" -eq 1 ] && [ "$comp_exe" != "/usr/bin/bunt-comp" ]; then
+    echo "ERROR: bunt-comp PID ${now_comp_pid} exe=${comp_exe} (expected /usr/bin/bunt-comp)" >&2
+    exit 1
+  fi
   exit_with_shell=0
   if grep -Eq '^[[:space:]]*exit-with-shell[[:space:]]*=[[:space:]]*true' \
       /etc/buntos/comp.toml "${TARGET_HOME}/.config/buntos/comp.toml" 2>/dev/null; then
     exit_with_shell=1
   fi
-  shell_pid="$(pgrep -u "$TARGET_UID" -P "$comp_pid" -f 'bunt-shell' | head -n1 || true)"
+  shell_pid="$(pgrep -u "$TARGET_UID" -P "$now_comp_pid" -f 'bunt-shell' | head -n1 || true)"
   if [ -z "$shell_pid" ]; then
     if [ "$RELOAD_COMP" -eq 1 ] || { [ "$RELOAD_SHELL" -eq 1 ] && [ "$exit_with_shell" -eq 0 ]; }; then
-      echo "ERROR: bunt-shell is not running under bunt-comp PID ${comp_pid}" >&2
+      echo "ERROR: bunt-shell is not running under bunt-comp PID ${now_comp_pid}" >&2
       exit 1
     fi
   else
@@ -705,6 +809,21 @@ else
   fi
 fi
 
+# Commit transaction ONLY after all verifications succeed, then retain the 5 most recent backup generations.
+DEPLOY_COMMITTED=1
+find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort | head -n -5 | xargs -r rm -rf --
+echo "  generation ${GEN_ID} committed (backup retained at ${GEN_DIR})"
+
+ls -lh /usr/bin/bunt-comp \
+       /usr/local/libexec/tb375fc/bunt-shell \
+       /usr/local/libexec/tb375fc/bunt-settings \
+       /usr/local/libexec/tb375fc/auto-brightness \
+       /usr/local/bin/tb-app-launch \
+       /etc/modprobe.d/tb375fc-scp.conf \
+       /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
+if [ -d /opt/wechat/RadiumWMPF/runtime ]; then
+  ls -lh /opt/wechat/RadiumWMPF/runtime/WeChatAppEx /opt/wechat/RadiumWMPF/runtime/WeChatAppEx.real
+fi
 if [ -S "/run/user/${TARGET_UID}/bus" ]; then
   su - "$TARGET_USER" -c "
     export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
@@ -713,6 +832,6 @@ if [ -S "/run/user/${TARGET_UID}/bus" ]; then
     echo \"control-center-layout=\$(gsettings get org.buntos.shell control-center-layout)\"
   "
 fi
-VERIFY_POST
+APPLY
 
 echo "Deployment complete."

@@ -83,6 +83,10 @@ pub enum TextInputEvent {
     Tapped,
     /// 입력기의 후보가 바뀌었다
     Candidates(Candidates),
+    /// 입력기가 조합 중인 글자(preedit)를 표시하고 있는지 (v3)
+    Preedit(bool),
+    /// 현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 (v3, fail-closed)
+    QuickPasteEligible(bool),
 }
 
 /// 컴포지터의 화면 키보드. 복제해도 같은 연결을 가리킨다. 버릴 때 destroy를 보내지 않는다: 연결은 GTK의 것이라
@@ -163,6 +167,11 @@ impl CompositorKeyboard {
         }
     }
 
+    /// 컴포지터가 v3 표시 형태 전환(Floating/Split/blur)과 빠른 붙여넣기 정책을 지원하는지
+    pub fn supports_presentation(&self) -> bool {
+        self.0.osk.version() >= bunt_osk_v1::REQ_SET_PRESENTATION_SINCE
+    }
+
     /// 화면 키보드의 표시 형태(Docked/Floating/Split)와 컴포지터 배경 블러 여부를 알린다.
     /// 옛 컴포지터(판 1~2)에는 없는 요청이라 보내지 않는다
     pub fn set_presentation(&self, mode: OskMode, blur: bool) {
@@ -170,6 +179,15 @@ impl CompositorKeyboard {
             self.0
                 .osk
                 .set_presentation(mode.to_protocol(), u32::from(blur));
+            self.flush();
+        }
+    }
+
+    /// 빠른 붙여넣기 칩 실행 요청. 컴포지터가 실행 시점에 포커스·암호·터미널·조합 여부를 다시 확인한다.
+    /// 옛 컴포지터(판 1~2)에서는 fail-closed로 아무 것도 보내지 않는다
+    pub fn quick_paste(&self) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_QUICK_PASTE_SINCE {
+            self.0.osk.quick_paste();
             self.flush();
         }
     }
@@ -241,6 +259,10 @@ impl Dispatch<BuntOskV1, ()> for Events {
                 texts: std::mem::take(&mut state.candidates),
                 highlighted: usize::try_from(highlighted).ok(),
             }),
+            bunt_osk_v1::Event::Preedit { active } => TextInputEvent::Preedit(active != 0),
+            bunt_osk_v1::Event::QuickPasteEligible { eligible } => {
+                TextInputEvent::QuickPasteEligible(eligible != 0)
+            }
         });
     }
 }
@@ -258,7 +280,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use wayland_server::{Client, DataInit, Display, DisplayHandle, GlobalDispatch, New};
+    use wayland_server::{Client, DataInit, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
     use super::*;
     use crate::Command;
@@ -339,6 +361,9 @@ mod tests {
                     let mut pressed = state.pressed.lock().unwrap();
                     pressed.push(format!("present {mode_name} {blur}"));
                 }
+                served::Request::QuickPaste => {
+                    state.pressed.lock().unwrap().push("quick_paste".into());
+                }
                 served::Request::Destroy => {}
             }
         }
@@ -401,6 +426,17 @@ mod tests {
                                             candidates.serial,
                                             candidates.highlighted.map_or(-1, |index| index as i32),
                                         );
+                                    }
+                                    TextInputEvent::Preedit(active) => {
+                                        if watcher.version() >= served::EVT_PREEDIT_SINCE {
+                                            watcher.preedit(u32::from(*active));
+                                        }
+                                    }
+                                    TextInputEvent::QuickPasteEligible(eligible) => {
+                                        if watcher.version() >= served::EVT_QUICK_PASTE_ELIGIBLE_SINCE
+                                        {
+                                            watcher.quick_paste_eligible(u32::from(*eligible));
+                                        }
                                     }
                                 }
                             }
@@ -591,14 +627,27 @@ mod tests {
             return;
         };
         let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        assert!(keyboard.supports_presentation());
+        keyboard.watch_text_input();
         keyboard.set_presentation(OskMode::Floating, false);
         keyboard.set_presentation(OskMode::Split, false);
         keyboard.set_presentation(OskMode::Docked, true);
+        keyboard.quick_paste();
+        server.announce(TextInputEvent::Preedit(true));
+        server.announce(TextInputEvent::QuickPasteEligible(true));
         read_socket(&keyboard);
         assert_eq!(
-            server.wait_for_keys(3),
-            ["present floating 0", "present split 0", "present docked 1"]
+            server.wait_for_keys(4),
+            [
+                "present floating 0",
+                "present split 0",
+                "present docked 1",
+                "quick_paste"
+            ]
         );
+        let evs = keyboard.take_text_input();
+        assert!(evs.contains(&TextInputEvent::Preedit(true)));
+        assert!(evs.contains(&TextInputEvent::QuickPasteEligible(true)));
     }
 
     #[test]
@@ -607,7 +656,9 @@ mod tests {
             return;
         };
         let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        assert!(!keyboard.supports_presentation());
         keyboard.set_presentation(OskMode::Floating, false);
+        keyboard.quick_paste();
         keyboard.send(Output::Char('a'));
         read_socket(&keyboard);
         assert_eq!(server.wait_for_keys(1), ["a"]);

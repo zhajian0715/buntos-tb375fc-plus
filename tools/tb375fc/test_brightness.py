@@ -105,6 +105,16 @@ class AutoBrightnessTests(unittest.TestCase):
         mid_lin = steps_lin[len(steps_lin) // 2][1]
         self.assertGreater(mid_nl, mid_lin)
 
+    def test_valid_session_path_rejects_root_and_empty(self):
+        self.assertFalse(ab.LogindClient._valid_session_path(None))
+        self.assertFalse(ab.LogindClient._valid_session_path(""))
+        self.assertFalse(ab.LogindClient._valid_session_path("/"))
+        self.assertTrue(ab.LogindClient._valid_session_path("/org/freedesktop/login1/session/_31"))
+        client = ab.LogindClient.__new__(ab.LogindClient)
+        client.bus = None
+        self.assertIsNone(client.session_active_state("/"))
+        self.assertFalse(client.is_active("/"))
+
 
 class GreeterBrightnessTests(unittest.TestCase):
     def test_clamps_factory_75_without_als(self):

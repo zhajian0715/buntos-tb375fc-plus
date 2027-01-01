@@ -12,13 +12,14 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use bunt_i18n::Translations;
 use bunt_keyboard::{
-    Candidates, Command, Commands, CompositorKeyboard, InputMode, KeySink, Keyboard, OskMode,
-    Output, Room, TOOLBAR_HEIGHT, TextInputEvent, clamp_scale, mode, next_scale_preset,
+    Candidates, Commands, CompositorKeyboard, InputMode, Keyboard, OskMode, Room, TOOLBAR_HEIGHT,
+    TextInputEvent, clamp_scale, mode, next_scale_preset,
     rules::{Decision, Rules},
 };
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -31,28 +32,35 @@ use crate::{clipboard::ClipboardHistory, input_source::InputSources};
 const QUICK_PASTE_MAX_CHARS: usize = 16;
 
 /// 빠른 붙여넣기 칩 표시 정책 (fail-closed).
-/// 컴포지터가 현재 입력 칸의 edit_commands를 알린 뒤(`Some(commands)`) cut·copy·paste가 모두 허용된
-/// 일반 텍스트 칸에서만, 클립보드 기록 활성 + 화면 미잠금 + IME 후보 없음 + 텍스트 항목일 때만 허용한다.
+/// 활성 텍스트 칸 + 컴포지터 v3 명시적 quick_paste_eligible + edit_commands 모두 허용 +
+/// 클립보드 기록 활성 + 화면 미잠금 + IME 후보·preedit 없음 + 텍스트 항목일 때만 허용한다.
+#[allow(clippy::too_many_arguments)]
 fn quick_paste_eligible(
+    text_input_active: bool,
+    compositor_eligible: bool,
     commands: Option<Commands>,
     clipboard_enabled: bool,
     locked: bool,
     has_candidates: bool,
+    has_preedit: bool,
     is_text_item: bool,
 ) -> bool {
     let Some(commands) = commands else {
         return false;
     };
-    commands.cut
+    text_input_active
+        && compositor_eligible
+        && commands.cut
         && commands.copy
         && commands.paste
         && clipboard_enabled
         && !locked
         && !has_candidates
+        && !has_preedit
         && is_text_item
 }
 
-/// 클립보드 미리 보기를 한 줄 칩 문구로 정리한다 (제어·양방향 서식 문자 제거 + UTF-8 안전 말줄임)
+/// 클립보드 미리 보기를 한 줄 칩 문구로 정리한다 (제어·양방향·비가시 서식 문자 제거 + UTF-8 안전 말줄임)
 fn format_quick_paste_chip(preview: &str, max_chars: usize) -> Option<String> {
     if max_chars == 0 {
         return None;
@@ -62,10 +70,19 @@ fn format_quick_paste_chip(preview: &str, max_chars: usize) -> Option<String> {
     for c in preview.chars() {
         if matches!(
             c,
-            '\u{200B}'..='\u{200F}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
         ) {
             continue;
         }
@@ -219,15 +236,20 @@ impl OskConfig {
     }
 
     fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let clean = self.sanitized();
         let serialized = toml::to_string_pretty(&clean)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&tmp)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             file.write_all(serialized.as_bytes())?;
             file.flush()?;
             file.sync_all()?;
@@ -240,6 +262,11 @@ impl OskConfig {
         if let Err(err) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
+        }
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -328,9 +355,27 @@ fn origin_to_ratios(
     (xr, yr)
 }
 
+/// 플로팅 드래그 시작 위치와 GTK GestureDrag 누적 오프셋으로부터 새 (left, top) 위치를 계산한다
+fn apply_floating_drag(
+    start_pos: (i32, i32),
+    dx: f64,
+    dy: f64,
+    max_left: i32,
+    max_top: i32,
+) -> (i32, i32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return start_pos;
+    }
+    let left = (start_pos.0 + dx.round() as i32).clamp(FLOATING_MARGIN_X, max_left);
+    let top = (start_pos.1 + dy.round() as i32).clamp(FLOATING_MARGIN_TOP, max_top);
+    (left, top)
+}
+
 /// 창의 Wayland 입력 영역 사각형 목록을 계산한다.
 /// 분체(Split) 모드에서는 가운데 투명 틈을 제외한 좌·우 두 사각형을 돌려주어 아래 앱으로 입력이 바로 통과한다.
+/// 단, 후보 펼침 판이 열렸을 때는 6열 전체가 터치·클릭을 받아야 하므로 전체 폭을 반환한다.
 /// 극단적으로 좁은 창(왼쪽 날개 < 120px)에서만 상단 도구 막대 단추가 가려지지 않도록 도구 막대 띠를 추가한다.
+#[allow(clippy::too_many_arguments)]
 fn input_rects(
     mode: OskMode,
     dx: i32,
@@ -339,12 +384,14 @@ fn input_rects(
     width: i32,
     panel: i32,
     split_gap: Option<(f64, f64)>,
+    candidates_expanded: bool,
 ) -> Vec<(i32, i32, i32, i32)> {
     if width <= 0 || panel <= 0 {
         return Vec::new();
     }
     let y = dy + room;
     if mode == OskMode::Split
+        && !candidates_expanded
         && let Some((gap_start, gap_end)) = split_gap
     {
         let left_w = (f64::from(width) * gap_start.clamp(0.0, 1.0)).floor() as i32;
@@ -374,16 +421,24 @@ struct Inner {
     clipboard: ClipboardHistory,
     rules: Cell<Rules>,
     config: Cell<OskConfig>,
+    /// 현재 글 입력 활성 여부 (비활성 시 빠른 붙여넣기를 즉시 차단)
+    text_input_active: Cell<bool>,
+    /// 컴포지터 v3가 명시적으로 알린 빠른 붙여넣기 허용 여부 (초기 false = fail-closed)
+    compositor_quick_paste_eligible: Cell<bool>,
     /// 현재 입력 칸에 대해 컴포지터가 명시적으로 알린 edit_commands (수신 전 None = fail-closed)
     last_commands: Cell<Option<Commands>>,
     /// 현재 입력기 후보 표시 여부 (조합 중에는 빠른 붙여넣기 칩을 숨긴다)
     has_candidates: Cell<bool>,
+    /// 현재 입력기 preedit 조합 활성 여부 (v3)
+    has_preedit: Cell<bool>,
     /// 현재 칩에 표시 중인 클립보드 항목 ID
     pending_quick_paste: Cell<Option<u64>>,
     /// 이미 한 번 붙여넣은 항목은 다시 띄우지 않는다
     dismissed_clipboard_id: Cell<Option<u64>>,
-    /// 플로팅 모드 현재 여백 (Wayland 표면 로컬 좌표 기반 드래그 갱신에 사용)
+    /// 플로팅 모드 현재 여백
     floating_pos: Cell<(i32, i32)>,
+    /// 플로팅 드래그 시작 시점의 여백 (GTK GestureDrag 누적 오프셋 기준)
+    drag_start_pos: Cell<(i32, i32)>,
     /// 우하단 모서리 크기 조절 시작 시점의 스케일 (누적 오프셋 기준)
     resize_start_scale: Cell<f64>,
     /// 마지막으로 반영한 모니터 논리 크기 (회전 감지용)
@@ -416,7 +471,11 @@ impl Osk {
             return None;
         };
         let config = OskConfig::load();
-        let initial_mode: OskMode = config.mode.into();
+        let initial_mode: OskMode = if compositor.supports_presentation() {
+            config.mode.into()
+        } else {
+            OskMode::Docked
+        };
         let keyboard = Keyboard::new(Rc::new(compositor.clone()), Room::Window);
         keyboard.enable_shell_controls();
         keyboard.set_mode(initial_mode);
@@ -436,11 +495,15 @@ impl Osk {
             clipboard: clipboard.clone(),
             rules: Cell::default(),
             config: Cell::new(config),
+            text_input_active: Cell::new(false),
+            compositor_quick_paste_eligible: Cell::new(false),
             last_commands: Cell::new(None),
             has_candidates: Cell::new(false),
+            has_preedit: Cell::new(false),
             pending_quick_paste: Cell::new(None),
             dismissed_clipboard_id: Cell::new(None),
             floating_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
+            drag_start_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
             resize_start_scale: Cell::new(config.scale),
             last_screen: Cell::new((0, 0)),
             pending_layout: Cell::new(false),
@@ -580,9 +643,15 @@ impl Osk {
                 Osk(inner).cycle_size();
             }
         });
+        let weak_begin = Rc::downgrade(&self.0);
         let weak_move = Rc::downgrade(&self.0);
         let weak_end = Rc::downgrade(&self.0);
         self.0.keyboard.connect_drag(
+            move || {
+                if let Some(inner) = weak_begin.upgrade() {
+                    inner.drag_start_pos.set(inner.floating_pos.get());
+                }
+            },
             move |dx, dy| {
                 if let Some(inner) = weak_move.upgrade() {
                     Osk(inner).drag_by(dx, dy);
@@ -620,6 +689,12 @@ impl Osk {
                 Osk(inner).trigger_quick_paste();
             }
         });
+        let weak = Rc::downgrade(&self.0);
+        self.0.keyboard.connect_expand_changed(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                Osk(inner).apply_input_region();
+            }
+        });
         // 다 들어간 뒤에 창을 내린다. 그사이 다시 뜨게 됐으면 내리지 않는다
         let weak = Rc::downgrade(&self.0);
         self.0.keyboard.connect_concealed(move || {
@@ -631,7 +706,19 @@ impl Osk {
         });
     }
 
+    /// 컴포지터가 v3 presentation을 지원하지 않으면(셸만 단독 핫리로드한 구 컴포지터) Docked로 고정한다
+    fn effective_mode(&self) -> OskMode {
+        if self.0.compositor.supports_presentation() {
+            self.0.config.get().mode.into()
+        } else {
+            OskMode::Docked
+        }
+    }
+
     fn cycle_mode(&self) {
+        if !self.0.compositor.supports_presentation() {
+            return;
+        }
         let mut cfg = self.0.config.get();
         let next = next_mode(cfg.mode.into());
         cfg.mode = next.into();
@@ -650,15 +737,14 @@ impl Osk {
         cfg.save();
     }
 
-    /// Wayland layer-shell에서는 `Edge::Left`/`Edge::Top` 여백을 옮기면 표면 자체가 포인터 아래로 이동하여
-    /// 다음 프레임의 표면 로컬 오프셋이 0으로 되돌아온다. 따라서 `dx`/`dy`는 직전 커밋 이후 남은 이동량이다.
+    /// GTK GestureDrag의 누적 오프셋을 드래그 시작 위치(`drag_start_pos`)에 더해 플로팅 위치를 갱신한다.
     fn drag_by(&self, dx: f64, dy: f64) {
         let inner = &self.0;
         let cfg = inner.config.get();
-        if OskMode::from(cfg.mode) != OskMode::Floating {
+        if self.effective_mode() != OskMode::Floating {
             return;
         }
-        if !dx.is_finite() || !dy.is_finite() || (dx.abs() < 1.0 && dy.abs() < 1.0) {
+        if !dx.is_finite() || !dy.is_finite() {
             return;
         }
         let Some((screen_w, screen_h)) = monitor_size(&inner.window) else {
@@ -669,10 +755,8 @@ impl Osk {
         let win_h = room + panel;
         let max_left = (screen_w - win_w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
         let max_top = (screen_h - win_h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
-        let (cur_left, cur_top) = inner.floating_pos.get();
-        let left = (cur_left + dx.round() as i32).clamp(FLOATING_MARGIN_X, max_left);
-        let top = (cur_top + dy.round() as i32).clamp(FLOATING_MARGIN_TOP, max_top);
-        if (left, top) != (cur_left, cur_top) {
+        let (left, top) = apply_floating_drag(inner.drag_start_pos.get(), dx, dy, max_left, max_top);
+        if (left, top) != inner.floating_pos.get() {
             inner.floating_pos.set((left, top));
             inner.window.set_margin(Edge::Left, left);
             inner.window.set_margin(Edge::Top, top);
@@ -682,7 +766,7 @@ impl Osk {
     fn finish_drag(&self) {
         let inner = &self.0;
         let mut cfg = inner.config.get();
-        if OskMode::from(cfg.mode) != OskMode::Floating {
+        if self.effective_mode() != OskMode::Floating {
             return;
         }
         if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
@@ -701,7 +785,7 @@ impl Osk {
     fn resize_by(&self, offset_x: f64, offset_y: f64) {
         let inner = &self.0;
         let mut cfg = inner.config.get();
-        if OskMode::from(cfg.mode) != OskMode::Floating {
+        if self.effective_mode() != OskMode::Floating {
             return;
         }
         let Some((screen_w, _)) = monitor_size(&inner.window) else {
@@ -735,7 +819,10 @@ impl Osk {
     fn apply_presentation(&self) {
         let inner = &self.0;
         let cfg = inner.config.get();
-        let mode: OskMode = cfg.mode.into();
+        let mode = self.effective_mode();
+        if inner.keyboard.mode() != mode {
+            inner.keyboard.set_mode(mode);
+        }
         if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
             inner.last_screen.set((screen_w, screen_h));
             inner.keyboard.set_screen_height(screen_h);
@@ -782,6 +869,7 @@ impl Osk {
         inner
             .compositor
             .set_presentation(mode, mode == OskMode::Docked);
+        inner.keyboard.reflow_candidates();
         self.apply_input_region();
         if inner.keyboard.is_revealed() {
             let (fill, centered) = insets_for(mode, panel);
@@ -819,6 +907,7 @@ impl Osk {
                     {
                         osk.schedule_presentation();
                     } else {
+                        osk.0.keyboard.reflow_candidates();
                         osk.apply_input_region();
                     }
                 }
@@ -835,7 +924,7 @@ impl Osk {
         if inner.keyboard.is_revealed() {
             let (room, panel) = inner.keyboard.heights();
             let (dx, dy) = inner.window.surface_transform();
-            let mode: OskMode = inner.config.get().mode.into();
+            let mode = self.effective_mode();
             for (x, y, w, h) in input_rects(
                 mode,
                 dx.floor() as i32,
@@ -844,6 +933,7 @@ impl Osk {
                 inner.window.width(),
                 panel,
                 inner.keyboard.split_gap_ratios(),
+                inner.keyboard.is_candidates_expanded(),
             ) {
                 let _ = region.union_rectangle(&gtk::cairo::RectangleInt::new(x, y, w, h));
             }
@@ -868,9 +958,17 @@ impl Osk {
             match event {
                 TextInputEvent::Changed(active) => {
                     // 입력 칸 전환 시 진행 중인 터치 제스처·후보 상태를 초기화한다.
-                    // edit_commands는 컴포지터가 text_input보다 먼저 보내며 변경 시에만 재전송한다
+                    // 비활성 시 빠른 붙여넣기 권한과 preedit 상태를 즉시 fail-closed로 내린다.
+                    self.0.text_input_active.set(active);
                     self.0.keyboard.reset_gestures();
                     self.0.has_candidates.set(false);
+                    if !active {
+                        self.0.compositor_quick_paste_eligible.set(false);
+                        self.0.has_preedit.set(false);
+                        self.0.keyboard.set_preedit_active(false);
+                        self.0.pending_quick_paste.set(None);
+                        self.0.keyboard.set_quick_paste(None);
+                    }
                     self.decide(|rules| rules.text_input(active));
                     dirty_quick_paste = true;
                 }
@@ -885,6 +983,15 @@ impl Osk {
                 }
                 TextInputEvent::Candidates(candidates) => {
                     self.offer(candidates);
+                    dirty_quick_paste = true;
+                }
+                TextInputEvent::Preedit(active) => {
+                    self.0.has_preedit.set(active);
+                    self.0.keyboard.set_preedit_active(active);
+                    dirty_quick_paste = true;
+                }
+                TextInputEvent::QuickPasteEligible(eligible) => {
+                    self.0.compositor_quick_paste_eligible.set(eligible);
                     dirty_quick_paste = true;
                 }
             }
@@ -910,10 +1017,13 @@ impl Osk {
         let is_text = newest.is_some_and(|item| item.kind == crate::clipboard_history::Kind::Text);
         let eligible = inner.keyboard.is_revealed()
             && quick_paste_eligible(
+                inner.text_input_active.get(),
+                inner.compositor_quick_paste_eligible.get(),
                 inner.last_commands.get(),
                 inner.clipboard.enabled(),
                 inner.clipboard.locked(),
                 inner.has_candidates.get(),
+                inner.has_preedit.get(),
                 is_text,
             );
         if !eligible {
@@ -950,24 +1060,29 @@ impl Osk {
         };
         let still_eligible = inner.keyboard.is_revealed()
             && quick_paste_eligible(
+                inner.text_input_active.get(),
+                inner.compositor_quick_paste_eligible.get(),
                 inner.last_commands.get(),
                 inner.clipboard.enabled(),
                 inner.clipboard.locked(),
                 inner.has_candidates.get(),
+                inner.has_preedit.get(),
                 true,
             );
         if !still_eligible {
             self.sync_quick_paste();
             return;
         }
-        // pick() 내부의 동기 구독 알림 전에 먼저 처리 완료로 표시해 칩이 다시 깜빡이지 않게 한다
+        // pick()은 컴포지터와 roundtrip으로 선택 반영을 동기화한 뒤 성공 시에만 true를 돌려준다.
+        // 실패하면 붙여넣기 키를 보내지 않아 이전 클립보드 내용이 잘못 붙여넣어지는 사고를 막는다.
         inner.dismissed_clipboard_id.set(Some(item_id));
         inner.pending_quick_paste.set(None);
         inner.keyboard.set_quick_paste(None);
-        inner.clipboard.pick(item_id);
-        inner
-            .compositor
-            .send(Output::Command(Command::Paste));
+        if !inner.clipboard.pick(item_id) {
+            self.sync_quick_paste();
+            return;
+        }
+        inner.compositor.quick_paste();
     }
 
     fn read_every(&self, interval: Duration) {
@@ -1012,7 +1127,7 @@ impl Osk {
         }
         self.sync_quick_paste();
         self.apply_input_region();
-        let mode: OskMode = inner.config.get().mode.into();
+        let mode = self.effective_mode();
         let (fill, centered) = insets_for(mode, inner.keyboard.heights().1);
         set_insets(fill, centered);
         self.notify_visibility(true);
@@ -1273,7 +1388,7 @@ mod tests {
     #[test]
     fn split_mode_input_region_excludes_center_corridor() {
         let gap = Some((22.0 / 64.0, 38.0 / 64.0));
-        let rects = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap);
+        let rects = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap, false);
         assert_eq!(rects.len(), 2);
         let (lx, ly, lw, lh) = rects[0];
         let (rx, ry, rw, rh) = rects[1];
@@ -1285,9 +1400,29 @@ mod tests {
         // 가운데 368px 구간(506..874)은 입력 영역에서 완전히 제외되어 아래 앱으로 통과한다
         assert!(rx - (lx + lw) == 368);
 
+        // 후보 펼침 판이 열리면 6열 전체가 입력을 받아야 하므로 전체 폭을 반환한다
+        let expanded = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap, true);
+        assert_eq!(expanded, vec![(0, 12, 1472, 360)]);
+
         // Floating/Docked 모드는 단일 사각형
-        let docked = input_rects(OskMode::Docked, 0, 0, 20, 1472, 360, None);
+        let docked = input_rects(OskMode::Docked, 0, 0, 20, 1472, 360, None, false);
         assert_eq!(docked, vec![(0, 20, 1472, 360)]);
+    }
+
+    #[test]
+    fn floating_drag_uses_cumulative_offset_from_drag_start_without_compounding() {
+        let start = (200, 300);
+        // 같은 누적 오프셋을 반복 적용해도 좌표가 가속·이탈하지 않는다
+        let p1 = apply_floating_drag(start, 40.0, -25.0, 900, 500);
+        let p2 = apply_floating_drag(start, 40.0, -25.0, 900, 500);
+        assert_eq!(p1, (240, 275));
+        assert_eq!(p1, p2);
+        // 화면 경계 밖으로 나가지 않도록 안전 클램프
+        assert_eq!(
+            apply_floating_drag(start, -999.0, 999.0, 900, 500),
+            (FLOATING_MARGIN_X, 500)
+        );
+        assert_eq!(apply_floating_drag(start, f64::NAN, 10.0, 900, 500), start);
     }
 
     #[test]
@@ -1325,18 +1460,21 @@ mod tests {
             copy: true,
             paste: true,
         });
-        // 일반 텍스트 칸 + 클립보드 활성 + 미잠금 + 후보 없음 + 텍스트 항목 -> 허용
-        assert!(quick_paste_eligible(normal, true, false, false, true));
-        // 컴포지터 edit_commands 수신 전 -> 차단 (fail-closed)
-        assert!(!quick_paste_eligible(None, true, false, false, true));
+        // 활성 일반 텍스트 칸 + 컴포지터 명시적 허용 + 클립보드 활성 + 미잠금 + 후보/preedit 없음 + 텍스트 항목 -> 허용
+        assert!(quick_paste_eligible(true, true, normal, true, false, false, false, true));
+        // 글 입력 비활성 / 컴포지터 미승인(미분류·v2) / edit_commands 미수신 -> 차단 (fail-closed)
+        assert!(!quick_paste_eligible(false, true, normal, true, false, false, false, true));
+        assert!(!quick_paste_eligible(true, false, normal, true, false, false, false, true));
+        assert!(!quick_paste_eligible(true, true, None, true, false, false, false, true));
         // 암호 칸 / 터미널 -> 차단
-        assert!(!quick_paste_eligible(password, true, false, false, true));
-        assert!(!quick_paste_eligible(terminal, true, false, false, true));
-        // 클립보드 기록 비활성 / 화면 잠금 / IME 후보 조합 중 / 이미지·파일 항목 -> 차단
-        assert!(!quick_paste_eligible(normal, false, false, false, true));
-        assert!(!quick_paste_eligible(normal, true, true, false, true));
-        assert!(!quick_paste_eligible(normal, true, false, true, true));
-        assert!(!quick_paste_eligible(normal, true, false, false, false));
+        assert!(!quick_paste_eligible(true, true, password, true, false, false, false, true));
+        assert!(!quick_paste_eligible(true, true, terminal, true, false, false, false, true));
+        // 클립보드 기록 비활성 / 화면 잠금 / IME 후보 / IME preedit 조합 중 / 이미지·파일 항목 -> 차단
+        assert!(!quick_paste_eligible(true, true, normal, false, false, false, false, true));
+        assert!(!quick_paste_eligible(true, true, normal, true, true, false, false, true));
+        assert!(!quick_paste_eligible(true, true, normal, true, false, true, false, true));
+        assert!(!quick_paste_eligible(true, true, normal, true, false, false, true, true));
+        assert!(!quick_paste_eligible(true, true, normal, true, false, false, false, false));
     }
 
     #[test]
@@ -1346,9 +1484,9 @@ mod tests {
             format_quick_paste_chip("hello\n  world\u{7}", 18).as_deref(),
             Some("📋 hello world")
         );
-        // 양방향 서식 문자·제로 폭 문자는 제거된다
+        // 양방향 서식 문자(U+061C 포함)·제로 폭 문자는 제거된다
         assert_eq!(
-            format_quick_paste_chip("\u{202E}abc\u{200B}def\u{FEFF}", 18).as_deref(),
+            format_quick_paste_chip("\u{202E}\u{061C}abc\u{200B}def\u{FEFF}\u{00AD}", 18).as_deref(),
             Some("📋 abcdef")
         );
         let cjk = "这是一段很长的剪贴板测试文本内容用于验证截断";

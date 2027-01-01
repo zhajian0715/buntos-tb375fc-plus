@@ -286,6 +286,38 @@ fn is_secret(hint: WEnum<ContentHint>, purpose: WEnum<ContentPurpose>) -> bool {
     ) || matches!(hint, WEnum::Value(hint) if hint.contains(ContentHint::HiddenText))
 }
 
+/// 빠른 붙여넣기 칩을 허용할 수 있는 명시적 안전 content_type인지 (fail-closed).
+/// 앱이 set_content_type을 알리지 않았거나, 알 수 없는 enum 값, 암호/PIN/터미널, HiddenText 또는
+/// SensitiveData(사생활 보호 창) 힌트가 있으면 모두 거부한다.
+fn is_safe_quick_paste_content_type(
+    hint: WEnum<ContentHint>,
+    purpose: WEnum<ContentPurpose>,
+) -> bool {
+    let WEnum::Value(hint) = hint else {
+        return false;
+    };
+    let WEnum::Value(purpose) = purpose else {
+        return false;
+    };
+    if hint.contains(ContentHint::HiddenText) || hint.contains(ContentHint::SensitiveData) {
+        return false;
+    }
+    matches!(
+        purpose,
+        ContentPurpose::Normal
+            | ContentPurpose::Alpha
+            | ContentPurpose::Digits
+            | ContentPurpose::Number
+            | ContentPurpose::Phone
+            | ContentPurpose::Url
+            | ContentPurpose::Email
+            | ContentPurpose::Name
+            | ContentPurpose::Date
+            | ContentPurpose::Time
+            | ContentPurpose::Datetime
+    )
+}
+
 impl OskKey {
     /// 칠 수 없다고 알릴 때의 글자
     fn character(self) -> char {
@@ -370,8 +402,14 @@ pub struct OskState {
     terminal: Option<ObjectId>,
     /// 암호 칸이라고 알린 글 입력 객체 (set_content_type, [`is_secret`])
     secret: Option<ObjectId>,
+    /// 명시적 안전 content_type을 알린 글 입력 객체 (빠른 붙여넣기 칩 fail-closed 판정용)
+    content_type_safe: Option<ObjectId>,
     /// 마지막으로 알린 단축 줄의 명령
     commands: EditCommands,
+    /// 마지막으로 알린 입력기 preedit 조합 상태
+    published_preedit: bool,
+    /// 마지막으로 알린 빠른 붙여넣기 칩 허용 상태
+    published_quick_paste: bool,
     /// 마지막으로 알린 글 커서 사각형 (표면 루트와 전역 논리 좌표)
     last_cursor: Option<(WlSurface, Rectangle<i32, Logical>)>,
     /// 조용한 재터치 타이머 세대 번호 (새 입력·취소·Enable·Disable이 오면 무효화)
@@ -394,7 +432,10 @@ impl OskState {
             pressed: None,
             terminal: None,
             secret: None,
+            content_type_safe: None,
             commands: EditCommands::ALL,
+            published_preedit: false,
+            published_quick_paste: false,
             last_cursor: None,
             quiet_tap_turn: 0,
             last_shown_at: std::cell::Cell::new(None),
@@ -430,6 +471,10 @@ impl OskState {
             matches!(purpose, WEnum::Value(ContentPurpose::Terminal)),
         );
         remember(&mut self.secret, is_secret(hint, purpose));
+        remember(
+            &mut self.content_type_safe,
+            is_safe_quick_paste_content_type(hint, purpose),
+        );
     }
 }
 
@@ -761,8 +806,11 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
             }
             bunt_osk_v1::Request::WatchTextInput => {
                 if !state.osk.watchers.contains(resource) {
-                    // 지금 상태를 바로 알린다. edit_commands를 먼저 보내어 text_input 처리 시 최신 명령을 보장한다
+                    // 지금 상태를 바로 알린다. edit_commands·preedit·quick_paste_eligible을 먼저 보내어
+                    // text_input 처리 시 최신 정책을 보장한다
                     send_commands(resource, state.osk.commands);
+                    send_preedit(resource, state.osk.published_preedit);
+                    send_quick_paste_eligible(resource, state.osk.published_quick_paste);
                     resource.text_input(u32::from(state.osk.published));
                     state.osk.watchers.push(resource.clone());
                 }
@@ -791,6 +839,11 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                     state.queue_redraw_all();
                 }
             }
+            bunt_osk_v1::Request::QuickPaste => {
+                if let Err(refused) = state.on_screen_quick_paste() {
+                    tracing::debug!("on-screen keyboard: dropped quick_paste: {refused:?}");
+                }
+            }
             bunt_osk_v1::Request::Destroy => {}
         }
     }
@@ -816,6 +869,18 @@ fn send_commands(watcher: &BuntOskV1, commands: EditCommands) {
         u32::from(commands.copy),
         u32::from(commands.paste),
     );
+}
+
+fn send_preedit(watcher: &BuntOskV1, active: bool) {
+    if watcher.version() >= bunt_osk_v1::EVT_PREEDIT_SINCE {
+        watcher.preedit(u32::from(active));
+    }
+}
+
+fn send_quick_paste_eligible(watcher: &BuntOskV1, eligible: bool) {
+    if watcher.version() >= bunt_osk_v1::EVT_QUICK_PASTE_ELIGIBLE_SINCE {
+        watcher.quick_paste_eligible(u32::from(eligible));
+    }
 }
 
 /// 같은 표면이거나 부표면까지 같은 뿌리인지. 앱은 창의 내용을 부표면에 그리기도 한다(Firefox). 팝업은 다른 표면이다
@@ -942,6 +1007,17 @@ impl BuntState {
             .tapped(to_app, std::time::Instant::now());
     }
 
+    /// 빠른 붙여넣기 칩 실행: 실행 시점에 포커스·잠금·암호/터미널·content_type·preedit 조건을 다시 검증한다
+    fn on_screen_quick_paste(&mut self) -> Result<(), KeysRefused> {
+        if self.session_lock.is_locked() {
+            return Err(KeysRefused::Locked);
+        }
+        if !self.quick_paste_eligible() {
+            return Err(KeysRefused::NotOffered(EditCommand::Paste));
+        }
+        self.on_screen_command(EditCommand::Paste)
+    }
+
     /// 지금 켜진 글 입력이 암호 칸이라고 알렸는지
     fn secret_field(&self) -> bool {
         let Some(secret) = &self.osk.secret else {
@@ -952,6 +1028,28 @@ impl BuntState {
             .text_input()
             .with_active_text_input(|text_input, _| found = text_input.id() == *secret);
         found
+    }
+
+    /// 지금 켜진 글 입력이 명시적 안전 content_type을 알렸는지
+    fn safe_content_type_field(&self) -> bool {
+        let Some(safe) = &self.osk.content_type_safe else {
+            return false;
+        };
+        let mut found = false;
+        self.seat
+            .text_input()
+            .with_active_text_input(|text_input, _| found = text_input.id() == *safe);
+        found
+    }
+
+    /// 현재 포커스된 글 칸이 빠른 붙여넣기 칩을 허용하는지 (fail-closed)
+    fn quick_paste_eligible(&self) -> bool {
+        !self.session_lock.is_locked()
+            && self.text_input_active()
+            && !self.secret_field()
+            && !self.key_place().terminal
+            && self.safe_content_type_field()
+            && !self.preedit.is_active()
     }
 
     /// 이벤트 루프가 한 바퀴 돌 때마다 부른다(udev.rs, 클라이언트에 보내기 전): 글 입력 상태나 단축 줄에 내놓을 명령이
@@ -974,6 +1072,20 @@ impl BuntState {
                 for watcher in &self.osk.watchers {
                     send_commands(watcher, commands);
                 }
+            }
+        }
+        let preedit = active && self.preedit.is_active();
+        if preedit != self.osk.published_preedit {
+            self.osk.published_preedit = preedit;
+            for watcher in &self.osk.watchers {
+                send_preedit(watcher, preedit);
+            }
+        }
+        let quick_paste = self.quick_paste_eligible();
+        if quick_paste != self.osk.published_quick_paste {
+            self.osk.published_quick_paste = quick_paste;
+            for watcher in &self.osk.watchers {
+                send_quick_paste_eligible(watcher, quick_paste);
             }
         }
         if active != self.osk.published {
@@ -1120,9 +1232,15 @@ impl BuntState {
     /// 포커스를 가진 앱이 글 입력을 켜는 요청(enable)을 보냈다 (ime.rs)
     pub(crate) fn enable_requested(&mut self, text_input: &ZwpTextInputV3) {
         self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
-        // enable은 앞의 상태를 지운다(text-input-v3). 앱이 내용의 종류를 다시 알리지 않으면 보통 칸이다
+        // enable은 앞의 상태를 지운다(text-input-v3). 앱이 내용의 종류를 다시 알리지 않으면 미분류(fail-closed)다
         if self.osk.secret.as_ref() == Some(&text_input.id()) {
             self.osk.secret = None;
+        }
+        if self.osk.terminal.as_ref() == Some(&text_input.id()) {
+            self.osk.terminal = None;
+        }
+        if self.osk.content_type_safe.as_ref() == Some(&text_input.id()) {
+            self.osk.content_type_safe = None;
         }
         self.osk.tap.enable_in_cycle = true;
         let handle = self.seat.text_input();
@@ -1622,6 +1740,51 @@ mod tests {
         assert!(!is_secret(none, WEnum::Value(ContentPurpose::Email)));
         // 이 컴포지터가 모르는 값은 알리지 않은 것과 같다
         assert!(!is_secret(WEnum::Unknown(0x1000_0000), WEnum::Unknown(99)));
+    }
+
+    #[test]
+    fn safe_quick_paste_requires_explicit_non_secret_non_terminal_content_type() {
+        let none = WEnum::Value(ContentHint::None);
+        assert!(is_safe_quick_paste_content_type(
+            none,
+            WEnum::Value(ContentPurpose::Normal)
+        ));
+        assert!(is_safe_quick_paste_content_type(
+            none,
+            WEnum::Value(ContentPurpose::Email)
+        ));
+        assert!(is_safe_quick_paste_content_type(
+            none,
+            WEnum::Value(ContentPurpose::Url)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            none,
+            WEnum::Value(ContentPurpose::Password)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            none,
+            WEnum::Value(ContentPurpose::Pin)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            none,
+            WEnum::Value(ContentPurpose::Terminal)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            WEnum::Value(ContentHint::HiddenText),
+            WEnum::Value(ContentPurpose::Normal)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            WEnum::Value(ContentHint::SensitiveData),
+            WEnum::Value(ContentPurpose::Normal)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            WEnum::Unknown(0x1000_0000),
+            WEnum::Value(ContentPurpose::Normal)
+        ));
+        assert!(!is_safe_quick_paste_content_type(
+            none,
+            WEnum::Unknown(99)
+        ));
     }
 
     /// 화면 키보드 프로토콜은 컴포지터가 셸로 띄운 클라이언트만 쓴다. 앱(컴포지터가 띄우지 않았다), 입력기, 잠금

@@ -115,6 +115,11 @@ impl Preedit {
         let text = std::mem::take(&mut self.shown);
         (!text.is_empty()).then_some(text)
     }
+
+    /// 현재 앱에 표시 중인 조합 글자(preedit)가 있는지
+    pub fn is_active(&self) -> bool {
+        !self.shown.is_empty()
+    }
 }
 
 impl BuntState {

@@ -151,11 +151,21 @@ fn run(events: LoopSender<Event>, requests: mpsc::Receiver<Request>) {
                     {
                         darkened = None;
                     }
-                } else if darkened.is_none()
-                    && let Some((name, level)) = backlight()
-                    && set_brightness(&connection, session, &name, 0)
-                {
-                    darkened = Some((name, level));
+                } else {
+                    // Reconcile pending restoration state if a prior resume write failed
+                    // and the backlight has since been restored manually.
+                    if darkened.is_some()
+                        && let Some((_, current)) = backlight()
+                        && current > 0
+                    {
+                        darkened = None;
+                    }
+                    if darkened.is_none()
+                        && let Some((name, level)) = backlight()
+                        && set_brightness(&connection, session, &name, 0)
+                    {
+                        darkened = Some((name, level));
+                    }
                 }
             }
         }

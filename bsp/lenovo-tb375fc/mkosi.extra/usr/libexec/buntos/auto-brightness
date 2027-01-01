@@ -229,6 +229,10 @@ class LogindClient:
         now = time.monotonic() if now is None else now
         return self.sleeping or now < self.resume_until
 
+    @staticmethod
+    def _valid_session_path(path):
+        return isinstance(path, str) and path.startswith("/") and path != "/"
+
     def session_path(self):
         if self.bus is not None:
             try:
@@ -246,24 +250,28 @@ class LogindClient:
                 display = res.unpack()[0]
                 if isinstance(display, (tuple, list)) and len(display) >= 2:
                     path = str(display[1])
-                    if path.startswith("/"):
+                    if self._valid_session_path(path):
                         return path
             except Exception:
                 pass
-        out = subprocess.run(
+        proc = subprocess.run(
             [
                 "busctl", "get-property", "org.freedesktop.login1",
                 "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User", "Display",
             ],
             capture_output=True,
             text=True,
-        ).stdout.split()
+        )
+        if proc.returncode != 0:
+            return None
+        out = proc.stdout.split()
         out = out[-1].strip('"') if len(out) >= 3 else ""
-        return out if out.startswith("/") else None
+        return out if self._valid_session_path(out) else None
 
-    def is_active(self, path):
-        if not path:
-            return False
+    def session_active_state(self, path):
+        """Return True/False for session Active property, or None if the session path is invalid/gone."""
+        if not self._valid_session_path(path):
+            return None
         if self.bus is not None:
             try:
                 res = self.bus.call_sync(
@@ -279,16 +287,26 @@ class LogindClient:
                 )
                 return bool(res.unpack()[0])
             except Exception:
-                return False
-        out = subprocess.run(
+                return None
+        proc = subprocess.run(
             [
                 "busctl", "get-property", "org.freedesktop.login1",
                 path, "org.freedesktop.login1.Session", "Active",
             ],
             capture_output=True,
             text=True,
-        ).stdout.split()
-        return out[-1:] == ["true"]
+        )
+        if proc.returncode != 0:
+            return None
+        out = proc.stdout.split()
+        if out[-1:] == ["true"]:
+            return True
+        if out[-1:] == ["false"]:
+            return False
+        return None
+
+    def is_active(self, path):
+        return self.session_active_state(path) is True
 
     def set_brightness(self, path, name, value):
         if not path:
@@ -480,8 +498,18 @@ def main():
         except (OSError, ValueError):
             continue
 
-        path = path or client.session_path()
-        is_act = client.is_active(path) if path else False
+        if not client._valid_session_path(path):
+            path = client.session_path()
+        active_state = client.session_active_state(path) if path else None
+        if active_state is not True:
+            # Refresh on lookup failure or inactive session in case the display session was replaced.
+            refreshed = client.session_path()
+            if refreshed and refreshed != path:
+                path = refreshed
+                active_state = client.session_active_state(path)
+            elif active_state is None:
+                path = None
+        is_act = active_state is True
         action, val = ctrl.step(
             lux=lux,
             cur=cur,

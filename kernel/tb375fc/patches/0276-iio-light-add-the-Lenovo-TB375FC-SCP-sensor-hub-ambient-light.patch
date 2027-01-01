@@ -54,7 +54,7 @@ new file mode 100644
 index 000000000..a2a13bc93
 --- /dev/null
 +++ b/drivers/iio/light/tb375fc_scp.c
-@@ -0,0 +1,885 @@
+@@ -0,0 +1,898 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * TB375FC (MT6897) SCP sensor hub: ambient light as an IIO device.
@@ -670,6 +670,19 @@ index 000000000..a2a13bc93
 +	}
 +}
 +
++static void discard_data(struct scp *s)
++{
++	void __iomem *r = ring_at(s, rings[0].phys);
++	u32 cap = readl(r + 8), rd = readl(r), wr = readl(r + 4);
++
++	while (take_notify(s, NULL) >= 0)
++		;
++	if (!cap || cap % REC_BYTES || rd >= cap || wr >= cap ||
++	    rd % REC_BYTES || wr % REC_BYTES)
++		return;
++	writel(wr, r);
++}
++
 +static void poll_fn(struct work_struct *w)
 +{
 +	struct scp *s = container_of(to_delayed_work(w), struct scp, poll);
@@ -730,6 +743,7 @@ index 000000000..a2a13bc93
 +	} else if (ev == PM_POST_SUSPEND) {
 +		mutex_lock(&s->lock);
 +		s->have_sample = false;
++		discard_data(s);
 +		if (s->resume_light)
 +			light_enable(s, true);
 +		mutex_unlock(&s->lock);

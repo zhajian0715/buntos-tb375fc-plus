@@ -128,5 +128,27 @@
       <arg name="mode" type="uint" enum="mode" summary="배치 방식"/>
       <arg name="blur" type="uint" summary="배경 유리 흐림을 쓰면 1, 끄면 0"/>
     </request>
+
+    <request name="quick_paste" since="3">
+      <description summary="빠른 붙여넣기 칩을 실행한다">
+        컴포지터가 실행 시점에 현재 포커스가 비암호·비터미널·활성 일반 텍스트 칸이고 조합 중이 아닌지
+        다시 확인한 뒤에만 붙여넣기 명령을 보낸다. 조건이 맞지 않으면 조용히 버린다.
+      </description>
+    </request>
+
+    <event name="preedit" since="3">
+      <description summary="입력기가 조합 중인 글자(preedit)를 표시하고 있는지">
+        입력기가 빈 문자열이 아닌 조합 글자를 보이고 있으면 1, 아니면 0이다.
+      </description>
+      <arg name="active" type="uint" summary="조합 중이면 1, 아니면 0"/>
+    </event>
+
+    <event name="quick_paste_eligible" since="3">
+      <description summary="현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 (fail-closed)">
+        활성 글 입력 칸이 비암호·비터미널이며 앱이 명시적 안전 content_type을 알렸고 잠기지 않았으며
+        조합 중이 아닐 때만 1이다. 포커스 이탈·잠금·미분류 칸에서는 즉시 0을 보낸다.
+      </description>
+      <arg name="eligible" type="uint" summary="허용되면 1, 아니면 0"/>
+    </event>
   </interface>
 </protocol>

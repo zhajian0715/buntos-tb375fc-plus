@@ -154,17 +154,23 @@ impl ClipboardHistory {
         self.0.listeners.borrow_mut().push(Box::new(listener));
     }
 
-    /// 고른 항목을 클립보드에 넣는다. 지금 복사한 것으로 쳐 맨 앞으로 온다
-    pub fn pick(&self, id: u64) {
+    /// 고른 항목을 클립보드에 넣는다. 컴포지터와 roundtrip으로 선택 반영을 확인한 뒤 true를 돌려준다
+    pub fn pick(&self, id: u64) -> bool {
         let Some(item) = self.0.history.borrow().get(id) else {
-            return;
+            return false;
         };
         let Some(link) = self.0.link.borrow().clone() else {
-            return;
+            return false;
         };
-        link.offer(item);
+        let Ok(events) = link.offer(item) else {
+            return false;
+        };
+        for event in events {
+            self.handle(&link, event);
+        }
         self.0.history.borrow_mut().touch(id, SystemTime::now());
         self.changed();
+        true
     }
 
     pub fn clear(&self) {
@@ -531,12 +537,13 @@ impl Link {
         }
     }
 
-    /// 항목을 클립보드에 내놓는다. 앱이 붙여 넣을 때 `send`가 오고, 다른 복사가 오면 `cancelled`가 온다
-    fn offer(&self, item: Rc<Item>) {
-        let queue = self.queue.borrow();
+    /// 항목을 클립보드에 내놓고 컴포지터와 roundtrip으로 선택 설정을 동기화한다.
+    /// 장치 연결이 끊겼거나 roundtrip에 실패하면 Err를 돌려준다.
+    fn offer(&self, item: Rc<Item>) -> Result<Vec<Event>, String> {
+        let mut queue = self.queue.borrow_mut();
         let mut state = self.state.borrow_mut();
         let (Some(manager), Some(device)) = (state.manager.as_ref(), state.device.as_ref()) else {
-            return;
+            return Err("clipboard data device is unavailable".into());
         };
         let source = manager.create_data_source(&queue.handle(), ());
         for mime in item.mime_types() {
@@ -545,8 +552,8 @@ impl Link {
         source.offer(OWN_MIME.to_owned());
         device.set_selection(Some(&source));
         state.sources.push((source, item));
-        drop(state);
-        self.flush();
+        queue.roundtrip(&mut state).map_err(|err| err.to_string())?;
+        Ok(std::mem::take(&mut state.events))
     }
 }
 

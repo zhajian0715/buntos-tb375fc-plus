@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [Unit]
 Description=Set comfortable TB375FC greeter brightness before login
-After=systemd-modules-load.service systemd-backlight@backlight:backlight.service
+After=systemd-modules-load.service buntos-display.service systemd-backlight@backlight:backlight.service
 Before=greetd.service
 
 [Service]
