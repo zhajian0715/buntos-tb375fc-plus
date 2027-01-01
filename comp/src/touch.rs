@@ -1734,6 +1734,7 @@ impl BuntState {
                 && !on_shell
                 && !self.session_lock.is_locked()
                 && !self.cross_screen.is_active()
+                && self.has_v4_watcher()
             {
                 self.touch.side_pull = self.begin_side_edge_pull(finger.slot, finger.start, time);
             }
@@ -2158,6 +2159,7 @@ impl BuntState {
             finger.mapping = None;
         }
         self.touch.swipe = None;
+        self.touch.side_pull = None;
         self.touch.held = [false; 2];
         self.touch.last_client_time_ms = None;
     }

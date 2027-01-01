@@ -608,6 +608,12 @@ PY
     fi
   fi
 
+  for created_dir in ${CREATED_USER_DIRS:-}; do
+    if [ -d "$created_dir" ] && [ ! -L "$created_dir" ]; then
+      su - "$TARGET_USER" -c 'rmdir "$1" >/dev/null 2>&1 || true' _ "$created_dir" || true
+    fi
+  done
+
   if [ "$GREETER_ENABLED_BY_US" -eq 1 ]; then
     systemctl disable buntos-greeter-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
   fi
@@ -1034,8 +1040,21 @@ sysctl -p /etc/sysctl.d/90-tb375fc-quiet.conf >/dev/null
 
 # 5. User foot.ini & .tmux.conf (NEVER overwrite existing user settings unless --seed-user-defaults is passed).
 atomic_install "${REMOTE_STAGE}/deploy.rev" /etc/buntos/tb375fc-deploy.rev 0644 root root
-install -d -m 0755 -o "$TARGET_USER" -g "${TARGET_GID}" "${TARGET_HOME}/.config/foot" "${TARGET_HOME}/.config/buntos"
-install -d -m 0700 -o "$TARGET_USER" -g "${TARGET_GID}" "${TARGET_HOME}/.config/buntos/actions.d"
+CREATED_USER_DIRS=""
+for udir in "${TARGET_HOME}/.config" "${TARGET_HOME}/.config/foot" "${TARGET_HOME}/.config/buntos" "${TARGET_HOME}/.config/buntos/actions.d"; do
+  if [ -L "$udir" ]; then
+    echo "ERROR: refusing to operate on symlinked user config dir: ${udir}" >&2
+    exit 1
+  fi
+done
+for spec in "0755:${TARGET_HOME}/.config/foot" "0755:${TARGET_HOME}/.config/buntos" "0700:${TARGET_HOME}/.config/buntos/actions.d"; do
+  umode="${spec%%:*}"
+  udir="${spec#*:}"
+  if [ ! -d "$udir" ]; then
+    su - "$TARGET_USER" -c 'install -d -m "$1" "$2"' _ "$umode" "$udir"
+    CREATED_USER_DIRS="${udir} ${CREATED_USER_DIRS}"
+  fi
+done
 if [ ! -f "${TARGET_HOME}/.config/foot/foot.ini" ] || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
   atomic_install "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644 "$TARGET_USER" "$TARGET_GID"
 else

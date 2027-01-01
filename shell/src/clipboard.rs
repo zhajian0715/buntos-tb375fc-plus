@@ -69,6 +69,7 @@ struct Inner {
     history: RefCell<History>,
     link: RefCell<Option<Rc<Link>>>,
     locked: Cell<bool>,
+    lock_known: Cell<bool>,
     /// 켜고 끄거나 잠그거나 지울 때마다 는다. 그 전에 읽기 시작한 복사는 남기지 않는다
     epoch: Cell<u64>,
     /// 선택이 바뀔 때마다 는다. 읽는 중에 다음 복사가 오면 앞의 앱이 내주기를 그만두므로 잘린 내용을 남기지 않는다
@@ -89,6 +90,7 @@ impl ClipboardHistory {
             history: RefCell::default(),
             link: RefCell::default(),
             locked: Cell::new(false),
+            lock_known: Cell::new(false),
             epoch: Cell::new(0),
             selections: Cell::new(0),
             listeners: RefCell::default(),
@@ -141,6 +143,12 @@ impl ClipboardHistory {
 
     pub fn locked(&self) -> bool {
         self.0.locked.get()
+    }
+
+    /// Fail-closed lock state for shell actions, quick paste, and persistent launchers:
+    /// treated as locked until the compositor confirms `GetLocked == false`.
+    pub fn action_locked(&self) -> bool {
+        !self.0.lock_known.get() || self.0.locked.get()
     }
 
     /// 기록, 최근 것이 먼저. 보관 기간이 지난 것은 뺀다. 잠자는 동안은 타이머가 돌지 않아 지난 항목이 남아 있을 수 있다
@@ -387,7 +395,9 @@ impl ClipboardHistory {
     }
 
     fn set_locked(&self, locked: bool) {
-        if self.0.locked.replace(locked) == locked {
+        let was_known = self.0.lock_known.replace(true);
+        let changed = self.0.locked.replace(locked) != locked;
+        if !changed && was_known {
             return;
         }
         if locked {

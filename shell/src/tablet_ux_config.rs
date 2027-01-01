@@ -89,6 +89,16 @@ impl PrototypePreset {
             Self::Docked => "经典底栏",
         }
     }
+
+    /// Compact label for the keyboard top toolbar so the pod fits within 312px minimum width.
+    pub fn toolbar_label(self) -> &'static str {
+        match self {
+            Self::ProtoB => "B",
+            Self::ProtoA => "A",
+            Self::ProtoC => "C",
+            Self::Docked => "▬",
+        }
+    }
 }
 
 /// Direction of the zero-shift satellite shortcut wing relative to the anchored main keyboard.
@@ -449,6 +459,16 @@ impl TabletUxConfig {
         Self::parse_str(&content).unwrap_or_default()
     }
 
+    /// Load config strictly: returns `Ok(Self::default())` ONLY when the file does not exist,
+    /// and returns `Err` on I/O errors or malformed TOML so section saves never clobber user data.
+    pub fn load_or_default_if_missing(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(content) => Self::parse_str(&content),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!("读取配置失败: {err}")),
+        }
+    }
+
     #[allow(dead_code)]
     pub fn save(&self) {
         let Some(path) = tablet_ux_config_path() else {
@@ -462,33 +482,45 @@ impl TabletUxConfig {
         }
     }
 
+    pub fn save_keyboard_section_to(&self, path: &Path) -> Result<(), String> {
+        let mut merged = Self::load_or_default_if_missing(path)?;
+        merged.keyboard = self.keyboard.clone();
+        merged
+            .save_to(path)
+            .map_err(|err| format!("写入配置失败: {err}"))
+    }
+
+    pub fn save_persistent_section_to(&self, path: &Path) -> Result<(), String> {
+        let mut merged = Self::load_or_default_if_missing(path)?;
+        merged.persistent = self.persistent.clone();
+        merged
+            .save_to(path)
+            .map_err(|err| format!("写入配置失败: {err}"))
+    }
+
     /// Atomically persist only the `[keyboard]` section on top of the latest on-disk file,
-    /// avoiding lost-update clobbering of `[persistent]` or `[profiles]` edited concurrently.
+    /// refusing to overwrite if the existing file is unreadable or malformed TOML.
     pub fn save_keyboard_section(&self) {
         let Some(path) = tablet_ux_config_path() else {
             return;
         };
-        let mut merged = Self::load_from(&path);
-        merged.keyboard = self.keyboard.clone();
-        if let Err(err) = merged.save_to(&path) {
+        if let Err(err) = self.save_keyboard_section_to(&path) {
             eprintln!(
-                "bunt-shell: failed to save keyboard section {}: {err}",
+                "bunt-shell: skipped saving keyboard section {} to protect existing file: {err}",
                 path.display()
             );
         }
     }
 
     /// Atomically persist only the `[persistent]` section on top of the latest on-disk file,
-    /// avoiding lost-update clobbering of `[keyboard]` or `[profiles]` edited concurrently.
+    /// refusing to overwrite if the existing file is unreadable or malformed TOML.
     pub fn save_persistent_section(&self) {
         let Some(path) = tablet_ux_config_path() else {
             return;
         };
-        let mut merged = Self::load_from(&path);
-        merged.persistent = self.persistent.clone();
-        if let Err(err) = merged.save_to(&path) {
+        if let Err(err) = self.save_persistent_section_to(&path) {
             eprintln!(
-                "bunt-shell: failed to save persistent section {}: {err}",
+                "bunt-shell: skipped saving persistent section {} to protect existing file: {err}",
                 path.display()
             );
         }
@@ -679,11 +711,10 @@ pub fn default_radial_items() -> Vec<ShortcutItem> {
             action: ShortcutAction::Screenshot,
         },
         ShortcutItem {
-            label: "应用闪切".to_string(),
-            hint: Some("Alt+Tab".to_string()),
-            action: ShortcutAction::Chord {
-                mods: vec!["alt".to_string()],
-                key: "Tab".to_string(),
+            label: "最大化".to_string(),
+            hint: Some("窗口切换".to_string()),
+            action: ShortcutAction::Window {
+                action: "maximize".to_string(),
             },
         },
     ]
@@ -830,6 +861,13 @@ mod tests {
         cfg.save_to(&path).unwrap();
         let loaded = TabletUxConfig::load_from(&path);
         assert_eq!(loaded, cfg);
+
+        // Corrupt TOML on disk must NOT be clobbered by section saves
+        let corrupt = "schema_version = 1\n[keyboard\n";
+        fs::write(&path, corrupt).unwrap();
+        assert!(cfg.save_keyboard_section_to(&path).is_err());
+        assert!(cfg.save_persistent_section_to(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -136,13 +136,13 @@
 /* 集成顶部工具栏：大小预设 / 模式切换 / 拖拽把手 / 收起 */
 .osk-toolbar {
   min-height: 36px;
-  padding: 2px 6px;
+  padding: 2px 3px;
 }
 
 .osk-tool-btn {
   min-height: 28px;
-  min-width: 34px;
-  padding: 0 10px;
+  min-width: 24px;
+  padding: 0 5px;
   border-radius: var(--radius-md);
   background: transparent;
   border: none;
@@ -181,7 +181,7 @@
 }
 
 .osk-drag-pill {
-  min-width: 48px;
+  min-width: 20px;
   min-height: 5px;
   border-radius: 999px;
   background: var(--label-secondary);

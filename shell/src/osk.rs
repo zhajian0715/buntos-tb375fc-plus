@@ -30,10 +30,10 @@ use crate::{
     clipboard::ClipboardHistory,
     input_source::InputSources,
     tablet_ux_config::{
-        DEFAULT_SCRIPT_TIMEOUT_SEC, HandAnchor, MAX_JOYSTICK_HZ, MAX_OPACITY, MAX_PALM_GUARD_MM,
-        MAX_ROW_HEIGHT_PX, MAX_WIDTH_MM, MIN_JOYSTICK_HZ, MIN_OPACITY, MIN_PALM_GUARD_MM,
-        MIN_ROW_HEIGHT_PX, MIN_WIDTH_MM, PrototypePreset, ShortcutAction, ShortcutItem,
-        TabletUxConfig, WingDirection,
+        DEFAULT_PROTO_B_WIDTH_MM, DEFAULT_SCRIPT_TIMEOUT_SEC, HandAnchor, MAX_JOYSTICK_HZ,
+        MAX_OPACITY, MAX_PALM_GUARD_MM, MAX_ROW_HEIGHT_PX, MAX_WIDTH_MM, MIN_JOYSTICK_HZ,
+        MIN_OPACITY, MIN_PALM_GUARD_MM, MIN_ROW_HEIGHT_PX, MIN_WIDTH_MM, PrototypePreset,
+        ShortcutAction, ShortcutItem, TabletUxConfig, WingDirection,
     },
 };
 
@@ -216,12 +216,37 @@ pub(crate) fn resolve_wing_rect(
 
     let max_x = (sw - w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
     let max_y = (sh - h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
-    Rect {
+    let candidate = Rect {
         x: raw_x.clamp(FLOATING_MARGIN_X, max_x),
         y: raw_y.clamp(FLOATING_MARGIN_TOP, max_y),
         w,
         h,
+    };
+    if candidate.intersects(kb) {
+        let sw_w = kb.w.clamp(220, (sw - 2 * FLOATING_MARGIN_X).max(220));
+        let sw_h = WING_HEIGHT_STACK;
+        let sw_max_x = (sw - sw_w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
+        let sw_max_y = (sh - sw_h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
+        let top_rect = Rect {
+            x: kb.x.clamp(FLOATING_MARGIN_X, sw_max_x),
+            y: (kb.y - WING_GAP - sw_h).clamp(FLOATING_MARGIN_TOP, sw_max_y),
+            w: sw_w,
+            h: sw_h,
+        };
+        if !top_rect.intersects(kb) {
+            return top_rect;
+        }
+        let bottom_rect = Rect {
+            x: kb.x.clamp(FLOATING_MARGIN_X, sw_max_x),
+            y: (kb.y + kb.h + WING_GAP).clamp(FLOATING_MARGIN_TOP, sw_max_y),
+            w: sw_w,
+            h: sw_h,
+        };
+        if !bottom_rect.intersects(kb) {
+            return bottom_rect;
+        }
     }
+    candidate
 }
 
 /// Resolve the collapsible `🎛️` live tuner drawer rect around `kb` without shifting `kb`.
@@ -576,6 +601,7 @@ impl Osk {
             return None;
         };
         let tablet_cfg = TabletUxConfig::load();
+        let initial_scale = clamp_scale(tablet_cfg.keyboard.width_mm / DEFAULT_PROTO_B_WIDTH_MM);
         let initial_mode: OskMode = if compositor.supports_presentation() {
             tablet_cfg.keyboard.prototype.to_osk_mode()
         } else {
@@ -584,8 +610,9 @@ impl Osk {
         let keyboard = Keyboard::new(Rc::new(compositor.clone()), Room::Window);
         keyboard.enable_shell_controls();
         keyboard.set_mode(initial_mode);
-        keyboard.set_scale(1.0);
+        keyboard.set_scale(initial_scale);
         keyboard.set_preedit_supported(compositor.supports_presentation());
+        keyboard.set_scroll_supported(compositor.supports_v4());
 
         let canvas = gtk::Fixed::new();
         canvas.set_hexpand(true);
@@ -619,7 +646,7 @@ impl Osk {
             clipboard: clipboard.clone(),
             rules: Cell::default(),
             tablet_cfg: RefCell::new(tablet_cfg),
-            scale: Cell::new(1.0),
+            scale: Cell::new(initial_scale),
             wing_open: Cell::new(false),
             tuner_open: Cell::new(false),
             focus: RefCell::default(),
@@ -705,7 +732,7 @@ impl Osk {
     pub fn execute_action(&self, action: &ShortcutAction) {
         let inner = &self.0;
         // Fail-closed: never execute actions, app launches, scripts, or text injection while locked
-        if inner.clipboard.locked() {
+        if inner.clipboard.action_locked() {
             return;
         }
         match action {
@@ -844,17 +871,20 @@ impl Osk {
         let cfg = inner.tablet_cfg.borrow();
         let kb_cfg = &cfg.keyboard;
         let mode = self.effective_mode();
+        let scale = clamp_scale(kb_cfg.width_mm / DEFAULT_PROTO_B_WIDTH_MM);
+        inner.scale.set(scale);
+        inner.keyboard.set_scale(scale);
         inner.keyboard.set_mode(mode);
-        inner.keyboard.set_mode_label(kb_cfg.prototype.short_label());
+        inner.keyboard.set_mode_label(kb_cfg.prototype.toolbar_label());
         inner.keyboard.set_hand_side(to_hand_side(kb_cfg.hand));
         inner.keyboard.set_palm_guard_px(kb_cfg.palm_guard_px());
         inner
             .keyboard
             .set_joystick_max_hz(kb_cfg.joystick_max_hz as f32);
         inner.keyboard.set_panel_opacity(kb_cfg.opacity);
-        let row_override = match kb_cfg.prototype {
-            PrototypePreset::ProtoB | PrototypePreset::ProtoA => Some(kb_cfg.row_height_px),
-            PrototypePreset::ProtoC | PrototypePreset::Docked => None,
+        let row_override = match mode {
+            OskMode::Floating => Some(kb_cfg.row_height_px),
+            OskMode::Split | OskMode::Docked => None,
         };
         inner.keyboard.set_row_height_override(row_override);
         inner
@@ -1055,9 +1085,12 @@ impl Osk {
             if inner.tuner_ui.syncing.get() {
                 return;
             }
-            let val = s.value().round();
+            let val = s.value().round().clamp(MIN_WIDTH_MM, MAX_WIDTH_MM);
             inner.tuner_ui.width_val.set_label(&format!("{val:.0} mm"));
-            inner.tablet_cfg.borrow_mut().keyboard.width_mm = val.clamp(MIN_WIDTH_MM, MAX_WIDTH_MM);
+            inner.tablet_cfg.borrow_mut().keyboard.width_mm = val;
+            let scale = clamp_scale(val / DEFAULT_PROTO_B_WIDTH_MM);
+            inner.scale.set(scale);
+            inner.keyboard.set_scale(scale);
             let osk = Osk(inner);
             osk.apply_presentation();
             osk.schedule_save();
@@ -1292,11 +1325,16 @@ impl Osk {
     }
 
     fn effective_mode(&self) -> OskMode {
-        if self.0.compositor.supports_presentation() {
-            self.0.tablet_cfg.borrow().keyboard.prototype.to_osk_mode()
-        } else {
-            OskMode::Docked
+        if !self.0.compositor.supports_presentation() {
+            return OskMode::Docked;
         }
+        let cfg = self.0.tablet_cfg.borrow();
+        let focus = self.0.focus.borrow();
+        let (_, profile) = cfg.match_profile(&focus.app_id, focus.is_terminal);
+        profile
+            .preferred_mode
+            .unwrap_or(cfg.keyboard.prototype)
+            .to_osk_mode()
     }
 
     fn is_landscape(&self) -> bool {
@@ -1589,6 +1627,8 @@ impl Osk {
                 OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
                 OskMode::Docked | OskMode::Split => screen_w,
             };
+            let effective_w = target_w.max(inner.keyboard.widget().width());
+            let effective_panel = panel.max((inner.keyboard.widget().height() - room).max(0));
             let layout = inner.last_layout.get();
             let wing = layout.and_then(|l| l.wing).map(|r| Rect {
                 x: r.x + dx.floor() as i32,
@@ -1607,8 +1647,8 @@ impl Osk {
                 dx.floor() as i32 + left,
                 dy.floor() as i32 + top,
                 room,
-                target_w,
-                panel,
+                effective_w,
+                effective_panel,
                 inner.keyboard.split_gap_ratios(),
                 inner.keyboard.is_candidates_expanded(),
                 inner.keyboard.candidate_sheet_top(),
@@ -1775,6 +1815,7 @@ impl Osk {
                     is_terminal,
                     is_secret,
                 } => {
+                    let prev_mode = self.effective_mode();
                     let mut focus = self.0.focus.borrow_mut();
                     let changed = focus.app_id != app_id
                         || focus.is_terminal != is_terminal
@@ -1786,6 +1827,10 @@ impl Osk {
                     drop(focus);
                     if changed {
                         dirty_wing = true;
+                        if self.effective_mode() != prev_mode {
+                            self.sync_keyboard_from_config();
+                            self.apply_presentation();
+                        }
                     }
                 }
             }
@@ -1820,7 +1865,7 @@ impl Osk {
                 inner.compositor_quick_paste_eligible.get(),
                 inner.last_commands.get(),
                 inner.clipboard.enabled(),
-                inner.clipboard.locked(),
+                inner.clipboard.action_locked(),
                 inner.has_candidates.get(),
                 inner.has_preedit.get(),
                 is_text,
@@ -1863,7 +1908,7 @@ impl Osk {
                 inner.compositor_quick_paste_eligible.get(),
                 inner.last_commands.get(),
                 inner.clipboard.enabled(),
-                inner.clipboard.locked(),
+                inner.clipboard.action_locked(),
                 inner.has_candidates.get(),
                 inner.has_preedit.get(),
                 true,
@@ -2344,6 +2389,20 @@ mod tests {
         };
         let wl = resolve_wing_rect(screen, kb_left, WingDirection::Auto, HandAnchor::Left);
         assert!(wl.x >= kb_left.x + kb_left.w);
+    }
+
+    #[test]
+    fn wing_inner_falls_back_to_top_on_full_width_docked_keyboard() {
+        let screen = (1472, 920);
+        let kb_docked = Rect {
+            x: 0,
+            y: 600,
+            w: 1472,
+            h: 320,
+        };
+        let wr = resolve_wing_rect(screen, kb_docked, WingDirection::Inner, HandAnchor::Right);
+        assert!(!wr.intersects(kb_docked));
+        assert!(wr.y + wr.h <= kb_docked.y);
     }
 
     #[test]

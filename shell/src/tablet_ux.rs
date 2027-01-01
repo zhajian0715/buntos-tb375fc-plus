@@ -264,7 +264,16 @@ fn spawn_action_script(name: String, timeout_sec: u32) {
                 return;
             }
         };
-        let pgid = child.id() as i32;
+        struct ProcessGroupGuard(i32);
+        impl Drop for ProcessGroupGuard {
+            fn drop(&mut self) {
+                if self.0 > 1 {
+                    // SAFETY: `self.0` is the child's own process group created via `process_group(0)`.
+                    unsafe { kill(-self.0, SIGKILL_NUM) };
+                }
+            }
+        }
+        let _pgid_guard = ProcessGroupGuard(child.id() as i32);
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
@@ -276,10 +285,7 @@ fn spawn_action_script(name: String, timeout_sec: u32) {
                             path.display(),
                             timeout.as_secs()
                         );
-                        if pgid > 1 {
-                            // SAFETY: `pgid` is the child's own process group created via `process_group(0)`.
-                            unsafe { kill(-pgid, SIGKILL_NUM) };
-                        }
+                        drop(_pgid_guard);
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
@@ -555,7 +561,7 @@ impl TabletUx {
         let clipboard = self.0.clipboard.clone();
         osk.connect_script_action(move |name, timeout_sec| {
             // Defense-in-depth fail-closed lock-screen check
-            if clipboard.locked() {
+            if clipboard.action_locked() {
                 return;
             }
             spawn_action_script(name, timeout_sec);
@@ -567,7 +573,7 @@ impl TabletUx {
         self.0.clipboard.subscribe(move || {
             if let Some(inner) = weak.upgrade() {
                 let ux = TabletUx(inner);
-                if ux.0.clipboard.locked() && ux.0.radial_open.get() {
+                if ux.0.clipboard.action_locked() && ux.0.radial_open.get() {
                     ux.close_radial();
                 }
                 ux.sync_layout();
@@ -667,7 +673,7 @@ impl TabletUx {
                 return;
             };
             let ux = TabletUx(inner);
-            if ux.0.clipboard.locked() {
+            if ux.0.clipboard.action_locked() {
                 return;
             }
             ux.0.drag_moved.set(false);
@@ -684,7 +690,7 @@ impl TabletUx {
             let timer = glib::timeout_add_local_once(Duration::from_millis(hold_ms), move || {
                 if let Some(inner) = weak_hold.upgrade() {
                     inner.hold_timer.borrow_mut().take();
-                    if !inner.drag_moved.get() && !inner.clipboard.locked() {
+                    if !inner.drag_moved.get() && !inner.clipboard.action_locked() {
                         inner.hold_opened.set(true);
                         TabletUx(inner).open_radial_from_handle();
                     }
@@ -699,7 +705,7 @@ impl TabletUx {
                 return;
             };
             let ux = TabletUx(inner);
-            if ux.0.clipboard.locked() || !dx.is_finite() || !dy.is_finite() {
+            if ux.0.clipboard.action_locked() || !dx.is_finite() || !dy.is_finite() {
                 return;
             }
             let dist = dx.hypot(dy);
@@ -795,7 +801,7 @@ impl TabletUx {
     }
 
     fn open_radial_from_handle(&self) {
-        if self.0.clipboard.locked() {
+        if self.0.clipboard.action_locked() {
             return;
         }
         let (sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
@@ -814,7 +820,7 @@ impl TabletUx {
     }
 
     fn open_radial_at(&self, side: HandAnchor, y_px: i32) {
-        if self.0.clipboard.locked() {
+        if self.0.clipboard.action_locked() {
             return;
         }
         self.0.radial_anchor.set((side, y_px));
@@ -888,7 +894,7 @@ impl TabletUx {
 
     fn sync_layout(&self) {
         let inner = &self.0;
-        if inner.clipboard.locked() {
+        if inner.clipboard.action_locked() {
             inner.pill_hit.set_visible(false);
             inner.orb_btn.set_visible(false);
             inner.radial_ui.container.set_visible(false);
@@ -960,7 +966,7 @@ impl TabletUx {
             return;
         };
         let region = gtk::cairo::Region::create();
-        if !inner.clipboard.locked() {
+        if !inner.clipboard.action_locked() {
             let (dx, dy) = inner.window.surface_transform();
             let ox = dx.floor() as i32;
             let oy = dy.floor() as i32;

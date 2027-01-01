@@ -424,7 +424,7 @@ impl Dispatch<BuntOskV1, ()> for Events {
                 y,
                 width,
                 height,
-            } => TextInputEvent::CursorRect(if width > 0 && height > 0 {
+            } => TextInputEvent::CursorRect(if width >= 0 && height > 0 {
                 Some((x, y, width, height))
             } else {
                 None

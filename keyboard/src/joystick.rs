@@ -317,6 +317,7 @@ struct NavPuckInner {
     mode_btn: gtk::Button,
     config: Cell<JoystickConfig>,
     mode: Cell<JoystickMode>,
+    scroll_supported: Cell<bool>,
     state: RefCell<JoystickState>,
     sequence: RefCell<Option<gdk::EventSequence>>,
     cruise_timer: RefCell<Option<glib::SourceId>>,
@@ -393,6 +394,7 @@ impl NavPuck {
             mode_btn,
             config: Cell::new(JoystickConfig::default()),
             mode: Cell::new(JoystickMode::Cursor),
+            scroll_supported: Cell::new(true),
             state: RefCell::new(JoystickState::default()),
             sequence: RefCell::new(None),
             cruise_timer: RefCell::new(None),
@@ -412,7 +414,21 @@ impl NavPuck {
         self.0.config.set(cfg);
     }
 
+    pub fn set_scroll_supported(&self, supported: bool) {
+        self.0.scroll_supported.set(supported);
+        self.0.mode_btn.set_visible(supported);
+        self.0.mode_btn.set_sensitive(supported);
+        if !supported && self.0.mode.get() == JoystickMode::Scroll {
+            self.set_mode(JoystickMode::Cursor);
+        }
+    }
+
     pub fn set_mode(&self, mode: JoystickMode) {
+        let mode = if !self.0.scroll_supported.get() && mode == JoystickMode::Scroll {
+            JoystickMode::Cursor
+        } else {
+            mode
+        };
         self.0.mode.set(mode);
         match mode {
             JoystickMode::Cursor => {

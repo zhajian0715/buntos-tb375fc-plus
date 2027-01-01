@@ -557,6 +557,7 @@ pub(crate) fn parse_chord_key(text: &str) -> Result<ChordKey, String> {
         "Insert" => Ok(ChordKey::Insert),
         "Hangul_Hanja" => Ok(ChordKey::Hanja),
         "space" => Ok(ChordKey::Char(' ')),
+        "slash" => Ok(ChordKey::Char('/')),
         "F1" => Ok(ChordKey::Function(1)),
         "F2" => Ok(ChordKey::Function(2)),
         "F3" => Ok(ChordKey::Function(3)),
@@ -1350,7 +1351,9 @@ pub(crate) fn reserve_above(area: &mut Rectangle<i32, Logical>, top: i32) {
     }
 }
 
-/// 입력 영역의 위쪽 끝 (표면 좌표). 입력 영역을 정하지 않았으면(표면 전체) 0, 비었으면 None
+/// 입력 영역의 위쪽 끝 (표면 좌표). 입력 영역을 정하지 않았으면(표면 전체) 0, 비었으면 None.
+/// Docked 모드에서 상단 위성 윙·튜너가 함께 열려 있어도 아래쪽에 고정된 주 키보드 영역의 y만 취해
+/// 창 작업 영역이 밀리지 않도록 한다(Zero-Shift).
 fn input_top(region: Option<&RegionAttributes>) -> Option<i32> {
     let Some(region) = region else {
         return Some(0);
@@ -1359,8 +1362,13 @@ fn input_top(region: Option<&RegionAttributes>) -> Option<i32> {
         .rects
         .iter()
         .filter(|(kind, _)| matches!(kind, RectangleKind::Add))
+        .max_by(|(_, a), (_, b)| {
+            (a.loc.y + a.size.h)
+                .cmp(&(b.loc.y + b.size.h))
+                .then_with(|| a.size.w.cmp(&b.size.w))
+                .then_with(|| b.loc.y.cmp(&a.loc.y))
+        })
         .map(|(_, rect)| rect.loc.y)
-        .min()
 }
 
 impl BuntState {
@@ -1499,6 +1507,22 @@ impl BuntState {
             return Ok(());
         };
         let held = keyboard.modifier_state();
+        let mut effective_mods = mods;
+        if held.shift {
+            effective_mods |= MOD_SHIFT;
+        }
+        if held.ctrl {
+            effective_mods |= MOD_CTRL;
+        }
+        if held.alt {
+            effective_mods |= MOD_ALT;
+        }
+        if held.logo {
+            effective_mods |= MOD_SUPER;
+        }
+        if is_forbidden_chord(effective_mods, key) {
+            return Err(KeysRefused::ForbiddenChord);
+        }
         let planned = keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
             let layout = xkb.active_layout().0;
@@ -1564,7 +1588,7 @@ impl BuntState {
             self.osk.last_focus_identity = current_focus;
             self.osk.bump_focus_generation();
         }
-        let allow_newline = !self.key_place().terminal;
+        let allow_newline = !self.is_terminal_focus();
         if generation == 0
             || generation != self.osk.focus_generation
             || !self.text_input_active()
@@ -1596,15 +1620,21 @@ impl BuntState {
             return;
         };
         let time = self.start_time.elapsed().as_millis() as u32;
-        let pointer_on_app = pointer.current_focus().is_some_and(|surface| {
-            self.display_handle
+        let kb_focus = self.keyboard_focus();
+        let pointer_on_focused_app = pointer.current_focus().is_some_and(|surface| {
+            let not_shell = self
+                .display_handle
                 .get_client(surface.id())
                 .ok()
-                .is_none_or(|client| !may_use(client.get_data::<ClientState>()))
+                .is_none_or(|client| !may_use(client.get_data::<ClientState>()));
+            not_shell
+                && kb_focus
+                    .as_ref()
+                    .is_none_or(|kb| same_surface(&surface, kb))
         });
-        if !pointer_on_app
+        if !pointer_on_focused_app
             && !pointer.is_grabbed()
-            && let Some(kb_focus) = self.keyboard_focus()
+            && let Some(kb_focus) = kb_focus
             && let Some(window) = self.window_for_surface(&self.root_surface(&kb_focus))
             && let Some(geo) = self.space.element_geometry(&window)
         {
@@ -1663,14 +1693,41 @@ impl BuntState {
         }
     }
 
+    /// v4 이상 프로토콜을 구독 중인 셸 워처가 있는지 (touch.rs 측 가장자리 당기기 가로채기 조건)
+    pub(crate) fn has_v4_watcher(&self) -> bool {
+        self.osk
+            .watchers
+            .iter()
+            .any(|watcher| watcher.version() >= bunt_osk_v1::EVT_EDGE_PULL_SINCE)
+    }
+
     /// 스타일러스와 손가락 터치 전환을 v4 워처에 알린다
     pub(crate) fn note_input_device_stylus(&mut self, stylus: bool) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         if self.osk.stylus_active != stylus {
             self.osk.stylus_active = stylus;
             for watcher in &self.osk.watchers {
                 send_input_device_hint(watcher, stylus);
             }
         }
+    }
+
+    /// 지금 켜진 글 입력이 터미널(ContentPurpose::Terminal)이라고 알렸는지
+    fn active_terminal_field(&self) -> bool {
+        let Some(terminal) = &self.osk.terminal else {
+            return false;
+        };
+        let mut found = false;
+        self.seat
+            .text_input()
+            .with_active_text_input(|text_input, _| found = text_input.id() == *terminal);
+        found
+    }
+
+    fn is_terminal_focus(&self) -> bool {
+        self.key_place().terminal || self.active_terminal_field()
     }
 
     fn current_focus_identity(&self) -> Option<(ObjectId, Option<ObjectId>)> {
@@ -1719,7 +1776,7 @@ impl BuntState {
         !self.session_lock.is_locked()
             && self.text_input_active()
             && !self.secret_field()
-            && !self.key_place().terminal
+            && !self.is_terminal_focus()
             && self.safe_content_type_field()
             && !self.preedit.is_active()
     }
@@ -1785,7 +1842,12 @@ impl BuntState {
                 .map(|surface| self.focus_info(&surface).app_id)
                 .unwrap_or_default();
             let generation = if active { self.osk.focus_generation } else { 0 };
-            (generation, app_id, self.key_place().terminal, active && self.secret_field())
+            (
+                generation,
+                app_id,
+                self.is_terminal_focus(),
+                active && self.secret_field(),
+            )
         };
         if focus_ctx != self.osk.published_focus_context {
             self.osk.published_focus_context = focus_ctx;
@@ -2899,6 +2961,21 @@ mod tests {
             )],
         };
         assert_eq!(input_top(Some(&region)), Some(70));
+        // Docked 모드에서 상단 위성 윙·튜너가 함께 열려도 아래쪽 주 키보드 y를 유지한다(Zero-Shift)
+        let with_wing = RegionAttributes {
+            rects: vec![
+                (
+                    RectangleKind::Add,
+                    Rectangle::new((0, 620).into(), (1280, 300).into()),
+                ),
+                (
+                    RectangleKind::Add,
+                    Rectangle::new((16, 480).into(), (360, 130).into()),
+                ),
+            ],
+        };
+        assert_eq!(input_top(Some(&with_wing)), Some(620));
+        assert_eq!(parse_chord_key("slash"), Ok(ChordKey::Char('/')));
         // 비운 입력 영역(키보드가 다 들어갔다)은 자리를 차지하지 않는다
         assert_eq!(input_top(Some(&RegionAttributes::default())), None);
         let subtract_only = RegionAttributes {

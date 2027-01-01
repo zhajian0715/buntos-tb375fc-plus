@@ -239,6 +239,10 @@ fn main() -> glib::ExitCode {
         // 화면 키보드 창과 태블릿 UX 상주 창도 다크 모드를 따른다
         windows.extend(keyboard.map(|keyboard| keyboard.window().clone()));
         windows.push(tablet_ux.window().clone());
+        let tablet_ux_keep = tablet_ux.clone();
+        tablet_ux.window().connect_destroy(move |_| {
+            let _ = &tablet_ux_keep;
+        });
         follow_color_scheme(windows);
     });
     app.run()

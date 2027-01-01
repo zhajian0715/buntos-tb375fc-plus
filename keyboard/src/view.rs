@@ -1109,6 +1109,13 @@ impl Keyboard {
         }
     }
 
+    /// 컴포지터가 v4 스크롤 축을 지원하는지 알린다. 미지원이면 摇杆 모드를 커서 전용으로 제한한다
+    pub fn set_scroll_supported(&self, supported: bool) {
+        if let Some(nav) = &self.0.nav_strip {
+            nav.puck.set_scroll_supported(supported);
+        }
+    }
+
     /// 배경화면 위(잠금·로그인 화면)에서는 어두운 모양을 쓴다. 셸의 창은 창의 dark 클래스를 따른다
     pub fn set_dark(&self, dark: bool) {
         for widget in [&self.0.root, self.0.preview.upcast_ref()] {
@@ -1516,26 +1523,41 @@ impl Inner {
             _ => return glib::Propagation::Proceed,
         };
         let point = grid_point(&self.grid, event);
+        let bar_point = self.bar.as_ref().and_then(|bar| grid_point(bar, event));
         match phase {
-            Phase::Begin => self.begin(sequence, point),
-            Phase::Move => self.moved(&sequence, point),
-            Phase::End => self.end(&sequence, point),
+            Phase::Begin => self.begin_with_bar(sequence, point, bar_point),
+            Phase::Move => self.moved_with_bar(&sequence, point, bar_point),
+            Phase::End => self.end_with_bar(&sequence, point, bar_point),
             Phase::Cancel => self.cancel(&sequence),
         }
         glib::Propagation::Stop
     }
 
+    #[cfg(test)]
     fn begin(
         self: &Rc<Self>,
         sequence: Option<gdk::EventSequence>,
         point: Option<graphene::Point>,
     ) {
+        self.begin_with_bar(sequence, point, None);
+    }
+
+    fn begin_with_bar(
+        self: &Rc<Self>,
+        sequence: Option<gdk::EventSequence>,
+        point: Option<graphene::Point>,
+        bar_point: Option<graphene::Point>,
+    ) {
         // 같은 손가락의 앞 누르기가 남았으면(끝을 놓쳤다) 버린다
         self.cancel(&sequence);
-        // 키 격자의 좌표에서 그 위는 단축 줄이다
-        let on_bar = self.bar.is_some() && point.is_some_and(|point| point.y() < 0.0);
+        // 단축 줄이 있으면 단축 줄 자체 좌표로 먼저 판정해 护掌 열로 인한 X 오프셋을 피한다
+        let on_bar = self.bar.is_some()
+            && (bar_point.is_some_and(|p| {
+                let bw = self.bar.as_ref().map_or(0.0, |b| b.width() as f32);
+                bw > 0.0 && p.x() >= 0.0 && p.x() <= bw && p.y() >= 0.0 && p.y() <= BAR_HEIGHT as f32
+            }) || (bar_point.is_none() && point.is_some_and(|p| p.y() < 0.0)));
         let at = if on_bar {
-            self.bar_slot_at(point)
+            self.bar_slot_at_bar(point, bar_point)
         } else {
             self.slot_at(point)
         };
@@ -1577,10 +1599,20 @@ impl Inner {
         self.show_pressed();
     }
 
+    #[cfg(test)]
     fn moved(
         self: &Rc<Self>,
         sequence: &Option<gdk::EventSequence>,
         point: Option<graphene::Point>,
+    ) {
+        self.moved_with_bar(sequence, point, None);
+    }
+
+    fn moved_with_bar(
+        self: &Rc<Self>,
+        sequence: &Option<gdk::EventSequence>,
+        point: Option<graphene::Point>,
+        bar_point: Option<graphene::Point>,
     ) {
         let mut cursor_steps: i32 = 0;
         {
@@ -1648,7 +1680,7 @@ impl Inner {
                 return;
             }
             let under = if touch.began.0 == BAR_ROW {
-                self.bar_slot_at(point)
+                self.bar_slot_at_bar(point, bar_point)
             } else {
                 self.slot_at(point)
             };
@@ -1675,9 +1707,19 @@ impl Inner {
         self.show_pressed();
     }
 
+    #[cfg(test)]
     fn end(self: &Rc<Self>, sequence: &Option<gdk::EventSequence>, point: Option<graphene::Point>) {
-        if point.is_some() {
-            self.moved(sequence, point);
+        self.end_with_bar(sequence, point, None);
+    }
+
+    fn end_with_bar(
+        self: &Rc<Self>,
+        sequence: &Option<gdk::EventSequence>,
+        point: Option<graphene::Point>,
+        bar_point: Option<graphene::Point>,
+    ) {
+        if point.is_some() || bar_point.is_some() {
+            self.moved_with_bar(sequence, point, bar_point);
         }
         let Some(touch) = self.take_touch(sequence) else {
             return;
@@ -2029,9 +2071,34 @@ impl Inner {
         nearest.map(|(at, _)| at)
     }
 
-    /// 그 점의 단축 줄 단추 자리. 키와 달리 가장 가까운 것을 고르지 않는다: 단추는 줄의 왼쪽 끝에만 있고, 빈 곳을 눌러
-    /// 붙여넣어지면 안 된다. 줄 밖으로 밀면 단추에서 벗어난 것이다
-    fn bar_slot_at(&self, point: Option<graphene::Point>) -> Option<(usize, u8)> {
+    /// 그 점의 단축 줄 단추 자리. 단축 줄 자체 좌표(`bar_point`)가 있으면 护掌 열 너비에 영향받지 않는
+    /// 단축 줄 실제 너비로 판정한다. 단위 테스트 등에서는 격자 상대 좌표(`point`)로 폴백한다.
+    fn bar_slot_at_bar(
+        &self,
+        point: Option<graphene::Point>,
+        bar_point: Option<graphene::Point>,
+    ) -> Option<(usize, u8)> {
+        if let (Some(bar), Some(bp)) = (&self.bar, bar_point) {
+            let bw = bar.width() as f32;
+            if bw > 0.0 {
+                let column = bw / f32::from(self.active_columns());
+                return self
+                    .placed
+                    .borrow()
+                    .iter()
+                    .filter(|key| key.at.0 == BAR_ROW)
+                    .find(|key| {
+                        let rect = graphene::Rect::new(
+                            f32::from(key.at.1) * column,
+                            0.0,
+                            f32::from(key.key.width) * column,
+                            BAR_HEIGHT as f32,
+                        );
+                        rect.contains_point(&bp)
+                    })
+                    .map(|key| key.at);
+            }
+        }
         let point = point?;
         self.placed
             .borrow()
