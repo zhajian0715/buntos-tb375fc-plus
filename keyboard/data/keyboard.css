@@ -118,3 +118,71 @@
 .osk-slot.pressed > .osk-candidate {
   background: var(--osk-key-function);
 }
+
+/* 悬浮圆角面板（不走合成器模糊，保持清晰圆角与柔和投影） */
+.osk.floating {
+  border-radius: 18px;
+  border: 1px solid var(--glass-highlight);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px var(--glass-highlight);
+}
+
+/* 分体模式面板透明，中央走廊直透底层应用 */
+.osk.split {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+/* 集成顶部工具栏：大小预设 / 模式切换 / 拖拽把手 / 收起 */
+.osk-toolbar {
+  min-height: 36px;
+  padding: 2px 6px;
+}
+
+.osk-tool-btn {
+  min-height: 28px;
+  min-width: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--label);
+  font-family: var(--font-family);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.osk-tool-btn:hover,
+.osk-tool-btn:active {
+  background: var(--osk-key-function);
+}
+
+.osk-drag-handle {
+  min-height: 28px;
+}
+
+.osk-drag-pill {
+  min-width: 48px;
+  min-height: 5px;
+  border-radius: 999px;
+  background: var(--label-secondary);
+  opacity: 0.45;
+}
+
+/* 悬浮模式右下角连续缩放手柄 (0.75x–1.35x) */
+.osk-resize-grip {
+  min-width: 32px;
+  min-height: 32px;
+  margin: 2px;
+  border-radius: 8px;
+  color: var(--label-secondary);
+  font-size: 14px;
+  opacity: 0.65;
+}
+
+.osk-resize-grip:hover,
+.osk-resize-grip:active {
+  opacity: 1.0;
+  background: var(--osk-key-function);
+}

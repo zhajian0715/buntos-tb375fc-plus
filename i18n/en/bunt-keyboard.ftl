@@ -32,3 +32,10 @@ keyboard-fewer-candidates = Fewer candidates
 keyboard-source-abc = ABC
 keyboard-source-hangul = 2-Set Korean
 keyboard-source-pinyin = Pinyin
+# Top toolbar and floating resize controls
+keyboard-drag = Move Keyboard
+keyboard-mode-floating = Floating Keyboard
+keyboard-mode-docked = Docked Keyboard
+keyboard-mode-split = Split Keyboard
+keyboard-size = Keyboard Size
+keyboard-resize = Resize Keyboard

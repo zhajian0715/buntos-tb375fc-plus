@@ -1,47 +1,35 @@
 // SPDX-FileCopyrightText: 2026 buntOS contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! 화면 키보드 창 (bunt-osk, 설계안 5.1·5.2절). iPadOS 키보드를 화면 맨 아래에 띄운다. 키보드는 공유 크레이트
-//! (keyboard/)가 그리고, 이 모듈은 창과 뜨고 숨는 규칙을 맡는다.
-//!
-//! - 창: overlay 레이어로 아래·왼쪽·오른쪽에 붙고, 배타 영역 없이(-1) Dock 위를 덮는다. 키보드 포커스를 받지 않는다
-//!   (포커스를 가진 글 칸이 포커스를 지킨다). 판 위에는 글자 미리 보기가 뜰 투명한 띠가 있다. 창의 입력 영역은 판뿐이라
-//!   띠를 누르면 아래 창이 받는다. 컴포지터는 입력 영역 위까지만 창 자리로 준다(comp/src/osk.rs).
-//! - 뜬다: 입력 모드가 터치이고, 컴포지터가 사람이 키보드 포커스를 가진 앱의 글 칸을 눌렀다고 알릴 때(셸 전용 프로토콜
-//!   bunt_osk_v1의 tapped. 켜진 칸을 다시 눌렀을 때도 온다). 칸이 저절로 포커스를 받은 것(text_input 1)만으로는 뜨지
-//!   않는다.
-//! - 숨는다: 글 입력이 꺼지면 0.25초 뒤(칸을 옮기면 꺼졌다 바로 켜진다), 포인터 모드가 되거나 키보드 가리기 키를 누르면
-//!   바로. 숨은 뒤에는 칸을 다시 눌러야 뜬다.
-//! - 키: 같은 프로토콜의 press로 컴포지터가 실제 키보드처럼 넣어 입력기(fcitx5)가 한글을 조합한다. 키와 글 입력 상태는
-//!   셸의 Wayland 연결로만 오간다(keyboard/src/compositor.rs). 전에는 세션 버스로 오가 같은 사용자의 프로그램이 엿볼 수
-//!   있었다.
-//! - 단축 줄: 판 맨 위의 오려두기, 복사하기, 붙여넣기(iPadOS 26). 무엇을 내놓을지는 컴포지터가 글 칸마다 알리고(암호 칸에는
-//!   붙여넣기만), 누르면 같은 프로토콜의 press로 보내 ⌘X, ⌘C, ⌘V와 같은 키가 앱에 간다(comp/src/osk.rs).
-//! - 후보: 떠 있는 동안 입력기의 후보(병음, 한자)를 단축 줄의 빈 곳에 보인다(iPadOS). 떠 있는지를 컴포지터에 알리면 입력기는
-//!   그동안 후보 창을 띄우지 않고 후보를 보낸다(comp/src/candidates.rs). 후보도 셸의 Wayland 연결로만 오간다.
-//! - 배열은 메뉴 막대의 입력 소스를 따른다(한글이면 두벌식, 그 밖은 QWERTY). 지구본 키는 다음 입력 소스다.
-//! - 셸의 다른 창(관리자 인증 창, Wi-Fi 암호 창, 모든 앱)은 키보드 위로 비킨다([`avoid_keyboard`]).
+//! 화면 키보드 창 (bunt-osk, 설계안 5.1·5.2절). 태블릿에서는 기본적으로 둥근 플로팅 창으로 뜨고,
+//! 상단 도구 막대에서 플로팅/고정/분할 모드 전환, S/M/L 크기 프리셋, 모서리 연속 크기 조절(0.75x–1.35x),
+//! 드래그 이동을 지원한다. 설정은 `~/.config/buntos/osk.toml`에 화면 비율로 저장되어 가로·세로 회전 시에도
+//! 화면 안으로 안전하게 복원된다.
 
 use std::{
     cell::{Cell, RefCell},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
 
 use bunt_i18n::Translations;
 use bunt_keyboard::{
-    Candidates, CompositorKeyboard, InputMode, Keyboard, OskMode, Room, TextInputEvent, mode,
+    Candidates, CompositorKeyboard, InputMode, Keyboard, OskMode, Room, TOOLBAR_HEIGHT,
+    TextInputEvent, clamp_scale, mode, next_scale_preset,
     rules::{Decision, Rules},
 };
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
+use serde::{Deserialize, Serialize};
 
 use crate::input_source::InputSources;
 
 /// 레이어 이름이자 창의 접근성 이름 (comp/src/osk.rs의 KEYBOARD_NAMESPACE, agent/src/atspi.rs의 KEYBOARD_WINDOW)
 const NAMESPACE: &str = "bunt-osk";
 /// 컴포지터가 알린 글 입력 상태를 처리하는 간격. GTK가 소켓에서 읽어 둔 이벤트를 이 간격으로 처리한다
-/// (toplevels.rs와 같은 방법). 포인터 모드에서는 키보드가 뜨지 않으므로 쌓인 것만 가끔 비운다
 const READ_TOUCH: Duration = Duration::from_millis(12);
 const READ_POINTER: Duration = Duration::from_millis(150);
 /// 키보드가 떠 있는 동안의 간격. 친 글자의 후보가 바로 따라 나와야 한다
@@ -50,6 +38,266 @@ const READ_TYPING: Duration = Duration::from_millis(10);
 const HIDE_DELAY: Duration = Duration::from_millis(250);
 /// 키보드 위로 비킨 창과 키보드 사이의 틈
 const DIALOG_GAP: i32 = 16;
+/// 플로팅 창과 화면 가장자리 사이의 안전 여백 (위쪽은 메뉴 막대 회피)
+const FLOATING_MARGIN_X: i32 = 12;
+const FLOATING_MARGIN_TOP: i32 = 40;
+const FLOATING_MARGIN_BOTTOM: i32 = 12;
+const FLOATING_MIN_WIDTH: i32 = 360;
+const DEFAULT_POS_X_RATIO: f64 = 0.5;
+const DEFAULT_POS_Y_RATIO: f64 = 0.92;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SavedMode {
+    #[default]
+    Floating,
+    Docked,
+    Split,
+}
+
+impl From<SavedMode> for OskMode {
+    fn from(mode: SavedMode) -> Self {
+        match mode {
+            SavedMode::Floating => OskMode::Floating,
+            SavedMode::Docked => OskMode::Docked,
+            SavedMode::Split => OskMode::Split,
+        }
+    }
+}
+
+impl From<OskMode> for SavedMode {
+    fn from(mode: OskMode) -> Self {
+        match mode {
+            OskMode::Floating => SavedMode::Floating,
+            OskMode::Docked => SavedMode::Docked,
+            OskMode::Split => SavedMode::Split,
+        }
+    }
+}
+
+fn default_scale() -> f64 {
+    1.0
+}
+
+fn default_pos_x_ratio() -> f64 {
+    DEFAULT_POS_X_RATIO
+}
+
+fn default_pos_y_ratio() -> f64 {
+    DEFAULT_POS_Y_RATIO
+}
+
+/// 화면 키보드 사용자 설정 (`~/.config/buntos/osk.toml`).
+/// 좌표는 회전 안전성을 위해 현재 모니터 가용 영역 대비 비율(0.0..=1.0)로 저장한다.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct OskConfig {
+    #[serde(default)]
+    mode: SavedMode,
+    #[serde(default = "default_scale")]
+    scale: f64,
+    #[serde(default = "default_pos_x_ratio")]
+    pos_x_ratio: f64,
+    #[serde(default = "default_pos_y_ratio")]
+    pos_y_ratio: f64,
+}
+
+impl Default for OskConfig {
+    fn default() -> Self {
+        Self {
+            mode: SavedMode::Floating,
+            scale: default_scale(),
+            pos_x_ratio: default_pos_x_ratio(),
+            pos_y_ratio: default_pos_y_ratio(),
+        }
+    }
+}
+
+impl OskConfig {
+    fn sanitized(mut self) -> Self {
+        self.scale = clamp_scale(self.scale);
+        self.pos_x_ratio = if self.pos_x_ratio.is_finite() {
+            self.pos_x_ratio.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_POS_X_RATIO
+        };
+        self.pos_y_ratio = if self.pos_y_ratio.is_finite() {
+            self.pos_y_ratio.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_POS_Y_RATIO
+        };
+        self
+    }
+
+    fn load() -> Self {
+        config_path()
+            .map(|path| Self::load_from(&path))
+            .unwrap_or_default()
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(content) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str::<Self>(&content)
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = config_path() else {
+            return;
+        };
+        if let Err(err) = self.save_to(&path) {
+            eprintln!("bunt-shell: failed to save osk config {}: {err}", path.display());
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean = self.sanitized();
+        let serialized = toml::to_string_pretty(&clean)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(serialized.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("buntos").join("osk.toml"));
+    }
+    let home = std::env::var("HOME").ok().filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("buntos")
+            .join("osk.toml"),
+    )
+}
+
+fn next_mode(mode: OskMode) -> OskMode {
+    match mode {
+        OskMode::Floating => OskMode::Docked,
+        OskMode::Docked => OskMode::Split,
+        OskMode::Split => OskMode::Floating,
+    }
+}
+
+/// 플로팅 창 너비 (화면 너비와 스케일에 비례, 안전 여백 내로 제한)
+fn floating_window_width(screen_w: i32, scale: f64) -> i32 {
+    let max_w = (screen_w - 2 * FLOATING_MARGIN_X).max(FLOATING_MIN_WIDTH);
+    let base = (f64::from(screen_w) * 0.62).round().clamp(520.0, 960.0);
+    (base * clamp_scale(scale))
+        .round()
+        .clamp(f64::from(FLOATING_MIN_WIDTH), f64::from(max_w)) as i32
+}
+
+/// 우하단 모서리 드래그 시작 스케일과 누적 변위(host 좌표계)로부터 새 스케일을 계산한다
+fn compute_resized_scale(start_scale: f64, screen_w: i32, offset_x: f64, offset_y: f64) -> f64 {
+    let base_w = (f64::from(screen_w) * 0.62).round().clamp(520.0, 960.0);
+    let delta = if offset_x.is_finite() && offset_y.is_finite() {
+        (offset_x + offset_y * 0.6) / base_w
+    } else {
+        0.0
+    };
+    clamp_scale(clamp_scale(start_scale) + delta)
+}
+
+/// 비율(0.0..=1.0)을 현재 화면 크기의 안전 영역 내 (left, top) 여백으로 변환한다
+fn floating_origin(
+    screen_w: i32,
+    screen_h: i32,
+    win_w: i32,
+    win_h: i32,
+    x_ratio: f64,
+    y_ratio: f64,
+) -> (i32, i32) {
+    let avail_x = (screen_w - win_w - 2 * FLOATING_MARGIN_X).max(0);
+    let avail_y = (screen_h - win_h - FLOATING_MARGIN_TOP - FLOATING_MARGIN_BOTTOM).max(0);
+    let left = FLOATING_MARGIN_X + (f64::from(avail_x) * x_ratio.clamp(0.0, 1.0)).round() as i32;
+    let top = FLOATING_MARGIN_TOP + (f64::from(avail_y) * y_ratio.clamp(0.0, 1.0)).round() as i32;
+    (left, top)
+}
+
+/// 현재 플로팅 (left, top) 여백을 회전 안전 비율(0.0..=1.0)로 역산한다
+fn origin_to_ratios(
+    screen_w: i32,
+    screen_h: i32,
+    win_w: i32,
+    win_h: i32,
+    left: i32,
+    top: i32,
+) -> (f64, f64) {
+    let avail_x = (screen_w - win_w - 2 * FLOATING_MARGIN_X).max(0);
+    let avail_y = (screen_h - win_h - FLOATING_MARGIN_TOP - FLOATING_MARGIN_BOTTOM).max(0);
+    let xr = if avail_x > 0 {
+        (f64::from(left - FLOATING_MARGIN_X) / f64::from(avail_x)).clamp(0.0, 1.0)
+    } else {
+        DEFAULT_POS_X_RATIO
+    };
+    let yr = if avail_y > 0 {
+        (f64::from(top - FLOATING_MARGIN_TOP) / f64::from(avail_y)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (xr, yr)
+}
+
+/// 창의 Wayland 입력 영역 사각형 목록을 계산한다.
+/// 분체(Split) 모드에서는 가운데 투명 틈을 제외한 좌·우 두 사각형을 돌려주어 아래 앱으로 입력이 바로 통과한다.
+/// 극단적으로 좁은 창(왼쪽 날개 < 120px)에서만 상단 도구 막대 단추가 가려지지 않도록 도구 막대 띠를 추가한다.
+fn input_rects(
+    mode: OskMode,
+    dx: i32,
+    dy: i32,
+    room: i32,
+    width: i32,
+    panel: i32,
+    split_gap: Option<(f64, f64)>,
+) -> Vec<(i32, i32, i32, i32)> {
+    if width <= 0 || panel <= 0 {
+        return Vec::new();
+    }
+    let y = dy + room;
+    if mode == OskMode::Split
+        && let Some((gap_start, gap_end)) = split_gap
+    {
+        let left_w = (f64::from(width) * gap_start.clamp(0.0, 1.0)).floor() as i32;
+        let right_x = (f64::from(width) * gap_end.clamp(0.0, 1.0)).ceil() as i32;
+        let right_w = (width - right_x).max(0);
+        let mut rects = Vec::with_capacity(3);
+        if left_w > 0 {
+            rects.push((dx, y, left_w, panel));
+        }
+        if right_w > 0 {
+            rects.push((dx + right_x, y, right_w, panel));
+        }
+        if left_w < 120 {
+            rects.push((dx, y, width, TOOLBAR_HEIGHT.min(panel)));
+        }
+        return rects;
+    }
+    vec![(dx, y, width, panel)]
+}
 
 struct Inner {
     window: gtk::ApplicationWindow,
@@ -58,7 +306,15 @@ struct Inner {
     compositor: CompositorKeyboard,
     sources: InputSources,
     rules: Cell<Rules>,
-    presentation_mode: Cell<OskMode>,
+    config: Cell<OskConfig>,
+    /// 플로팅 모드 현재 여백 (Wayland 표면 로컬 좌표 기반 드래그 갱신에 사용)
+    floating_pos: Cell<(i32, i32)>,
+    /// 우하단 모서리 크기 조절 시작 시점의 스케일 (누적 오프셋 기준)
+    resize_start_scale: Cell<f64>,
+    /// 마지막으로 반영한 모니터 논리 크기 (회전 감지용)
+    last_screen: Cell<(i32, i32)>,
+    /// surface.connect_layout 안에서의 재진입 방지를 위한 지연 반영 플래그
+    pending_layout: Cell<bool>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     /// 글 입력 상태를 처리하는 타이머 (입력 모드마다 간격이 다르다)
     reader: RefCell<Option<glib::SourceId>>,
@@ -80,24 +336,30 @@ impl Osk {
             );
             return None;
         };
+        let config = OskConfig::load();
+        let initial_mode: OskMode = config.mode.into();
         let keyboard = Keyboard::new(Rc::new(compositor.clone()), Room::Window);
+        keyboard.enable_shell_controls();
+        keyboard.set_mode(initial_mode);
+        keyboard.set_scale(config.scale);
+
         // layer_window가 키보드를 받지 않게(KeyboardMode::None) 둔다
         let window = crate::layer_window(app, NAMESPACE);
         window.set_layer(Layer::Overlay);
-        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
-            window.set_anchor(edge, true);
-        }
-        // 크기를 바꿀 수 없게(set_resizable(false)) 두면 GTK 4.24가 창을 내용의 자연 너비로 두어, 왼쪽과 오른쪽에 붙여도
-        // 화면 너비 전체로 늘어나지 않는다(1280×800에서 판이 468px였다). 너비는 컴포지터가 정하게 둔다
         window.set_exclusive_zone(-1);
         window.set_child(Some(keyboard.widget()));
+
         let osk = Self(Rc::new(Inner {
             window,
             keyboard,
             compositor,
             sources: sources.clone(),
             rules: Cell::default(),
-            presentation_mode: Cell::new(OskMode::Docked),
+            config: Cell::new(config),
+            floating_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
+            resize_start_scale: Cell::new(config.scale),
+            last_screen: Cell::new((0, 0)),
+            pending_layout: Cell::new(false),
             hide_timer: RefCell::default(),
             reader: RefCell::default(),
             listeners: RefCell::default(),
@@ -105,9 +367,7 @@ impl Osk {
         osk.follow_sources();
         osk.connect_keyboard();
         osk.clip_input();
-        osk.0
-            .compositor
-            .set_presentation(OskMode::Docked, true);
+        osk.apply_presentation();
         osk.0.compositor.watch_text_input();
         osk.read_every(READ_POINTER);
         // 입력 모드 구독이 화면 키보드를 셸이 끝날 때까지 붙든다(main은 Osk를 들고 있지 않는다)
@@ -218,6 +478,52 @@ impl Osk {
                 Osk(inner).decide(Rules::hide_key);
             }
         });
+        let weak = Rc::downgrade(&self.0);
+        self.0.keyboard.connect_mode_cycle(move || {
+            if let Some(inner) = weak.upgrade() {
+                Osk(inner).cycle_mode();
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
+        self.0.keyboard.connect_size_cycle(move || {
+            if let Some(inner) = weak.upgrade() {
+                Osk(inner).cycle_size();
+            }
+        });
+        let weak_move = Rc::downgrade(&self.0);
+        let weak_end = Rc::downgrade(&self.0);
+        self.0.keyboard.connect_drag(
+            move |dx, dy| {
+                if let Some(inner) = weak_move.upgrade() {
+                    Osk(inner).drag_by(dx, dy);
+                }
+            },
+            move || {
+                if let Some(inner) = weak_end.upgrade() {
+                    Osk(inner).finish_drag();
+                }
+            },
+        );
+        let weak_resize_begin = Rc::downgrade(&self.0);
+        let weak_resize = Rc::downgrade(&self.0);
+        let weak_resize_end = Rc::downgrade(&self.0);
+        self.0.keyboard.connect_resize(
+            move || {
+                if let Some(inner) = weak_resize_begin.upgrade() {
+                    inner.resize_start_scale.set(inner.config.get().scale);
+                }
+            },
+            move |dx, dy| {
+                if let Some(inner) = weak_resize.upgrade() {
+                    Osk(inner).resize_by(dx, dy);
+                }
+            },
+            move || {
+                if let Some(inner) = weak_resize_end.upgrade() {
+                    inner.config.get().save();
+                }
+            },
+        );
         // 다 들어간 뒤에 창을 내린다. 그사이 다시 뜨게 됐으면 내리지 않는다
         let weak = Rc::downgrade(&self.0);
         self.0.keyboard.connect_concealed(move || {
@@ -229,18 +535,196 @@ impl Osk {
         });
     }
 
-    /// 창의 입력 영역을 판으로 줄인다. 키보드가 들어가는 동안은 비워, 컴포지터가 창 자리를 바로 돌려준다
+    fn cycle_mode(&self) {
+        let mut cfg = self.0.config.get();
+        let next = next_mode(cfg.mode.into());
+        cfg.mode = next.into();
+        self.0.config.set(cfg);
+        self.0.keyboard.set_mode(next);
+        self.apply_presentation();
+        cfg.save();
+    }
+
+    fn cycle_size(&self) {
+        let mut cfg = self.0.config.get();
+        cfg.scale = next_scale_preset(cfg.scale);
+        self.0.config.set(cfg);
+        self.0.keyboard.set_scale(cfg.scale);
+        self.apply_presentation();
+        cfg.save();
+    }
+
+    /// Wayland layer-shell에서는 `Edge::Left`/`Edge::Top` 여백을 옮기면 표면 자체가 포인터 아래로 이동하여
+    /// 다음 프레임의 표면 로컬 오프셋이 0으로 되돌아온다. 따라서 `dx`/`dy`는 직전 커밋 이후 남은 이동량이다.
+    fn drag_by(&self, dx: f64, dy: f64) {
+        let inner = &self.0;
+        let cfg = inner.config.get();
+        if OskMode::from(cfg.mode) != OskMode::Floating {
+            return;
+        }
+        if !dx.is_finite() || !dy.is_finite() || (dx.abs() < 1.0 && dy.abs() < 1.0) {
+            return;
+        }
+        let Some((screen_w, screen_h)) = monitor_size(&inner.window) else {
+            return;
+        };
+        let (room, panel) = inner.keyboard.heights();
+        let win_w = floating_window_width(screen_w, cfg.scale);
+        let win_h = room + panel;
+        let max_left = (screen_w - win_w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
+        let max_top = (screen_h - win_h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
+        let (cur_left, cur_top) = inner.floating_pos.get();
+        let left = (cur_left + dx.round() as i32).clamp(FLOATING_MARGIN_X, max_left);
+        let top = (cur_top + dy.round() as i32).clamp(FLOATING_MARGIN_TOP, max_top);
+        if (left, top) != (cur_left, cur_top) {
+            inner.floating_pos.set((left, top));
+            inner.window.set_margin(Edge::Left, left);
+            inner.window.set_margin(Edge::Top, top);
+        }
+    }
+
+    fn finish_drag(&self) {
+        let inner = &self.0;
+        let mut cfg = inner.config.get();
+        if OskMode::from(cfg.mode) != OskMode::Floating {
+            return;
+        }
+        if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
+            let (room, panel) = inner.keyboard.heights();
+            let win_w = floating_window_width(screen_w, cfg.scale);
+            let win_h = room + panel;
+            let (left, top) = inner.floating_pos.get();
+            let (xr, yr) = origin_to_ratios(screen_w, screen_h, win_w, win_h, left, top);
+            cfg.pos_x_ratio = xr;
+            cfg.pos_y_ratio = yr;
+            inner.config.set(cfg);
+            cfg.save();
+        }
+    }
+
+    fn resize_by(&self, offset_x: f64, offset_y: f64) {
+        let inner = &self.0;
+        let mut cfg = inner.config.get();
+        if OskMode::from(cfg.mode) != OskMode::Floating {
+            return;
+        }
+        let Some((screen_w, _)) = monitor_size(&inner.window) else {
+            return;
+        };
+        let next_scale =
+            compute_resized_scale(inner.resize_start_scale.get(), screen_w, offset_x, offset_y);
+        if (next_scale - cfg.scale).abs() < 0.01 {
+            return;
+        }
+        cfg.scale = next_scale;
+        inner.config.set(cfg);
+        inner.keyboard.set_scale(next_scale);
+        self.apply_presentation();
+    }
+
+    fn schedule_presentation(&self) {
+        if self.0.pending_layout.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(&self.0);
+        glib::idle_add_local_once(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.pending_layout.set(false);
+                Osk(inner).apply_presentation();
+            }
+        });
+    }
+
+    /// 현재 모드(Floating/Docked/Split), 스케일, 회전 후 모니터 크기에 맞춰 앵커·여백·크기·블러·인셋을 동기화한다
+    fn apply_presentation(&self) {
+        let inner = &self.0;
+        let cfg = inner.config.get();
+        let mode: OskMode = cfg.mode.into();
+        if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
+            inner.last_screen.set((screen_w, screen_h));
+            inner.keyboard.set_screen_height(screen_h);
+        }
+        let (room, panel) = inner.keyboard.heights();
+        let total_h = room + panel;
+        match mode {
+            OskMode::Floating => {
+                inner.window.set_anchor(Edge::Bottom, false);
+                inner.window.set_anchor(Edge::Right, false);
+                inner.window.set_anchor(Edge::Top, true);
+                inner.window.set_anchor(Edge::Left, true);
+                inner.window.set_margin(Edge::Bottom, 0);
+                inner.window.set_margin(Edge::Right, 0);
+                let (screen_w, screen_h) =
+                    monitor_size(&inner.window).unwrap_or((1472, 920));
+                let win_w = floating_window_width(screen_w, cfg.scale);
+                let (left, top) = floating_origin(
+                    screen_w,
+                    screen_h,
+                    win_w,
+                    total_h,
+                    cfg.pos_x_ratio,
+                    cfg.pos_y_ratio,
+                );
+                inner.floating_pos.set((left, top));
+                inner.keyboard.widget().set_size_request(win_w, total_h);
+                inner.window.set_default_size(win_w, total_h);
+                inner.window.set_margin(Edge::Left, left);
+                inner.window.set_margin(Edge::Top, top);
+            }
+            OskMode::Docked | OskMode::Split => {
+                inner.window.set_anchor(Edge::Top, false);
+                inner.window.set_anchor(Edge::Bottom, true);
+                inner.window.set_anchor(Edge::Left, true);
+                inner.window.set_anchor(Edge::Right, true);
+                for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+                    inner.window.set_margin(edge, 0);
+                }
+                inner.keyboard.widget().set_size_request(-1, total_h);
+                inner.window.set_default_size(-1, total_h);
+            }
+        }
+        inner
+            .compositor
+            .set_presentation(mode, mode == OskMode::Docked);
+        self.apply_input_region();
+        if inner.keyboard.is_revealed() {
+            let (fill, centered) = insets_for(mode, panel);
+            set_insets(fill, centered);
+        }
+    }
+
+    /// 창의 입력 영역을 판으로 줄인다. 키보드가 들어가는 동안은 비워, 컴포지터가 창 자리를 바로 돌려준다.
+    /// 화면 회전 등으로 모니터 크기가 바뀌면 레이아웃 콜백 밖(idle)에서 플로팅 위치를 새 화면 비율에 맞게 다시 클램프한다
     fn clip_input(&self) {
         let weak = Rc::downgrade(&self.0);
         self.0.window.connect_realize(move |window| {
             let Some(surface) = window.surface() else {
                 return;
             };
+            let display = WidgetExt::display(window);
+            if let Some(monitor) = display
+                .monitor_at_surface(&surface)
+                .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
+            {
+                let weak_rot = weak.clone();
+                monitor.connect_geometry_notify(move |_| {
+                    if let Some(inner) = weak_rot.upgrade() {
+                        Osk(inner).schedule_presentation();
+                    }
+                });
+            }
             let weak = weak.clone();
             // GTK가 크기를 바꾸면 입력 영역을 다시 정한다
             surface.connect_layout(move |_, _, _| {
                 if let Some(inner) = weak.upgrade() {
-                    Osk(inner).apply_input_region();
+                    let osk = Osk(inner);
+                    if let Some(size) = monitor_size(&osk.0.window)
+                        && size != osk.0.last_screen.get()
+                    {
+                        osk.schedule_presentation();
+                    } else {
+                        osk.apply_input_region();
+                    }
                 }
             });
         });
@@ -251,18 +735,23 @@ impl Osk {
         let Some(surface) = inner.window.surface() else {
             return;
         };
-        let region = if inner.keyboard.is_revealed() {
+        let region = gtk::cairo::Region::create();
+        if inner.keyboard.is_revealed() {
             let (room, panel) = inner.keyboard.heights();
             let (dx, dy) = inner.window.surface_transform();
-            gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(
+            let mode: OskMode = inner.config.get().mode.into();
+            for (x, y, w, h) in input_rects(
+                mode,
                 dx.floor() as i32,
-                dy.floor() as i32 + room,
+                dy.floor() as i32,
+                room,
                 inner.window.width(),
                 panel,
-            ))
-        } else {
-            gtk::cairo::Region::create()
-        };
+                inner.keyboard.split_gap_ratios(),
+            ) {
+                let _ = region.union_rectangle(&gtk::cairo::RectangleInt::new(x, y, w, h));
+            }
+        }
         surface.set_input_region(Some(&region));
     }
 
@@ -324,13 +813,7 @@ impl Osk {
     fn show(&self) {
         let inner = &self.0;
         cancel(&inner.hide_timer);
-        if let Some(height) = screen_height(&inner.window) {
-            inner.keyboard.set_screen_height(height);
-        }
-        let mode = inner.presentation_mode.get();
-        inner
-            .compositor
-            .set_presentation(mode, mode == OskMode::Docked);
+        self.apply_presentation();
         // 암호 칸에서는 fcitx5가 영문 배열을 쓴다. 메뉴 막대가 다음에 읽을 때(0.4초)를 기다리지 않는다
         inner.sources.refresh();
         if !inner.window.is_visible() {
@@ -342,6 +825,7 @@ impl Osk {
             self.read_every(READ_TYPING);
         }
         self.apply_input_region();
+        let mode: OskMode = inner.config.get().mode.into();
         let (fill, centered) = insets_for(mode, inner.keyboard.heights().1);
         set_insets(fill, centered);
         self.notify_visibility(true);
@@ -393,14 +877,17 @@ fn next_source(sources: &InputSources) -> Option<String> {
         .map(|source| source.id.clone())
 }
 
-/// 키보드가 뜰 화면의 높이 (논리 픽셀)
-fn screen_height(window: &gtk::ApplicationWindow) -> Option<i32> {
+/// 키보드가 뜰 화면의 크기 (논리 픽셀)
+fn monitor_size(window: &gtk::ApplicationWindow) -> Option<(i32, i32)> {
     let display = WidgetExt::display(window);
     window
         .surface()
         .and_then(|surface| display.monitor_at_surface(&surface))
         .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
-        .map(|monitor| monitor.geometry().height())
+        .map(|monitor| {
+            let geom = monitor.geometry();
+            (geom.width(), geom.height())
+        })
 }
 
 /// 셸의 창이 키보드를 피하는 법
@@ -537,5 +1024,97 @@ mod tests {
         assert_eq!(insets_for(OskMode::Docked, 328), (328, 328));
         assert_eq!(insets_for(OskMode::Floating, 328), (0, 0));
         assert_eq!(insets_for(OskMode::Split, 328), (0, 0));
+    }
+
+    #[test]
+    fn default_config_is_floating_and_roundtrips_via_toml() {
+        let dir = std::env::temp_dir().join(format!("buntos-osk-test-{}", std::process::id()));
+        let path = dir.join("osk.toml");
+        let _ = fs::remove_dir_all(&dir);
+
+        let default = OskConfig::load_from(&path);
+        assert_eq!(default.mode, SavedMode::Floating);
+        assert!((default.scale - 1.0).abs() < 1e-6);
+
+        let custom = OskConfig {
+            mode: SavedMode::Split,
+            scale: 1.2,
+            pos_x_ratio: 0.25,
+            pos_y_ratio: 0.80,
+        };
+        custom.save_to(&path).unwrap();
+        let loaded = OskConfig::load_from(&path);
+        assert_eq!(loaded, custom);
+
+        // 범위 밖 값과 깨진 값은 안전하게 클램프된다
+        fs::write(
+            &path,
+            "mode = \"floating\"\nscale = 9.9\npos_x_ratio = -0.5\npos_y_ratio = 2.0\n",
+        )
+        .unwrap();
+        let clamped = OskConfig::load_from(&path);
+        assert_eq!(clamped.scale, bunt_keyboard::MAX_SCALE);
+        assert_eq!(clamped.pos_x_ratio, 0.0);
+        assert_eq!(clamped.pos_y_ratio, 1.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floating_geometry_clamps_safely_across_landscape_and_portrait_rotation() {
+        // TB375FC 가로(1472x920) -> 세로(920x1472) 회전
+        let win_w_land = floating_window_width(1472, 1.0);
+        let (left_l, top_l) = floating_origin(1472, 920, win_w_land, 404, 1.0, 1.0);
+        assert!(left_l + win_w_land <= 1472 - FLOATING_MARGIN_X);
+        assert!(top_l + 404 <= 920 - FLOATING_MARGIN_BOTTOM);
+
+        let (xr, yr) = origin_to_ratios(1472, 920, win_w_land, 404, left_l, top_l);
+        assert!((xr - 1.0).abs() < 1e-6);
+        assert!((yr - 1.0).abs() < 1e-6);
+
+        let win_w_port = floating_window_width(920, 1.35);
+        let (left_p, top_p) = floating_origin(920, 1472, win_w_port, 480, xr, yr);
+        assert!(left_p >= FLOATING_MARGIN_X);
+        assert!(left_p + win_w_port <= 920 - FLOATING_MARGIN_X);
+        assert!(top_p >= FLOATING_MARGIN_TOP);
+        assert!(top_p + 480 <= 1472 - FLOATING_MARGIN_BOTTOM);
+    }
+
+    #[test]
+    fn split_mode_input_region_excludes_center_corridor() {
+        let gap = Some((22.0 / 64.0, 38.0 / 64.0));
+        let rects = input_rects(OskMode::Split, 0, 0, 12, 1472, 360, gap);
+        assert_eq!(rects.len(), 2);
+        let (lx, ly, lw, lh) = rects[0];
+        let (rx, ry, rw, rh) = rects[1];
+        assert_eq!((lx, ly, lh), (0, 12, 360));
+        assert_eq!((ry, rh), (12, 360));
+        assert_eq!(lw, 506);
+        assert_eq!(rx, 874);
+        assert_eq!(rw, 1472 - 874);
+        // 가운데 368px 구간(506..874)은 입력 영역에서 완전히 제외되어 아래 앱으로 통과한다
+        assert!(rx - (lx + lw) == 368);
+
+        // Floating/Docked 모드는 단일 사각형
+        let docked = input_rects(OskMode::Docked, 0, 0, 20, 1472, 360, None);
+        assert_eq!(docked, vec![(0, 20, 1472, 360)]);
+    }
+
+    #[test]
+    fn mode_cycles_floating_docked_split_floating() {
+        assert_eq!(next_mode(OskMode::Floating), OskMode::Docked);
+        assert_eq!(next_mode(OskMode::Docked), OskMode::Split);
+        assert_eq!(next_mode(OskMode::Split), OskMode::Floating);
+    }
+
+    #[test]
+    fn resized_scale_uses_cumulative_offset_without_runaway_or_nan() {
+        let s1 = compute_resized_scale(1.0, 1472, 100.0, 0.0);
+        let s2 = compute_resized_scale(1.0, 1472, 100.0, 0.0);
+        assert_eq!(s1, s2);
+        assert!(s1 > 1.0 && s1 < 1.2);
+        assert_eq!(compute_resized_scale(1.0, 1472, f64::NAN, 0.0), 1.0);
+        assert_eq!(compute_resized_scale(1.0, 1472, 5000.0, 0.0), bunt_keyboard::MAX_SCALE);
+        assert_eq!(compute_resized_scale(1.0, 1472, -5000.0, 0.0), bunt_keyboard::MIN_SCALE);
     }
 }

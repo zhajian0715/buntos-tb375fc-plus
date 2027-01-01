@@ -34,7 +34,10 @@ pub use embed::embed;
 pub use layout::{Command, Commands, Script};
 pub use mode::InputMode;
 pub use sink::{EditableKeys, KeySink};
-pub use view::{Keyboard, Room, WeakKeyboard};
+pub use view::{
+    Keyboard, MAX_SCALE, MIN_SCALE, Room, SCALE_LARGE, SCALE_MEDIUM, SCALE_SMALL, TOOLBAR_HEIGHT,
+    WeakKeyboard, clamp_scale, next_scale_preset, scale_preset_label, scaled_row_height,
+};
 
 #[cfg(test)]
 mod tests {

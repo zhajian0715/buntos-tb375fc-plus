@@ -31,3 +31,10 @@ keyboard-fewer-candidates = 후보 접기
 keyboard-source-abc = ABC
 keyboard-source-hangul = 두벌식
 keyboard-source-pinyin = 병음
+# 상단 도구 막대와 플로팅 크기 조절
+keyboard-drag = 키보드 이동
+keyboard-mode-floating = 플로팅 키보드
+keyboard-mode-docked = 고정 키보드
+keyboard-mode-split = 분할 키보드
+keyboard-size = 키보드 크기
+keyboard-resize = 키보드 크기 조절

@@ -14,6 +14,11 @@
 
 /// 한 줄의 칸 수 (1/4 키 단위)
 pub const COLUMNS: u8 = 46;
+/// 분체(Split) 모드의 왼쪽 반, 가운데 투명 틈, 오른쪽 반 칸 수
+pub const SPLIT_LEFT_COLUMNS: u8 = 22;
+pub const SPLIT_GAP_COLUMNS: u8 = 16;
+pub const SPLIT_RIGHT_COLUMNS: u8 = 26;
+pub const SPLIT_COLUMNS: u8 = SPLIT_LEFT_COLUMNS + SPLIT_GAP_COLUMNS + SPLIT_RIGHT_COLUMNS;
 /// 단축 줄의 단추 하나의 칸 수. iPadOS 26의 단추는 글자 키보다 좁은 간격으로 놓인다(글자 키의 약 3/4)
 const BAR_BUTTON: u8 = 3;
 
@@ -626,6 +631,222 @@ pub fn rows(script: Script, page: Page, shift: Shift, globe: bool) -> [Vec<Slot>
     }
 }
 
+fn shift_key_with_width(shift: Shift, width: u8) -> Slot {
+    let (icon, name) = match shift {
+        Shift::Off => (Icon::Shift, Name::Shift),
+        Shift::Once => (Icon::ShiftOn, Name::Shift),
+        Shift::Locked => (Icon::CapsLock, Name::CapsLock),
+    };
+    let Slot::Key(mut key) = function(Action::Shift, Face::Icon(icon), name, width) else {
+        unreachable!()
+    };
+    key.on = shift != Shift::Off;
+    Slot::Key(key)
+}
+
+fn enter_with_width(width: u8) -> Slot {
+    function(Action::Return, Face::Icon(Icon::Return), Name::Return, width)
+}
+
+fn space_key(width: u8) -> Slot {
+    Slot::Key(Key {
+        action: Action::Space,
+        face: Face::Blank,
+        name: Some(Name::Space),
+        function: false,
+        on: false,
+        width,
+    })
+}
+
+fn split_bottom_row(script: Script, page: Page, globe: bool) -> Vec<Slot> {
+    let (to, label, name) = match page {
+        Page::Letters => (Page::Numbers, ".?123", Name::Numbers),
+        Page::Numbers | Page::Symbols => (
+            Page::Letters,
+            match script {
+                Script::Hangul => "한글",
+                Script::Latin => "ABC",
+                Script::Pinyin => "拼音",
+            },
+            Name::Letters,
+        ),
+    };
+    let mut row = Vec::new();
+    let left_space = if globe {
+        row.push(function(
+            Action::NextSource,
+            Face::Icon(Icon::Globe),
+            Name::NextKeyboard,
+            4,
+        ));
+        SPLIT_LEFT_COLUMNS - 4 - 5
+    } else {
+        SPLIT_LEFT_COLUMNS - 5
+    };
+    row.push(turn(to, label, name, 5));
+    row.push(space_key(left_space));
+    row.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+    row.push(space_key(SPLIT_RIGHT_COLUMNS - 5 - 4));
+    row.push(turn(to, label, name, 5));
+    row.push(function(
+        Action::Hide,
+        Face::Icon(Icon::Hide),
+        Name::Hide,
+        4,
+    ));
+    row
+}
+
+/// 분체(Split) 모드의 단축 줄. 왼쪽 22칸(명령/한자) + 가운데 16칸 투명 틈 + 오른쪽 26칸(후보 또는 콘솔 키)
+pub fn split_bar(
+    commands: Commands,
+    hanja: bool,
+    console: bool,
+    ctrl: bool,
+    strip: Strip,
+) -> Vec<Slot> {
+    let button = |offered, command, icon, name| {
+        if offered {
+            function(Action::Command(command), Face::Icon(icon), name, BAR_BUTTON)
+        } else {
+            Slot::Gap(BAR_BUTTON)
+        }
+    };
+    let text = |action, label: &str, name| {
+        function(action, Face::Text(label.into(), None), name, BAR_BUTTON)
+    };
+    let mut slots = vec![
+        button(commands.cut, Command::Cut, Icon::Cut, Name::Cut),
+        button(commands.copy, Command::Copy, Icon::Copy, Name::Copy),
+        button(commands.paste, Command::Paste, Icon::Paste, Name::Paste),
+    ];
+    if hanja {
+        slots.push(text(Action::Key(Special::Hanja), "한자", Name::Hanja));
+    }
+    let left_used = slots.len() as u8 * BAR_BUTTON;
+    slots.push(Slot::Gap(SPLIT_LEFT_COLUMNS - left_used));
+    slots.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+    let expand = |icon, name| function(Action::Expand, Face::Icon(icon), name, BAR_BUTTON);
+    match strip {
+        Strip::Row => slots.extend([
+            Slot::Candidates(SPLIT_RIGHT_COLUMNS - BAR_BUTTON),
+            expand(Icon::Expand, Name::MoreCandidates),
+        ]),
+        Strip::Expanded => slots.extend([
+            Slot::Candidates(SPLIT_RIGHT_COLUMNS - BAR_BUTTON),
+            expand(Icon::Collapse, Name::FewerCandidates),
+        ]),
+        Strip::Empty if console => {
+            let mut ctrl_key = text(Action::Ctrl, "ctrl", Name::Ctrl);
+            if let Slot::Key(key) = &mut ctrl_key {
+                key.on = ctrl;
+            }
+            let console_keys = [
+                text(Action::Key(Special::Escape), "esc", Name::Escape),
+                text(Action::Key(Special::Tab), "tab", Name::Tab),
+                ctrl_key,
+                text(Action::Key(Special::Left), "←", Name::Left),
+                text(Action::Key(Special::Down), "↓", Name::Down),
+                text(Action::Key(Special::Up), "↑", Name::Up),
+                text(Action::Key(Special::Right), "→", Name::Right),
+            ];
+            let right_used = console_keys.len() as u8 * BAR_BUTTON;
+            slots.push(Slot::Gap(SPLIT_RIGHT_COLUMNS - right_used));
+            slots.extend(console_keys);
+        }
+        Strip::Empty => slots.push(Slot::Gap(SPLIT_RIGHT_COLUMNS)),
+    }
+    slots
+}
+
+/// 분체(Split) 모드의 네 줄. 왼쪽 22칸 + 가운데 16칸 투명 틈 + 오른쪽 26칸 = 64칸
+pub fn split_rows(script: Script, page: Page, shift: Shift, globe: bool) -> [Vec<Slot>; 4] {
+    let shifted = shift != Shift::Off;
+    match page {
+        Page::Letters => {
+            let letters = |row: &str| {
+                row.chars()
+                    .map(|latin| Slot::Key(letter(script, latin, shifted)))
+                    .collect::<Vec<_>>()
+            };
+            let mut first = vec![Slot::Gap(2)];
+            first.extend(letters("qwert"));
+            first.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            first.extend(letters("yuiop"));
+            first.push(delete());
+
+            let mut second = vec![Slot::Gap(2)];
+            second.extend(letters("asdfg"));
+            second.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            second.extend(letters("hjkl"));
+            second.push(enter_with_width(10));
+
+            let mut third = vec![shift_key_with_width(shift, 6)];
+            third.extend(letters("zxcv"));
+            third.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            third.extend(letters("bnm"));
+            for (plain, upper) in [(',', '!'), ('.', '?')] {
+                third.push(Slot::Key(if shifted {
+                    char_key(upper, shown(script, upper), None, 4)
+                } else {
+                    char_key(
+                        plain,
+                        shown(script, plain),
+                        shown(script, upper).chars().next(),
+                        4,
+                    )
+                }));
+            }
+            third.push(shift_key_with_width(shift, 6));
+
+            [first, second, third, split_bottom_row(script, page, globe)]
+        }
+        Page::Numbers => {
+            let mut first = vec![Slot::Gap(2)];
+            first.extend(symbols(script, "12345", 4));
+            first.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            first.extend(symbols(script, "67890", 4));
+            first.push(delete());
+
+            let mut second = vec![Slot::Gap(2)];
+            second.extend(symbols(script, "@#$&*", 4));
+            second.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            second.extend(symbols(script, "()'\"", 4));
+            second.push(enter_with_width(10));
+
+            let mut third = vec![turn(Page::Symbols, "#+=", Name::Symbols, 6)];
+            third.extend(symbols(script, "%-+=", 4));
+            third.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            third.extend(symbols(script, "/;:,.", 4));
+            third.push(turn(Page::Symbols, "#+=", Name::Symbols, 6));
+
+            [first, second, third, split_bottom_row(script, page, globe)]
+        }
+        Page::Symbols => {
+            let mut first = vec![Slot::Gap(2)];
+            first.extend(symbols(script, "[]{}#", 4));
+            first.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            first.extend(symbols(script, "%^*+=", 4));
+            first.push(delete());
+
+            let mut second = vec![Slot::Gap(2)];
+            second.extend(symbols(script, "_\\|~", 5));
+            second.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            second.extend(symbols(script, "<>`", 5));
+            second.push(enter_with_width(11));
+
+            let mut third = vec![turn(Page::Numbers, "123", Name::Numbers, 7)];
+            third.extend(symbols(script, ".,?", 5));
+            third.push(Slot::Gap(SPLIT_GAP_COLUMNS));
+            third.extend(symbols(script, "!'\"", 6));
+            third.push(turn(Page::Numbers, "123", Name::Numbers, 8));
+
+            [first, second, third, split_bottom_row(script, page, globe)]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1276,63 @@ mod tests {
         let [_, _, third, _] = rows(Script::Latin, Page::Letters, Shift::Locked, false);
         assert!(matches!(&third[0], Slot::Key(key)
             if key.name == Some(Name::CapsLock) && key.face == Face::Icon(Icon::CapsLock) && key.on));
+    }
+
+    #[test]
+    fn split_rows_and_bar_preserve_center_gap_and_full_charset() {
+        let mut seen = std::collections::BTreeSet::new();
+        for script in [Script::Hangul, Script::Latin, Script::Pinyin] {
+            for page in [Page::Letters, Page::Numbers, Page::Symbols] {
+                for shift in [Shift::Off, Shift::Once, Shift::Locked] {
+                    for globe in [true, false] {
+                        for (index, row) in
+                            split_rows(script, page, shift, globe).iter().enumerate()
+                        {
+                            let width: u32 = row.iter().map(|slot| u32::from(slot.width())).sum();
+                            assert_eq!(
+                                width,
+                                u32::from(SPLIT_COLUMNS),
+                                "split {script:?} {page:?} {shift:?} globe={globe} row {index}"
+                            );
+                            let mut col = 0u8;
+                            let mut has_center_gap = false;
+                            for slot in row {
+                                let end = col + slot.width();
+                                if matches!(slot, Slot::Gap(w) if *w == SPLIT_GAP_COLUMNS)
+                                    && col == SPLIT_LEFT_COLUMNS
+                                    && end == SPLIT_LEFT_COLUMNS + SPLIT_GAP_COLUMNS
+                                {
+                                    has_center_gap = true;
+                                }
+                                if matches!(slot, Slot::Key(_)) {
+                                    assert!(
+                                        end <= SPLIT_LEFT_COLUMNS
+                                            || col >= SPLIT_LEFT_COLUMNS + SPLIT_GAP_COLUMNS,
+                                        "key overlaps center gap at {col}..{end}"
+                                    );
+                                }
+                                col = end;
+                            }
+                            assert!(has_center_gap, "missing center gap in split row {index}");
+                            for c in sent(row).chars() {
+                                seen.insert(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let missing: String = ('!'..='~').filter(|c| !seen.contains(c)).collect();
+        assert_eq!(missing, "");
+
+        for hanja in [false, true] {
+            for console in [false, true] {
+                for strip in [Strip::Empty, Strip::Row, Strip::Expanded] {
+                    let slots = split_bar(Commands::default(), hanja, console, false, strip);
+                    let width: u32 = slots.iter().map(|slot| u32::from(slot.width())).sum();
+                    assert_eq!(width, u32::from(SPLIT_COLUMNS));
+                }
+            }
+        }
     }
 }
