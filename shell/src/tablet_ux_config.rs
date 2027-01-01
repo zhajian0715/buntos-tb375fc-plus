@@ -449,6 +449,7 @@ impl TabletUxConfig {
         Self::parse_str(&content).unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn save(&self) {
         let Some(path) = tablet_ux_config_path() else {
             return;
@@ -456,6 +457,38 @@ impl TabletUxConfig {
         if let Err(err) = self.save_to(&path) {
             eprintln!(
                 "bunt-shell: failed to save tablet-ux config {}: {err}",
+                path.display()
+            );
+        }
+    }
+
+    /// Atomically persist only the `[keyboard]` section on top of the latest on-disk file,
+    /// avoiding lost-update clobbering of `[persistent]` or `[profiles]` edited concurrently.
+    pub fn save_keyboard_section(&self) {
+        let Some(path) = tablet_ux_config_path() else {
+            return;
+        };
+        let mut merged = Self::load_from(&path);
+        merged.keyboard = self.keyboard.clone();
+        if let Err(err) = merged.save_to(&path) {
+            eprintln!(
+                "bunt-shell: failed to save keyboard section {}: {err}",
+                path.display()
+            );
+        }
+    }
+
+    /// Atomically persist only the `[persistent]` section on top of the latest on-disk file,
+    /// avoiding lost-update clobbering of `[keyboard]` or `[profiles]` edited concurrently.
+    pub fn save_persistent_section(&self) {
+        let Some(path) = tablet_ux_config_path() else {
+            return;
+        };
+        let mut merged = Self::load_from(&path);
+        merged.persistent = self.persistent.clone();
+        if let Err(err) = merged.save_to(&path) {
+            eprintln!(
+                "bunt-shell: failed to save persistent section {}: {err}",
                 path.display()
             );
         }

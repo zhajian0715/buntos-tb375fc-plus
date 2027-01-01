@@ -958,7 +958,7 @@ impl Osk {
             },
             move || {
                 if let Some(inner) = weak_resize_end.upgrade() {
-                    inner.tablet_cfg.borrow().save();
+                    inner.tablet_cfg.borrow().save_keyboard_section();
                 }
             },
         );
@@ -1001,7 +1001,7 @@ impl Osk {
                         WingDirection::Left => WingDirection::Right,
                         WingDirection::Right => WingDirection::Auto,
                     };
-                    cfg.save();
+                    cfg.save_keyboard_section();
                 }
                 osk.sync_keyboard_from_config();
                 osk.sync_tuner_controls();
@@ -1019,7 +1019,7 @@ impl Osk {
                     {
                         let mut cfg = osk.0.tablet_cfg.borrow_mut();
                         cfg.keyboard.prototype = preset;
-                        cfg.save();
+                        cfg.save_keyboard_section();
                     }
                     osk.sync_keyboard_from_config();
                     osk.sync_tuner_controls();
@@ -1038,7 +1038,7 @@ impl Osk {
                     {
                         let mut cfg = osk.0.tablet_cfg.borrow_mut();
                         cfg.keyboard.wing_direction = dir;
-                        cfg.save();
+                        cfg.save_keyboard_section();
                     }
                     osk.sync_keyboard_from_config();
                     osk.sync_tuner_controls();
@@ -1257,7 +1257,7 @@ impl Osk {
             if let Some(inner) = weak.upgrade() {
                 inner.save_timer.borrow_mut().take();
                 if inner.save_dirty.replace(false) {
-                    inner.tablet_cfg.borrow().save();
+                    inner.tablet_cfg.borrow().save_keyboard_section();
                 }
             }
         });
@@ -1267,7 +1267,7 @@ impl Osk {
     fn flush_save(&self) {
         cancel(&self.0.save_timer);
         if self.0.save_dirty.replace(false) {
-            self.0.tablet_cfg.borrow().save();
+            self.0.tablet_cfg.borrow().save_keyboard_section();
         }
     }
 
@@ -1285,7 +1285,7 @@ impl Osk {
             } else {
                 cfg.keyboard.portrait_anchor_x = target_x;
             }
-            cfg.save();
+            cfg.save_keyboard_section();
         }
         self.sync_keyboard_from_config();
         self.apply_presentation();
@@ -1311,7 +1311,7 @@ impl Osk {
         {
             let mut cfg = self.0.tablet_cfg.borrow_mut();
             cfg.keyboard.prototype = cfg.keyboard.prototype.next();
-            cfg.save();
+            cfg.save_keyboard_section();
         }
         self.sync_keyboard_from_config();
         self.sync_tuner_controls();
@@ -1325,7 +1325,7 @@ impl Osk {
         {
             let mut cfg = self.0.tablet_cfg.borrow_mut();
             cfg.keyboard.width_mm = (72.0 * next).clamp(MIN_WIDTH_MM, MAX_WIDTH_MM);
-            cfg.save();
+            cfg.save_keyboard_section();
         }
         self.sync_tuner_controls();
         self.apply_presentation();
@@ -1373,7 +1373,7 @@ impl Osk {
                 cfg.keyboard.portrait_anchor_x = xr;
                 cfg.keyboard.portrait_anchor_y = yr;
             }
-            cfg.save();
+            cfg.save_keyboard_section();
         }
     }
 

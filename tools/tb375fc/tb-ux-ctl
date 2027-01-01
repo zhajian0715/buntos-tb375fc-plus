@@ -240,13 +240,10 @@ def validate_css_file(path: Path) -> list[str]:
         errors.append("禁止在本地 tablet-ux.css 中使用远程 @import url")
     depth = 0
     in_comment = False
+    quote: str | None = None
     i = 0
     n = len(text)
     while i < n:
-        if not in_comment and text[i : i + 2] == "/*":
-            in_comment = True
-            i += 2
-            continue
         if in_comment:
             if text[i : i + 2] == "*/":
                 in_comment = False
@@ -254,8 +251,22 @@ def validate_css_file(path: Path) -> list[str]:
             else:
                 i += 1
             continue
+        if quote is not None:
+            if text[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if text[i] == quote:
+                quote = None
+            i += 1
+            continue
+        if text[i : i + 2] == "/*":
+            in_comment = True
+            i += 2
+            continue
         ch = text[i]
-        if ch == "{":
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
@@ -265,6 +276,8 @@ def validate_css_file(path: Path) -> list[str]:
         i += 1
     if in_comment:
         errors.append("CSS 注释未闭合（缺少 '*/'）")
+    if quote is not None:
+        errors.append("CSS 字符串字面量未闭合")
     if depth > 0:
         errors.append(f"CSS 花括号未闭合（缺少 {depth} 个 '}}'）")
     return errors
@@ -328,28 +341,40 @@ def validate_script_file(path: Path, check_perms: bool = False) -> list[str]:
 
 
 def install_action_script(src: Path, name: str | None) -> tuple[bool, str]:
-    errors = validate_script_file(src, check_perms=False)
-    if errors:
-        return False, "\n".join(errors)
     target_name = name or src.name
     if not SCRIPT_NAME_RE.match(target_name):
         return (
             False,
-            f"目标脚本名 {target_name!r} 非法（仅允许 [A-Za-z0-9._-] 且不能以 '.' 开头）",
+            f"目标脚本名 {target_name!r} 非法（仅允许 [A-Za-z0-9._-] 且必须以字母或数字开头）",
         )
     dest_dir = default_actions_dir()
+    if dest_dir.is_symlink():
+        return False, f"actions.d 不能是符号链接: {dest_dir}"
     dest_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(dest_dir, 0o700)
     dest = dest_dir / target_name
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_name}.", dir=str(dest_dir))
+    try:
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"源脚本必须是普通文件（禁止符号链接）: {src}"
+        raw_bytes = src.read_bytes()
+    except OSError as exc:
+        return False, f"无法读取源脚本 {src}: {exc}"
+
+    # Stage once into actions.d temp file and validate that exact staged file to prevent TOCTOU
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_name}.", suffix=src.suffix, dir=str(dest_dir))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(src.read_bytes())
+            handle.write(raw_bytes)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o700)
+        errors = validate_script_file(tmp_path, check_perms=True)
+        if errors:
+            tmp_path.unlink(missing_ok=True)
+            return False, "\n".join(errors)
         os.replace(tmp_path, dest)
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)
@@ -421,6 +446,7 @@ def cmd_reload(_args: argparse.Namespace) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
     # Atomic rewrite triggers gio::FileMonitor in bunt-shell with 0 polling
+    orig_mode = stat.S_IMODE(os.stat(cfg_path).st_mode)
     raw = cfg_path.read_bytes()
     fd, tmp_name = tempfile.mkstemp(prefix=".tablet-ux.", dir=str(cfg_path.parent))
     tmp_path = Path(tmp_name)
@@ -429,6 +455,7 @@ def cmd_reload(_args: argparse.Namespace) -> int:
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, orig_mode)
         os.replace(tmp_path, cfg_path)
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)

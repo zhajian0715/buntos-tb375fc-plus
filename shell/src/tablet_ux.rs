@@ -20,11 +20,11 @@ use std::{
     cell::{Cell, RefCell},
     fs,
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -60,14 +60,26 @@ const RELOAD_DEBOUNCE_MS: u64 = 150;
 const SAVE_DEBOUNCE_MS: u64 = 320;
 const EDGE_PULL_OPEN_PX: f64 = 44.0;
 const DRAG_SLOP_PX: f64 = 10.0;
+const MAX_CONCURRENT_SCRIPTS: usize = 4;
+const SIGKILL_NUM: i32 = 9;
+
+static ACTIVE_SCRIPTS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" {
     fn geteuid() -> u32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 fn current_euid() -> u32 {
     // SAFETY: POSIX `geteuid()` has no preconditions and always returns the process effective UID.
     unsafe { geteuid() }
+}
+
+struct ActiveScriptGuard;
+impl Drop for ActiveScriptGuard {
+    fn drop(&mut self) {
+        ACTIVE_SCRIPTS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Compute the persistent handle rect (EdgePill or FloatingOrb) on a screen of `(sw, sh)`.
@@ -147,12 +159,33 @@ pub(crate) fn validate_action_script(
     if name.is_empty() || name.len() > 128 {
         return Err("脚本名称长度非法".to_string());
     }
-    if name.starts_with('.')
-        || !name
-            .bytes()
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(format!("非法脚本名称: {name}"));
+    }
+    let dir_meta = fs::symlink_metadata(actions_dir)
+        .map_err(|e| format!("无法访问 actions.d 目录 {}: {e}", actions_dir.display()))?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "actions.d 必须是普通目录（禁止符号链接）: {}",
+            actions_dir.display()
+        ));
+    }
+    if dir_meta.uid() != expected_uid {
+        return Err(format!(
+            "actions.d 所有者 UID ({}) 与当前用户 ({expected_uid}) 不匹配",
+            dir_meta.uid()
+        ));
+    }
+    if dir_meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "actions.d 目录权限过宽（禁止组/其他用户可写）: {:o}",
+            dir_meta.mode() & 0o777
+        ));
     }
     let path = actions_dir.join(name);
     let meta = fs::symlink_metadata(&path)
@@ -191,20 +224,47 @@ fn spawn_action_script(name: String, timeout_sec: u32) {
             return;
         }
     };
+    let prev = ACTIVE_SCRIPTS.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_SCRIPTS {
+        ACTIVE_SCRIPTS.fetch_sub(1, Ordering::AcqRel);
+        eprintln!(
+            "bunt-shell: script concurrency cap ({MAX_CONCURRENT_SCRIPTS}) reached; skipping '{name}'"
+        );
+        return;
+    }
     let timeout = Duration::from_secs(u64::from(timeout_sec.clamp(1, MAX_SCRIPT_TIMEOUT_SEC)));
     std::thread::spawn(move || {
-        let mut child = match Command::new(&path)
+        let _guard = ActiveScriptGuard;
+        let mut cmd = Command::new(&path);
+        cmd.current_dir(&actions_dir)
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-        {
+            .process_group(0);
+        for key in [
+            "PATH",
+            "HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "LANG",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("bunt-shell: failed to spawn script {}: {err}", path.display());
                 return;
             }
         };
+        let pgid = child.id() as i32;
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
@@ -212,10 +272,14 @@ fn spawn_action_script(name: String, timeout_sec: u32) {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         eprintln!(
-                            "bunt-shell: script {} timed out after {}s; killing",
+                            "bunt-shell: script {} timed out after {}s; killing process group",
                             path.display(),
                             timeout.as_secs()
                         );
+                        if pgid > 1 {
+                            // SAFETY: `pgid` is the child's own process group created via `process_group(0)`.
+                            unsafe { kill(-pgid, SIGKILL_NUM) };
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
@@ -579,7 +643,7 @@ impl TabletUx {
                             PersistentMorph::EdgePill
                         }
                     };
-                    cfg.save();
+                    cfg.save_persistent_section();
                 }
                 ux.sync_layout();
                 ux.write_status();
@@ -620,7 +684,7 @@ impl TabletUx {
             let timer = glib::timeout_add_local_once(Duration::from_millis(hold_ms), move || {
                 if let Some(inner) = weak_hold.upgrade() {
                     inner.hold_timer.borrow_mut().take();
-                    if !inner.drag_moved.get() {
+                    if !inner.drag_moved.get() && !inner.clipboard.locked() {
                         inner.hold_opened.set(true);
                         TabletUx(inner).open_radial_from_handle();
                     }
@@ -694,6 +758,16 @@ impl TabletUx {
             }
         });
 
+        let weak_cancel = Rc::downgrade(&self.0);
+        drag.connect_cancel(move |_, _| {
+            if let Some(inner) = weak_cancel.upgrade() {
+                let ux = TabletUx(inner);
+                ux.cancel_hold_timer();
+                ux.0.drag_moved.set(false);
+                ux.0.hold_opened.set(false);
+            }
+        });
+
         widget.add_controller(drag);
     }
 
@@ -713,7 +787,7 @@ impl TabletUx {
             if let Some(inner) = weak.upgrade() {
                 inner.save_timer.borrow_mut().take();
                 if inner.save_dirty.replace(false) {
-                    inner.cfg.borrow().save();
+                    inner.cfg.borrow().save_persistent_section();
                 }
             }
         });
@@ -965,6 +1039,10 @@ impl TabletUx {
             match fs::read_to_string(&path) {
                 Ok(content) => match TabletUxConfig::parse_str(&content) {
                     Ok(new_cfg) => {
+                        if let Some(id) = self.0.save_timer.take() {
+                            id.remove();
+                        }
+                        self.0.save_dirty.set(false);
                         let changed = *self.0.cfg.borrow() != new_cfg;
                         self.0.cfg.replace(new_cfg.clone());
                         self.0.last_toml_error.replace(None);
@@ -1183,12 +1261,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("buntos-actions-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let uid = current_euid();
 
-        // Reject path traversal & hidden names
+        // Reject path traversal, hidden names, and leading hyphen
         assert!(validate_action_script(&dir, "../evil.sh", uid).is_err());
         assert!(validate_action_script(&dir, "sub/run.sh", uid).is_err());
         assert!(validate_action_script(&dir, ".hidden.sh", uid).is_err());
+        assert!(validate_action_script(&dir, "-flag.sh", uid).is_err());
         assert!(validate_action_script(&dir, "", uid).is_err());
 
         // Valid 0700 script passes
