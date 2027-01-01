@@ -487,7 +487,9 @@ restore_greetd() {
 rollback_generation() {
   local rc=$?
   local rollback_failures=0
+  local greetd_restore_ok=1
   if ! restore_greetd; then
+    greetd_restore_ok=0
     rollback_failures=$((rollback_failures + 1))
   fi
   if [ "$DEPLOY_COMMITTED" -eq 1 ]; then
@@ -501,23 +503,42 @@ rollback_generation() {
     echo "ERROR: rollback manifest ${MANIFEST} is missing!" >&2
     rollback_failures=$((rollback_failures + 1))
   else
-    # Capture tac output to a temp file so tac failures are never masked by process substitution.
-    local rev_manifest
-    rev_manifest="$(mktemp "${GEN_DIR}/.rev-manifest.XXXXXX" 2>/dev/null || true)"
-    if [ -z "$rev_manifest" ] || ! tac "$MANIFEST" > "$rev_manifest"; then
-      echo "ERROR: failed to reverse rollback manifest ${MANIFEST}" >&2
-      rm -f "$rev_manifest" || true
+    # Strictly parse & reverse manifest in Python (EOF-safe, no tac concatenation, no bash IFS tab collapsing).
+    local parsed_manifest bad_count_file
+    parsed_manifest="$(mktemp "${GEN_DIR}/.parsed-manifest.XXXXXX" 2>/dev/null || true)"
+    bad_count_file="$(mktemp "${GEN_DIR}/.bad-manifest.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$parsed_manifest" ] || [ -z "$bad_count_file" ] || ! python3 - "$MANIFEST" "$parsed_manifest" "$bad_count_file" <<'PY'
+import sys
+manifest_path, out_path, bad_path = sys.argv[1:4]
+raw = open(manifest_path, "r", encoding="utf-8", errors="surrogateescape").read()
+valid = []
+bad = 0
+for idx, line in enumerate(raw.splitlines(), 1):
+    if line == "":
+        continue
+    parts = line.split("\t")
+    if len(parts) != 2 or parts[0] not in ("EX", "NEW") or not parts[1]:
+        sys.stderr.write(f"ERROR: malformed rollback manifest record at line {idx}: {line!r}\n")
+        bad += 1
+        continue
+    valid.append((parts[0], parts[1]))
+with open(out_path, "wb") as out:
+    for kind, dst in reversed(valid):
+        out.write(kind.encode("utf-8") + b"\0" + dst.encode("utf-8", "surrogateescape") + b"\0")
+with open(bad_path, "w", encoding="utf-8") as bf:
+    bf.write(str(bad))
+PY
+    then
+      echo "ERROR: failed to parse rollback manifest ${MANIFEST}" >&2
+      rm -f "$parsed_manifest" "$bad_count_file" || true
       rollback_failures=$((rollback_failures + 1))
     else
-      while IFS= read -r manifest_line || [ -n "$manifest_line" ]; do
-        [ -z "$manifest_line" ] && continue
-        local kind="" dst="" extra=""
-        IFS=$'\t' read -r kind dst extra <<< "$manifest_line"
-        if [ -n "$extra" ] || [ -z "$dst" ]; then
-          echo "ERROR: malformed rollback manifest record: '${manifest_line}'" >&2
-          rollback_failures=$((rollback_failures + 1))
-          continue
-        fi
+      local bad_records
+      bad_records="$(cat "$bad_count_file" 2>/dev/null || echo 1)"
+      if [ "${bad_records:-0}" -gt 0 ]; then
+        rollback_failures=$((rollback_failures + bad_records))
+      fi
+      while IFS= read -r -d '' kind && IFS= read -r -d '' dst; do
         if [ "$kind" = "EX" ]; then
           local src="${GEN_DIR}/files${dst}"
           if [ -e "$src" ] || [ -L "$src" ]; then
@@ -549,12 +570,9 @@ rollback_generation() {
               rollback_failures=$((rollback_failures + 1))
             fi
           fi
-        else
-          echo "ERROR: unrecognized rollback manifest record kind '${kind}' for '${dst}'" >&2
-          rollback_failures=$((rollback_failures + 1))
         fi
-      done < "$rev_manifest"
-      rm -f "$rev_manifest" || true
+      done < "$parsed_manifest"
+      rm -f "$parsed_manifest" "$bad_count_file" || true
     fi
   fi
 
@@ -592,7 +610,19 @@ rollback_generation() {
   if [ "$TMUX_SOURCED" -eq 1 ]; then
     if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
       if [ -s "$PREV_TMUX_RESTORE" ]; then
-        su - "$TARGET_USER" -c "tmux source-file '${PREV_TMUX_RESTORE}'" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+        local user_tmux_tmp
+        user_tmux_tmp="$(mktemp /tmp/.tb375fc-tmux-restore.XXXXXX 2>/dev/null || true)"
+        if [ -z "$user_tmux_tmp" ] || ! cp "$PREV_TMUX_RESTORE" "$user_tmux_tmp" || ! chown "${TARGET_USER}:${TARGET_GID}" "$user_tmux_tmp" || ! chmod 0600 "$user_tmux_tmp"; then
+          rm -f "$user_tmux_tmp" || true
+          echo "ERROR: failed to stage user-readable tmux restore snapshot" >&2
+          rollback_failures=$((rollback_failures + 1))
+        else
+          if ! su - "$TARGET_USER" -c "tmux source-file '${user_tmux_tmp}'" >/dev/null 2>&1; then
+            echo "ERROR: failed to source pre-deployment tmux snapshot" >&2
+            rollback_failures=$((rollback_failures + 1))
+          fi
+          rm -f "$user_tmux_tmp" || true
+        fi
       else
         echo "ERROR: pre-deployment tmux snapshot ${PREV_TMUX_RESTORE} is missing or empty; cannot revert live tmux state" >&2
         rollback_failures=$((rollback_failures + 1))
@@ -625,6 +655,10 @@ rollback_generation() {
   fi
   # Helper: recover the target user's Wayland session via greetd auto-relogin against restored binaries (MED-3).
   recover_user_session_via_greetd() {
+    if [ "$greetd_restore_ok" -ne 1 ] || [ -n "$ORIG_GREETD_CFG" ]; then
+      echo "ERROR: refusing greetd user-session recovery because original /etc/greetd/config.toml was not cleanly restored (backup preserved)" >&2
+      return 1
+    fi
     local rb_orig_sha rb_orig_cfg rb_tmp_cfg rb_comp_pid="" rb_shell_pid=""
     rb_orig_sha="$(sha256sum /etc/greetd/config.toml 2>/dev/null | awk '{print $1}' || true)"
     rb_orig_cfg="$(mktemp /etc/greetd/.config.toml.rb-orig.XXXXXX 2>/dev/null || true)"
@@ -845,13 +879,29 @@ if [ -n "$OLD_COMP_PID" ]; then
   COMP_WAS_RUNNING=1
   OLD_SHELL_PID="$(pgrep -u "$TARGET_UID" -P "$OLD_COMP_PID" -f 'bunt-shell' | head -n1 || true)"
 fi
-if [ -n "$OLD_COMP_PID" ] && [ -r "/proc/${OLD_COMP_PID}/exe" ]; then
+if [ -n "$OLD_COMP_PID" ]; then
+  if [ ! -r "/proc/${OLD_COMP_PID}/exe" ]; then
+    echo "ERROR: running bunt-comp PID ${OLD_COMP_PID} /proc/exe is unreadable; refusing to mutate without verified baseline!" >&2
+    exit 1
+  fi
   OLD_COMP_EXE_SHA="$(sha256sum "/proc/${OLD_COMP_PID}/exe" | awk '{print $1}')"
+  if [ -z "$OLD_COMP_EXE_SHA" ]; then
+    echo "ERROR: failed to hash running bunt-comp PID ${OLD_COMP_PID} /proc/exe!" >&2
+    exit 1
+  fi
 elif [ -f /usr/bin/bunt-comp ]; then
   OLD_COMP_EXE_SHA="$(sha256sum /usr/bin/bunt-comp | awk '{print $1}')"
 fi
-if [ -n "$OLD_SHELL_PID" ] && [ -r "/proc/${OLD_SHELL_PID}/exe" ]; then
+if [ -n "$OLD_SHELL_PID" ]; then
+  if [ ! -r "/proc/${OLD_SHELL_PID}/exe" ]; then
+    echo "ERROR: running bunt-shell PID ${OLD_SHELL_PID} /proc/exe is unreadable; refusing to mutate without verified baseline!" >&2
+    exit 1
+  fi
   OLD_SHELL_EXE_SHA="$(sha256sum "/proc/${OLD_SHELL_PID}/exe" | awk '{print $1}')"
+  if [ -z "$OLD_SHELL_EXE_SHA" ]; then
+    echo "ERROR: failed to hash running bunt-shell PID ${OLD_SHELL_PID} /proc/exe!" >&2
+    exit 1
+  fi
 elif [ -f /usr/local/libexec/tb375fc/bunt-shell ]; then
   OLD_SHELL_EXE_SHA="$(sha256sum /usr/local/libexec/tb375fc/bunt-shell | awk '{print $1}')"
 fi
@@ -960,36 +1010,66 @@ atomic_install "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 064
 # Snapshot live tmux state before hot-sourcing tmux.conf so rollback restores exact prior options & bindings (MED-2).
 if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
   python3 - "$TARGET_USER" "$PREV_TMUX_RESTORE" <<'PY'
-import subprocess, sys
+import re, shlex, subprocess, sys
 user, out_path = sys.argv[1:3]
-def run_tmux(args):
+def run_tmux_strict(args):
     res = subprocess.run(
-        ["su", "-", user, "-c", "tmux " + " ".join(args)],
+        ["su", "-", user, "-c", "tmux " + " ".join(shlex.quote(a) for a in args)],
         capture_output=True, text=True, check=False,
     )
-    return res.stdout if res.returncode == 0 else ""
+    if res.returncode != 0:
+        raise SystemExit(f"tmux {' '.join(args)} failed (rc={res.returncode}): {res.stderr.strip()}")
+    return res.stdout
 
-global_opts = [
-    ("set -g", "mouse"), ("set -g", "history-limit"), ("set -s", "escape-time"),
-    ("set -g", "default-terminal"), ("set -g", "terminal-overrides"),
-    ("set -g", "set-clipboard"), ("set -g", "base-index"),
-    ("setw -g", "pane-base-index"), ("set -g", "renumber-windows"),
-    ("setw -g", "mode-keys"), ("set -g", "status-position"),
-    ("set -g", "status-style"), ("set -g", "status-left"),
-    ("set -g", "status-left-length"), ("set -g", "status-right"),
-    ("set -g", "window-status-current-style"),
-]
+def parse_options(raw):
+    scalars = {}
+    arrays = {}
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        m = re.match(r"^([^\s\[]+)\[(\d+)\]\s+(.*)$", line)
+        if m:
+            arrays.setdefault(m.group(1), []).append((int(m.group(2)), m.group(3)))
+            continue
+        parts = line.split(" ", 1)
+        if len(parts) == 2:
+            scalars[parts[0]] = parts[1]
+    for vals in arrays.values():
+        vals.sort(key=lambda pair: pair[0])
+    return scalars, arrays
+
+g_scalars, g_arrays = parse_options(run_tmux_strict(["show-options", "-g"]))
+s_scalars, _ = parse_options(run_tmux_strict(["show-options", "-s"]))
+w_scalars, _ = parse_options(run_tmux_strict(["show-window-options", "-g"]))
+
 lines = []
-for cmd, opt in global_opts:
-    flag = "-sg" if cmd == "set -s" else ("-wg" if cmd == "setw -g" else "-g")
-    cur = run_tmux(["show-options", flag, opt]).strip()
-    if cur:
-        val = cur[len(opt):].strip()
-        lines.append(f"{cmd} {opt} {val}")
+scalar_specs = [
+    ("set -g", "set -gu", g_scalars, "mouse"),
+    ("set -g", "set -gu", g_scalars, "history-limit"),
+    ("set -s", "set -su", s_scalars, "escape-time"),
+    ("set -g", "set -gu", g_scalars, "default-terminal"),
+    ("set -g", "set -gu", g_scalars, "set-clipboard"),
+    ("set -g", "set -gu", g_scalars, "base-index"),
+    ("setw -g", "setw -gu", w_scalars, "pane-base-index"),
+    ("set -g", "set -gu", g_scalars, "renumber-windows"),
+    ("setw -g", "setw -gu", w_scalars, "mode-keys"),
+    ("set -g", "set -gu", g_scalars, "status-position"),
+    ("set -g", "set -gu", g_scalars, "status-style"),
+    ("set -g", "set -gu", g_scalars, "status-left"),
+    ("set -g", "set -gu", g_scalars, "status-left-length"),
+    ("set -g", "set -gu", g_scalars, "status-right"),
+    ("set -g", "set -gu", g_scalars, "window-status-current-style"),
+]
+for set_cmd, unset_cmd, table, opt in scalar_specs:
+    if opt in table:
+        lines.append(f"{set_cmd} {opt} {table[opt]}")
     else:
-        uflag = "-sgu" if cmd == "set -s" else ("-gu" if cmd == "setw -g" else "-gu")
-        ucmd = "setw" if cmd == "setw -g" else "set"
-        lines.append(f"{ucmd} {uflag} {opt}")
+        lines.append(f"{unset_cmd} {opt}")
+
+# Indexed/array option: terminal-overrides
+lines.append("set -gu terminal-overrides")
+for _, val in g_arrays.get("terminal-overrides", []):
+    lines.append(f"set -ga terminal-overrides {val}")
 
 key_specs = [
     ("root", "WheelUpPane"),
@@ -1000,10 +1080,14 @@ key_specs = [
     ("copy-mode-vi", "MouseDragEnd1Pane"),
     ("copy-mode", "MouseDragEnd1Pane"),
 ]
+tables_cache = {}
 for table, key in key_specs:
-    out = run_tmux(["list-keys", "-T", table, key]).strip()
-    if out:
-        lines.extend(out.splitlines())
+    if table not in tables_cache:
+        tables_cache[table] = run_tmux_strict(["list-keys", "-T", table]).splitlines()
+    pattern = re.compile(rf"^bind-key\s+(?:-\S+\s+)*-T\s+{re.escape(table)}\s+{re.escape(key)}(?:\s|$)")
+    matched = [ln for ln in tables_cache[table] if pattern.match(ln)]
+    if matched:
+        lines.extend(matched)
     else:
         lines.append(f"unbind-key -T {table} {key}")
 
