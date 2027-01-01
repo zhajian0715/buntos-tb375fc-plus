@@ -1038,8 +1038,8 @@ def parse_options(raw):
         vals.sort(key=lambda pair: pair[0])
     return scalars, arrays
 
-g_scalars, g_arrays = parse_options(run_tmux_strict(["show-options", "-g"]))
-s_scalars, _ = parse_options(run_tmux_strict(["show-options", "-s"]))
+g_scalars, _ = parse_options(run_tmux_strict(["show-options", "-g"]))
+s_scalars, s_arrays = parse_options(run_tmux_strict(["show-options", "-s"]))
 w_scalars, _ = parse_options(run_tmux_strict(["show-window-options", "-g"]))
 
 lines = []
@@ -1047,8 +1047,8 @@ scalar_specs = [
     ("set -g", "set -gu", g_scalars, "mouse"),
     ("set -g", "set -gu", g_scalars, "history-limit"),
     ("set -s", "set -su", s_scalars, "escape-time"),
-    ("set -g", "set -gu", g_scalars, "default-terminal"),
-    ("set -g", "set -gu", g_scalars, "set-clipboard"),
+    ("set -s", "set -su", s_scalars, "default-terminal"),
+    ("set -s", "set -su", s_scalars, "set-clipboard"),
     ("set -g", "set -gu", g_scalars, "base-index"),
     ("setw -g", "setw -gu", w_scalars, "pane-base-index"),
     ("set -g", "set -gu", g_scalars, "renumber-windows"),
@@ -1058,7 +1058,7 @@ scalar_specs = [
     ("set -g", "set -gu", g_scalars, "status-left"),
     ("set -g", "set -gu", g_scalars, "status-left-length"),
     ("set -g", "set -gu", g_scalars, "status-right"),
-    ("set -g", "set -gu", g_scalars, "window-status-current-style"),
+    ("setw -g", "setw -gu", w_scalars, "window-status-current-style"),
 ]
 for set_cmd, unset_cmd, table, opt in scalar_specs:
     if opt in table:
@@ -1066,10 +1066,10 @@ for set_cmd, unset_cmd, table, opt in scalar_specs:
     else:
         lines.append(f"{unset_cmd} {opt}")
 
-# Indexed/array option: terminal-overrides
-lines.append("set -gu terminal-overrides")
-for _, val in g_arrays.get("terminal-overrides", []):
-    lines.append(f"set -ga terminal-overrides {val}")
+# Server-scoped indexed/array option: terminal-overrides (preserve original explicit indices)
+lines.append("set -su terminal-overrides")
+for idx, val in s_arrays.get("terminal-overrides", []):
+    lines.append(f"set -s terminal-overrides[{idx}] {val}")
 
 key_specs = [
     ("root", "WheelUpPane"),
