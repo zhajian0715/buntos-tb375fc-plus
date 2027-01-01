@@ -317,6 +317,7 @@ struct Inner {
     row_override: Cell<Option<i32>>,
     palm_guard_px: Cell<i32>,
     hand: Cell<HandSide>,
+    mode_label_override: RefCell<Option<String>>,
     on_next_source: RefCell<Option<Rc<dyn Fn()>>>,
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
     on_concealed: RefCell<Option<Rc<dyn Fn()>>>,
@@ -674,6 +675,7 @@ impl Keyboard {
             row_override: Cell::new(None),
             palm_guard_px: Cell::new(0),
             hand: Cell::new(HandSide::Right),
+            mode_label_override: RefCell::new(None),
             on_next_source: RefCell::default(),
             on_hide: RefCell::default(),
             on_concealed: RefCell::default(),
@@ -802,8 +804,12 @@ impl Keyboard {
         }
     }
 
-    /// 更新模式按钮短标签（如 B·护掌 / A·单手 / C·双手 / 经典底栏）
+    /// 更新模式按钮短标签（如 B·护掌 / A·单手 / C·双手 / 经典底栏），持久覆盖默认图标
     pub fn set_mode_label(&self, label: &str) {
+        if self.0.room.is_none() {
+            return;
+        }
+        self.0.mode_label_override.replace(Some(label.to_owned()));
         if let Some(toolbar) = &self.0.toolbar {
             toolbar.mode_btn.set_label(label);
         }
@@ -857,12 +863,7 @@ impl Keyboard {
                 .set_tooltip_text(Some(&format!("{} ({pct}%)", self.0.tr.get("keyboard-size"))));
         }
         if changed {
-            let screen_h = self.0.screen_height.get();
-            let row = if screen_h > 0 {
-                scaled_row_height(screen_h, scale)
-            } else {
-                ((f64::from(MIN_ROW) * scale).round() as i32).clamp(MIN_SCALED_ROW, MAX_SCALED_ROW)
-            };
+            let row = self.0.effective_row_height();
             if self.0.row.replace(row) != row {
                 self.0.resize();
                 self.0.rebuild();
@@ -1956,7 +1957,11 @@ impl Inner {
                 OskMode::Split => ("◫", "keyboard-mode-split"),
             };
             let label = self.tr.get(label_id);
-            toolbar.mode_btn.set_label(glyph);
+            if let Some(custom) = self.mode_label_override.borrow().as_deref() {
+                toolbar.mode_btn.set_label(custom);
+            } else {
+                toolbar.mode_btn.set_label(glyph);
+            }
             toolbar.mode_btn.set_tooltip_text(Some(&label));
             toolbar
                 .mode_btn
@@ -2160,6 +2165,13 @@ impl Inner {
             }
         }
         self.placed.replace(placed);
+        if let Some(nav) = &self.nav_strip {
+            if self.board.borrow().ctrl() {
+                nav.ctrl_btn.add_css_class("on");
+            } else {
+                nav.ctrl_btn.remove_css_class("on");
+            }
+        }
         self.show_pressed();
     }
 

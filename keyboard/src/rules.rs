@@ -126,6 +126,26 @@ impl Rules {
         self.submitted = false;
         Decision::Hide
     }
+
+    /// 边缘内拉呼出单手键盘：以固定态（pinned）显示，确保状态机与 UI 严格同步
+    pub fn show_pinned(&mut self) -> Decision {
+        self.submitted = false;
+        self.up = true;
+        self.pinned = true;
+        Decision::Show
+    }
+
+    /// 手写笔靠近时自动抑制软键盘，同步状态机
+    pub fn stylus_suppress(&mut self) -> Decision {
+        self.submitted = false;
+        if self.up {
+            self.up = false;
+            self.pinned = false;
+            Decision::Hide
+        } else {
+            Decision::Stay
+        }
+    }
 }
 
 #[cfg(test)]

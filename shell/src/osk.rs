@@ -549,6 +549,8 @@ struct Inner {
     last_screen: Cell<(i32, i32)>,
     last_layout: Cell<Option<ZeroShiftLayout>>,
     pending_layout: Cell<bool>,
+    save_dirty: Cell<bool>,
+    save_timer: RefCell<Option<glib::SourceId>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     reader: RefCell<Option<glib::SourceId>>,
     listeners: RefCell<Vec<Box<dyn Fn(bool)>>>,
@@ -638,6 +640,8 @@ impl Osk {
             last_screen: Cell::new((0, 0)),
             last_layout: Cell::new(None),
             pending_layout: Cell::new(false),
+            save_dirty: Cell::new(false),
+            save_timer: RefCell::default(),
             hide_timer: RefCell::default(),
             reader: RefCell::default(),
             listeners: RefCell::default(),
@@ -704,6 +708,10 @@ impl Osk {
     /// Execute a declarative shortcut action (shared by satellite wing and radial workflow launcher).
     pub fn execute_action(&self, action: &ShortcutAction) {
         let inner = &self.0;
+        // Fail-closed: never execute actions, app launches, scripts, or text injection while locked
+        if inner.clipboard.locked() {
+            return;
+        }
         match action {
             ShortcutAction::Chord { mods, key } => {
                 if inner.compositor.supports_v4() {
@@ -1053,12 +1061,10 @@ impl Osk {
             }
             let val = s.value().round();
             inner.tuner_ui.width_val.set_label(&format!("{val:.0} mm"));
-            {
-                let mut cfg = inner.tablet_cfg.borrow_mut();
-                cfg.keyboard.width_mm = val.clamp(MIN_WIDTH_MM, MAX_WIDTH_MM);
-                cfg.save();
-            }
-            Osk(inner).apply_presentation();
+            inner.tablet_cfg.borrow_mut().keyboard.width_mm = val.clamp(MIN_WIDTH_MM, MAX_WIDTH_MM);
+            let osk = Osk(inner);
+            osk.apply_presentation();
+            osk.schedule_save();
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1071,14 +1077,11 @@ impl Osk {
             }
             let val = (s.value().round() as i32).clamp(MIN_ROW_HEIGHT_PX, MAX_ROW_HEIGHT_PX);
             inner.tuner_ui.row_val.set_label(&format!("{val} px"));
-            {
-                let mut cfg = inner.tablet_cfg.borrow_mut();
-                cfg.keyboard.row_height_px = val;
-                cfg.save();
-            }
+            inner.tablet_cfg.borrow_mut().keyboard.row_height_px = val;
             let osk = Osk(inner);
             osk.sync_keyboard_from_config();
             osk.apply_presentation();
+            osk.schedule_save();
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1091,14 +1094,11 @@ impl Osk {
             }
             let val = s.value().round().clamp(MIN_PALM_GUARD_MM, MAX_PALM_GUARD_MM);
             inner.tuner_ui.palm_val.set_label(&format!("{val:.0} mm"));
-            {
-                let mut cfg = inner.tablet_cfg.borrow_mut();
-                cfg.keyboard.palm_guard_mm = val;
-                cfg.save();
-            }
+            inner.tablet_cfg.borrow_mut().keyboard.palm_guard_mm = val;
             let osk = Osk(inner);
             osk.sync_keyboard_from_config();
             osk.reposition_satellites_only();
+            osk.schedule_save();
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1111,12 +1111,10 @@ impl Osk {
             }
             let val = s.value().round().clamp(MIN_JOYSTICK_HZ, MAX_JOYSTICK_HZ);
             inner.tuner_ui.hz_val.set_label(&format!("{val:.0} Hz"));
-            {
-                let mut cfg = inner.tablet_cfg.borrow_mut();
-                cfg.keyboard.joystick_max_hz = val;
-                cfg.save();
-            }
-            Osk(inner).sync_keyboard_from_config();
+            inner.tablet_cfg.borrow_mut().keyboard.joystick_max_hz = val;
+            let osk = Osk(inner);
+            osk.sync_keyboard_from_config();
+            osk.schedule_save();
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1136,12 +1134,10 @@ impl Osk {
                     .tuner_ui
                     .opacity_val
                     .set_label(&format!("{:.0}%", op * 100.0));
-                {
-                    let mut cfg = inner.tablet_cfg.borrow_mut();
-                    cfg.keyboard.opacity = op;
-                    cfg.save();
-                }
-                Osk(inner).sync_keyboard_from_config();
+                inner.tablet_cfg.borrow_mut().keyboard.opacity = op;
+                let osk = Osk(inner);
+                osk.sync_keyboard_from_config();
+                osk.schedule_save();
             });
     }
 
@@ -1250,9 +1246,33 @@ impl Osk {
         self.0.keyboard.set_tuner_active(next);
         if next {
             self.sync_tuner_controls();
+        } else {
+            self.flush_save();
         }
         // ZERO-SHIFT: only position tuner drawer & update input region; main keyboard stays fixed!
         self.reposition_satellites_only();
+    }
+
+    fn schedule_save(&self) {
+        self.0.save_dirty.set(true);
+        cancel(&self.0.save_timer);
+        let weak = Rc::downgrade(&self.0);
+        let timer = glib::timeout_add_local_once(Duration::from_millis(320), move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.save_timer.borrow_mut().take();
+                if inner.save_dirty.replace(false) {
+                    inner.tablet_cfg.borrow().save();
+                }
+            }
+        });
+        self.0.save_timer.replace(Some(timer));
+    }
+
+    fn flush_save(&self) {
+        cancel(&self.0.save_timer);
+        if self.0.save_dirty.replace(false) {
+            self.0.tablet_cfg.borrow().save();
+        }
     }
 
     fn swap_hand(&self) {
@@ -1681,6 +1701,13 @@ impl Osk {
                         let yr = (f64::from(y_px) / f64::from(sh.max(1))).clamp(0.15, 0.96);
                         {
                             let mut cfg = self.0.tablet_cfg.borrow_mut();
+                            // Edge inward pull always summons a one-handed pod on that side
+                            if matches!(
+                                cfg.keyboard.prototype,
+                                PrototypePreset::Docked | PrototypePreset::ProtoC
+                            ) {
+                                cfg.keyboard.prototype = PrototypePreset::ProtoB;
+                            }
                             cfg.keyboard.hand = hand;
                             let xr = match hand {
                                 HandAnchor::Left => 0.02,
@@ -1695,7 +1722,8 @@ impl Osk {
                             }
                         }
                         self.sync_keyboard_from_config();
-                        self.show();
+                        self.sync_tuner_controls();
+                        self.decide(Rules::show_pinned);
                     }
                     EdgePullKind::LongRadial => {
                         let cb = self.0.on_edge_radial.borrow().clone();
@@ -1732,11 +1760,8 @@ impl Osk {
                 }
                 TextInputEvent::InputDeviceHint { stylus } => {
                     self.0.stylus_active.set(stylus);
-                    if stylus
-                        && self.0.tablet_cfg.borrow().keyboard.stylus_suppress_osk
-                        && self.0.keyboard.is_revealed()
-                    {
-                        self.hide();
+                    if stylus && self.0.tablet_cfg.borrow().keyboard.stylus_suppress_osk {
+                        self.decide(Rules::stylus_suppress);
                     }
                 }
                 TextInputEvent::CursorRect(rect) => {
@@ -1931,6 +1956,7 @@ impl Osk {
     fn hide(&self) {
         let inner = &self.0;
         cancel(&inner.hide_timer);
+        self.flush_save();
         inner.has_candidates.set(false);
         inner.pending_quick_paste.set(None);
         inner.keyboard.set_quick_paste(None);

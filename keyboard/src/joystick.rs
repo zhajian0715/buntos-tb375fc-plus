@@ -166,13 +166,17 @@ fn dominant_cardinal(dx: f32, dy: f32) -> JoystickDirection {
 
 /// Compute cruise repeat interval (ms) from distance `dist_px >= nudge_threshold_px`.
 pub fn cruise_interval_ms(dist_px: f32, cfg: JoystickConfig) -> u64 {
+    let max_hz = clamp_joystick_max_hz(cfg.max_hz);
+    let min_hz = if cfg.min_hz.is_finite() {
+        cfg.min_hz.clamp(1.0, max_hz)
+    } else {
+        6.0_f32.min(max_hz)
+    };
     if !dist_px.is_finite() {
-        return (1000.0 / cfg.min_hz.max(1.0)).round() as u64;
+        return (1000.0 / min_hz).round().clamp(30.0, 500.0) as u64;
     }
     let span = (cfg.max_radius_px - cfg.nudge_threshold_px).max(1.0);
     let t = ((dist_px - cfg.nudge_threshold_px) / span).clamp(0.0, 1.0);
-    let min_hz = cfg.min_hz.clamp(1.0, cfg.max_hz);
-    let max_hz = clamp_joystick_max_hz(cfg.max_hz).max(min_hz);
     let hz = min_hz + (max_hz - min_hz) * t;
     (1000.0 / hz).round().clamp(30.0, 500.0) as u64
 }
@@ -517,6 +521,10 @@ impl NavPuckInner {
         let pt = self.local_point(event);
         match phase {
             0 => {
+                // Guard against multi-touch hijack while a first finger is already active
+                if self.state.borrow().active {
+                    return glib::Propagation::Proceed;
+                }
                 let Some(pt) = pt else {
                     return glib::Propagation::Proceed;
                 };
@@ -619,21 +627,24 @@ impl NavPuckInner {
     fn start_cruise(self: &Rc<Self>, interval_ms: u64) {
         self.stop_cruise();
         let weak = Rc::downgrade(self);
-        let timer = glib::timeout_add_local(Duration::from_millis(interval_ms), move || {
+        let timer = glib::timeout_add_local_once(Duration::from_millis(interval_ms), move || {
             let Some(inner) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
+                return;
             };
-            let (cruising, dir, norm) = {
+            inner.cruise_timer.borrow_mut().take();
+            let (cruising, dir, norm, dist) = {
                 let st = inner.state.borrow();
-                (st.cruising, st.current_dir, st.current_norm)
+                (st.cruising, st.current_dir, st.current_norm, st.current_dist)
             };
             if !cruising {
-                return glib::ControlFlow::Break;
+                return;
             }
             if let Some(dir) = dir {
                 inner.emit(dir, norm);
             }
-            glib::ControlFlow::Continue
+            // Dynamically recompute repeat interval from live finger displacement
+            let next_ms = cruise_interval_ms(dist, inner.config.get());
+            inner.start_cruise(next_ms);
         });
         self.cruise_timer.replace(Some(timer));
     }
@@ -667,6 +678,12 @@ impl NavPuckInner {
         self.nub.set_margin_end(0);
         self.nub.set_margin_top(0);
         self.nub.set_margin_bottom(0);
+    }
+}
+
+impl Drop for NavPuckInner {
+    fn drop(&mut self) {
+        self.stop_cruise();
     }
 }
 
