@@ -311,6 +311,26 @@ impl AreaSelection {
         parts.push((rect.loc, &self.fill));
         Some(parts)
     }
+
+    /// Safely aborts an in-progress remote screenshot drag without triggering capture:
+    /// - ⇧⌘5 (`editable.is_some()`): clears `editable.drag` and restores `editable.rect` to its
+    ///   pre-drag rectangle, returning `Some(Some(grip))` so the cursor updates cleanly.
+    /// - ⇧⌘4 (`editable.is_none()`): clears `start = None` if a drag was active, returning
+    ///   `Some(None)` without calling `finish_selection()`.
+    /// - Returns `None` if no drag was in progress.
+    pub(crate) fn cancel_remote_drag(&mut self) -> Option<Option<Grip>> {
+        if let Some(editable) = &mut self.editable {
+            if let Some((drag, _bounds)) = editable.drag.take() {
+                editable.rect = drag.started_with();
+                return Some(Some(selection::grip_at(editable.rect, self.current)));
+            }
+            return None;
+        }
+        if self.start.take().is_some() {
+            return Some(None);
+        }
+        None
+    }
 }
 
 impl BuntState {
@@ -326,6 +346,7 @@ impl BuntState {
     pub fn start_screenshot(&mut self, mode: Mode, clipboard: bool, delay: u32) {
         // 잠긴 동안에는 찍지 않는다. 잠글 때 고르던 영역과 찍을 일은 버린다 (session_lock.rs)
         if self.session_lock.is_locked()
+            || self.cross_screen.is_greeter()
             || self.screenshot_area.is_some()
             || self.screenshot_capture.is_some()
         {
@@ -369,6 +390,7 @@ impl BuntState {
             return;
         }
         if self.session_lock.is_locked()
+            || self.cross_screen.is_greeter()
             || self.screenshot_area.is_some()
             || self.screenshot_capture.is_some()
         {
@@ -710,6 +732,24 @@ impl BuntState {
             self.press_selection(pos, BUTTON_LEFT, ButtonState::Released);
         } else {
             self.cancel_screenshot();
+        }
+    }
+
+    /// Safely aborts an in-progress remote-initiated screenshot drag (⇧⌘4 or ⇧⌘5) when the
+    /// CrossScreen remote session disconnects or loses its lease, without faking a normal button
+    /// release (which would trigger `finish_selection()` capture on ⇧⌘4) and without disturbing
+    /// local physical button holds.
+    pub(crate) fn cancel_remote_screenshot_drag(&mut self) {
+        let Some(selection) = self.screenshot_area.as_mut() else {
+            return;
+        };
+        if let Some(maybe_grip) = selection.cancel_remote_drag() {
+            if let Some(grip) = maybe_grip
+                && selection.holds_cursor
+            {
+                self.cursor_status = CursorImageStatus::Named(grip.cursor());
+            }
+            self.queue_redraw_all();
         }
     }
 
@@ -1388,5 +1428,53 @@ mod tests {
             selection.cursor,
             CursorImageStatus::Named(CursorIcon::Text)
         ));
+    }
+
+    #[test]
+    fn cancel_remote_drag_aborts_area_and_editable_drags_without_capture() {
+        // 1. ⇧⌘4 area drag: clears start without ending selection mode or triggering capture
+        let mut area = AreaSelection::new(
+            false,
+            false,
+            0,
+            (200.0, 150.0).into(),
+            CursorImageStatus::default_named(),
+        );
+        assert!(area.cancel_remote_drag().is_none());
+        area.start = Some((100.0, 80.0).into());
+        assert!(area.rect().is_some());
+        assert_eq!(area.cancel_remote_drag(), Some(None));
+        assert!(area.start.is_none());
+        assert!(area.rect().is_none());
+        // Idempotent when called again
+        assert!(area.cancel_remote_drag().is_none());
+
+        // 2. ⇧⌘5 editable drag: clears drag and restores pre-drag rectangle
+        let bounds = Rectangle::new((0, 0).into(), (1472, 920).into());
+        let initial_rect = Rectangle::new((200, 100).into(), (300, 200).into());
+        let drag = Drag::new(Grip::Inside, (250.0, 150.0).into(), initial_rect);
+        let moved_rect = drag.rect_at((400.0, 260.0).into(), bounds);
+        assert_ne!(moved_rect, initial_rect);
+
+        let mut editable = AreaSelection::new(
+            false,
+            false,
+            0,
+            (400.0, 260.0).into(),
+            CursorImageStatus::default_named(),
+        );
+        editable.editable = Some(Editable {
+            rect: moved_rect,
+            bounds,
+            drag: Some((drag, bounds)),
+            overlay: Overlay::default(),
+        });
+        let res = editable.cancel_remote_drag();
+        assert!(matches!(res, Some(Some(_))));
+        let ed = editable.editable.as_ref().unwrap();
+        assert!(ed.drag.is_none());
+        assert_eq!(ed.rect, initial_rect);
+        // Idempotent when no drag is active
+        assert!(editable.cancel_remote_drag().is_none());
     }
 }

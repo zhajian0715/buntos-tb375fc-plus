@@ -39,10 +39,11 @@ use smithay::{
             element::{
                 Element, Id, Kind, RenderElementStates, default_primary_scanout_output_compare,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                solid::SolidColorRenderElement,
                 surface::render_elements_from_surface_tree,
             },
             gles::GlesRenderer,
-            utils::with_renderer_surface_state,
+            utils::{CommitCounter, with_renderer_surface_state},
         },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
@@ -737,6 +738,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
             }
             // 쓰지 않을 때 끈 화면을 깨우는 입력은 앱에 보내지 않는다 (idle.rs). 그래도 사람이 한 일이다
             if state.idle_event(&event) {
+                state.shift_tap.cancel();
                 if matches!(event, InputEvent::TouchDown { .. }) {
                     state.cross_screen_preempt(crate::cross_screen::RevokeReason::TouchOverride);
                 }
@@ -777,6 +779,8 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
                 }
                 // 다른 가상 터미널로 가면 누르고 있던 키와 단추를 떼는 이벤트가 오지 않는다 (agent_guard.rs)
                 state.clear_touch_resampler();
+                state.cancel_zone_drag();
+                state.shift_tap.cancel();
                 state.agent_guard.human.release_all();
                 state.caps_key.forget();
                 if let Some(floor) = &mut state.backend.frame_floor {
@@ -1465,7 +1469,11 @@ impl BuntState {
             return;
         };
         let output = self.backend.outputs[&crtc].output.clone();
-        output.change_current_state(None, Some(rotation_transform(degrees)), None, None);
+        let transform = rotation_transform(degrees);
+        if output.current_transform() != transform {
+            self.cancel_zone_drag();
+            output.change_current_state(None, Some(transform), None, None);
+        }
         tracing::info!("output {name}: rotated {degrees} degrees");
         self.prefs.output_mut(name).rotation = (degrees != 0).then_some(degrees);
         self.prefs.save();
@@ -3304,8 +3312,68 @@ impl BuntState {
         // 미러 텍스처가 어떤 장면을 담는지 (잠금 확인이 복제본까지 세게 한다, session_lock.rs)
         let mirror_lock = self.session_lock.drawing_lock_screen(&output);
         elements.extend(lock_scene.into_iter().flatten());
-        // 최소화 효과 (minimize.rs): 창과 막대 위. 잠긴 동안에는 그리지 않는다
+        // Window placement and minimize feedback above windows, never on the lock screen.
         if !locked {
+            if let Some(preview) = self.zone_drag.preview()
+                && output_geo.contains(preview.origin)
+            {
+                let ids = &mut self.zone_render_ids;
+                let mut solid = |index: usize, area: Rectangle<i32, Logical>, [r, g, b, a]: [f32; 4]| {
+                    if area.size.is_empty() {
+                        return;
+                    }
+                    if ids.len() <= index {
+                        ids.resize_with(index + 1, Id::new);
+                    }
+                    let area = Rectangle::new(area.loc - output_geo.loc, area.size)
+                        .to_physical_precise_round(scale);
+                    let id = ids[index].clone();
+                    cursor_ids.push(id.clone());
+                    elements.push(OutputRenderElements::Solid(SolidColorRenderElement::new(
+                        id,
+                        area,
+                        CommitCounter::default(),
+                        [r * a, g * a, b * a, a],
+                        Kind::Unspecified,
+                    )));
+                };
+                if let Some(entry) = preview.entry {
+                    // Miniature layout icon, drawn without a new surface.
+                    let x = entry.loc.x + entry.size.w / 2;
+                    let y = entry.loc.y + entry.size.h / 2 - 7;
+                    for (index, left) in [x - 13, x + 2].into_iter().enumerate() {
+                        solid(
+                            index,
+                            Rectangle::new((left, y).into(), (11, 14).into()),
+                            [0.9, 0.95, 1.0, 0.95],
+                        );
+                    }
+                    solid(2, entry, [0.09, 0.15, 0.24, 0.94]);
+                }
+                if preview.open {
+                    // Render the expanded selected target above any neighbouring guides.
+                    let indices = preview.highlighted.into_iter().chain(
+                        (0..preview.zones.len()).filter(|&i| preview.highlighted != Some(i)),
+                    );
+                    for index in indices {
+                        let projected = &preview.zones[index];
+                        let (zone, kind, color) = match projected.target {
+                            None => (projected.guide, 0, [0.23, 0.23, 0.25, 0.38]),
+                            Some(target) if preview.highlighted == Some(index) => {
+                                (target, 1, [0.16, 0.52, 0.99, 0.58])
+                            }
+                            Some(_) => (projected.guide, 2, [0.14, 0.37, 0.67, 0.28]),
+                        };
+                        let inset = 2.min((zone.size.w.min(zone.size.h) - 1).max(0) / 2);
+                        let inner = Rectangle::new(
+                            (zone.loc.x + inset, zone.loc.y + inset).into(),
+                            (zone.size.w - inset * 2, zone.size.h - inset * 2).into(),
+                        );
+                        // Distinct IDs for visual states let the damage tracker notice just this change.
+                        solid(3 + index * 3 + kind, inner, color);
+                    }
+                }
+            }
             elements.extend(self.minimize_effects.elements(output_geo, scale));
         }
         let space_start = elements.len();
@@ -3391,7 +3459,9 @@ impl BuntState {
         }
         if self.cross_screen.has_active_video_tap() {
             let is_primary = self.space.outputs().next().is_none_or(|p| *p == output);
-            let blocked = self.idle.sleeping || self.session_lock.is_locked();
+            let blocked = self.idle.sleeping
+                || self.session_lock.is_locked()
+                || self.cross_screen.is_greeter();
             let (lw, lh) = self
                 .space
                 .output_geometry(&output)

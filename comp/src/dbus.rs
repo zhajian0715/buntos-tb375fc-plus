@@ -185,6 +185,7 @@ pub struct Snapshot {
     pub pointer_devices: Vec<PointerDevice>,
     pub focus: Option<Focus>,
     pub shortcuts: Vec<ShortcutInfo>,
+    pub tile_layouts: String,
     /// 먼저 최소화한 창이 앞
     pub minimized: Vec<MinimizedInfo>,
     /// 화면이 잠겼다 (session_lock.rs)
@@ -609,6 +610,11 @@ pub enum Request {
     },
     /// 한 묶음(빈 문자열이면 전부)의 단축키를 기본값으로 되돌린다
     ResetShortcuts(String),
+    TileLayouts {
+        layouts: bunt_layout::Layouts,
+        json: String,
+        reply: mpsc::Sender<std::io::Result<()>>,
+    },
     /// 최소화한 창(번호)을 제자리에 놓고 포커스를 준다
     RestoreMinimized(u32),
     /// 앞의 활성 창을 화면 왼쪽이나 오른쪽 절반에 맞춘다
@@ -2298,6 +2304,27 @@ impl Api {
             accelerator,
             enabled,
         })
+    }
+
+    fn get_tile_layouts(&self) -> String {
+        self.snapshot.lock().unwrap().tile_layouts.clone()
+    }
+
+    fn set_tile_layouts(&self, json: &str) -> fdo::Result<()> {
+        if json.len() > 32 * 1024 {
+            return Err(fdo::Error::InvalidArgs("window layouts are too large".into()));
+        }
+        let layouts: bunt_layout::Layouts = serde_json::from_str(json)
+            .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
+        layouts.validate().map_err(|err| fdo::Error::InvalidArgs(err.into()))?;
+        let json = serde_json::to_string(&layouts)
+            .map_err(|err| fdo::Error::Failed(err.to_string()))?;
+        let (reply, receiver) = mpsc::channel();
+        self.request(Request::TileLayouts { layouts, json, reply })?;
+        receiver
+            .recv_timeout(AGENT_REPLY)
+            .map_err(|_| fdo::Error::Failed("the compositor did not answer".into()))?
+            .map_err(|err| fdo::Error::Failed(err.to_string()))
     }
 
     /// 한 묶음(category)의 단축키를 기본값으로 되돌린다. 빈 문자열이면 전부

@@ -40,6 +40,50 @@ use crate::{
 /// 음량 키를 누르고 있을 때 가장 빠른 되풀이 (칸이 16개뿐이라 글자 키처럼 빠르면 건너뛴다)
 const VOLUME_REPEAT: Duration = Duration::from_millis(100);
 
+const SHIFT_TAP_US: u64 = 250_000;
+const KEY_HANGEUL: u32 = 122; // linux/input-event-codes.h
+
+fn shortcut_symbol(code: Keycode, resolved: Keysym, remote: bool) -> (Keysym, bool) {
+    // CrossScreen sends evdev KEY_HANGEUL independently of the tablet's XKB layout.
+    if remote && code.raw() == KEY_HANGEUL + EVDEV_OFFSET {
+        (Keysym::Hangul, true)
+    } else {
+        (resolved, false)
+    }
+}
+
+/// A physical Shift candidate, independent of the modifier state sent to the client.
+#[derive(Default)]
+pub(crate) struct ShiftTap(Option<(Keycode, u64)>);
+
+impl ShiftTap {
+    fn press(&mut self, code: Keycode, time: u64, repeated: bool, isolated: bool) {
+        if !isolated || !is_shift(code) {
+            self.cancel();
+        } else if !repeated {
+            self.0 = Some((code, time));
+        }
+    }
+
+    fn release(&mut self, code: Keycode, time: u64) -> bool {
+        if !self.0.is_some_and(|(shift, _)| shift == code) {
+            return false;
+        }
+        self.0
+            .take()
+            .and_then(|(_, start)| time.checked_sub(start))
+            .is_some_and(|held| held <= SHIFT_TAP_US)
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn is_shift(code: Keycode) -> bool {
+    matches!(code.raw().saturating_sub(EVDEV_OFFSET), 42 | 54)
+}
+
 /// 앱에 키를 옮겨 보낼 때 잠시 떼거나 누르는 수정 키
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Modifier {
@@ -123,6 +167,9 @@ impl BuntState {
                 let pressed = event.state() == ButtonState::Pressed;
                 let was_human = self.agent_guard.human.has_button(btn);
                 let held_by_remote = self.cross_screen.has_remote_button(btn);
+                if pressed {
+                    self.shift_tap.cancel();
+                }
                 self.agent_guard.human.button(btn, pressed, now);
                 self.pointer_device_used();
                 if crate::cross_screen::should_forward_union_transition(
@@ -134,12 +181,14 @@ impl BuntState {
                 }
             }
             InputEvent::PointerAxis { event } => {
+                self.shift_tap.cancel();
                 self.agent_guard.human.pointer(now);
                 self.pointer_device_used();
                 self.on_axis::<I>(event);
             }
             // 터치 화면. 입력 모드와 상관없이 늘 받는다 (touch.rs)
             InputEvent::TouchDown { event } => {
+                self.shift_tap.cancel();
                 self.cross_screen_preempt(crate::cross_screen::RevokeReason::TouchOverride);
                 self.agent_guard.human.touch_down(now);
                 if self.input_devices.touched() {
@@ -189,7 +238,7 @@ impl BuntState {
         // 앱에 옮겨 보내며 되풀이하던 단축키는 다른 키를 누르거나 떼면 멈춘다
         self.stop_key_repeat();
         let serial = SERIAL_COUNTER.next_serial();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
         let pressed = event.state() == KeyState::Pressed;
         // 사람이 앱에 글을 치는지 (agent_guard.rs의 R3): 포커스가 앱의 표면이고 단축키로 가로채지 않은 키다
         let to_app = self.keyboard_focus().is_some() && !self.focus_on_shell();
@@ -204,6 +253,19 @@ impl BuntState {
         );
         let was_human = self.agent_guard.human.has_key(code.raw());
         let held_by_remote = self.cross_screen.has_remote_key(code.raw());
+        if pressed {
+            // The backend count is per key across devices. A second physical keyboard
+            // pressing the same Shift is overlap, not an autorepeat from the first.
+            let isolated = is_shift(code)
+                && event.count() == 1
+                && !held_by_remote
+                && (was_human
+                    || (!self.agent_guard.human.has_any_key() && self.shift_tap_allowed()));
+            self.shift_tap.press(code, time, was_human, isolated);
+        } else if is_shift(code) && (held_by_remote || event.count() != 0) {
+            self.shift_tap.cancel();
+        }
+
         if !crate::cross_screen::should_forward_union_transition(
             pressed,
             was_human,
@@ -215,7 +277,10 @@ impl BuntState {
             return;
         }
         // Caps Lock 키는 짧게 누른 것인지 뗄 때에야 알므로 키보드 상태와 앱에 보내지 않고 따로 받는다
-        if self.caps_lock_key(code, pressed) {
+        if (is_shift(code) && self.handle_zone_shift(code.raw(), pressed))
+            || self.caps_lock_key(code, pressed)
+        {
+            self.shift_tap.cancel();
             self.agent_guard
                 .human
                 .key(code.raw(), pressed, false, std::time::Instant::now());
@@ -226,68 +291,12 @@ impl BuntState {
             code,
             event.state(),
             serial,
-            time,
-            |state, modifiers, handle| {
-                let code = handle.raw_code();
-                state.track_modifier_chord(
-                    pressed,
-                    handle.modified_sym().is_modifier_key(),
-                    modifiers,
-                );
-                if !pressed {
-                    // ⌘를 떼면 앱·윈도우 전환을 마친다
-                    if !modifiers.logo {
-                        state.finish_switching();
-                    }
-                    // 단축키로 가로챈 키는 뗄 때도 앱(과 입력기)에 보내지 않는다
-                    return match state
-                        .suppressed_keys
-                        .iter()
-                        .position(|key| *key == code.raw())
-                    {
-                        Some(index) => {
-                            state.suppressed_keys.swap_remove(index);
-                            FilterResult::Intercept(None)
-                        }
-                        None => FilterResult::Forward,
-                    };
-                }
-                // 스크린샷 영역을 고르는 동안에는 키를 앱에 보내지 않는다. Esc는 그만두고, 스페이스는 영역
-                // 고르기와 창 고르기를 바꾼다. ⇧⌘5의 선택 영역을 띄운 동안에는 도구 막대가 키를 받는다
-                if state
-                    .screenshot_area
-                    .as_ref()
-                    .is_some_and(AreaSelection::takes_keys)
-                {
-                    state.suppressed_keys.push(code.raw());
-                    let hit = match handle.modified_sym() {
-                        Keysym::Escape => Hit::Run(Builtin::CancelScreenshot),
-                        // macOS처럼 ⇧⌘4 뒤 스페이스는 창 하나를 찍는다
-                        Keysym::space => Hit::Run(Builtin::ScreenshotWindowMode),
-                        _ => Hit::Swallow,
-                    };
-                    return FilterResult::Intercept(Some((hit, code)));
-                }
-                // ⌘⇥ 앱 전환 창이 떠 있는 동안 ⌘와 함께 누른 Esc, Q, H, ←, →, `는 전환 창의 키다
-                if let Some(key) = state.switcher_key(modifiers, &handle) {
-                    state.suppressed_keys.push(code.raw());
-                    let hit = Hit::Run(Builtin::Switcher(key));
-                    return FilterResult::Intercept(Some((hit, code)));
-                }
-                // 잠긴 동안에는 몇 가지 단축키만 하고, 나머지 키는 옮기지 않고 잠금 화면에 그대로 보낸다
-                // (session_lock.rs)
-                match state
-                    .shortcut_for(modifiers, &handle)
-                    .filter(|hit| state.allowed_while_locked(hit))
-                {
-                    Some(hit) => {
-                        state.suppressed_keys.push(code.raw());
-                        FilterResult::Intercept(Some((hit, code)))
-                    }
-                    None => FilterResult::Forward,
-                }
-            },
+            (time / 1000) as u32,
+            |state, modifiers, handle| state.filter_key(pressed, false, modifiers, &handle),
         );
+        if pressed && hit.is_some() {
+            self.shift_tap.cancel();
+        }
         // 사람의 키다. 가로챈 키(단축키)는 앱에 친 글이 아니다
         self.agent_guard.human.key(
             code.raw(),
@@ -301,6 +310,88 @@ impl BuntState {
         // 수정 키만으로 된 단축키는 마지막으로 뗀 수정 키를 앱에 보낸 뒤에 한다
         if let Some(builtin) = self.chord_hit.take() {
             self.run(builtin);
+        }
+        // Run only after the regular modifier release has reached the client.
+        if !pressed && self.shift_tap.release(code, time) && self.shift_tap_allowed() {
+            self.run(Builtin::SwitchInputSource);
+        }
+    }
+
+    fn shift_tap_allowed(&self) -> bool {
+        !self.shortcuts_inhibited()
+            && self.allowed_while_locked(&Hit::Run(Builtin::SwitchInputSource))
+            && !self.agent_guard.human.has_any_button()
+            && !self.cross_screen.has_remote_holds()
+            && !self.touch.fingers_down()
+            && !self
+                .seat
+                .get_pointer()
+                .is_some_and(|pointer| pointer.is_grabbed())
+            && !self
+                .screenshot_area
+                .as_ref()
+                .is_some_and(AreaSelection::takes_keys)
+    }
+
+    fn filter_key(
+        &mut self,
+        pressed: bool,
+        remote: bool,
+        modifiers: &ModifiersState,
+        handle: &KeysymHandle<'_>,
+    ) -> FilterResult<Option<(Hit, Keycode)>> {
+        let code = handle.raw_code();
+        let (sym, remote_input_source) = shortcut_symbol(code, handle.modified_sym(), remote);
+        self.track_modifier_chord(pressed, sym.is_modifier_key(), modifiers);
+        if !pressed {
+            // ⌘를 떼면 앱·윈도우 전환을 마친다
+            if !modifiers.logo {
+                self.finish_switching();
+            }
+            // 단축키로 가로챈 키는 뗄 때도 앱(과 입력기)에 보내지 않는다
+            return match self
+                .suppressed_keys
+                .iter()
+                .position(|key| *key == code.raw())
+            {
+                Some(index) => {
+                    self.suppressed_keys.swap_remove(index);
+                    FilterResult::Intercept(None)
+                }
+                None => FilterResult::Forward,
+            };
+        }
+
+        // 스크린샷 영역을 고르는 동안에는 Esc와 스페이스만 영역 선택 도구가 받는다
+        if self
+            .screenshot_area
+            .as_ref()
+            .is_some_and(AreaSelection::takes_keys)
+        {
+            let hit = match sym {
+                Keysym::Escape => Hit::Run(Builtin::CancelScreenshot),
+                // macOS처럼 ⇧⌘4 뒤 스페이스는 창 하나를 찍는다
+                Keysym::space => Hit::Run(Builtin::ScreenshotWindowMode),
+                _ => Hit::Swallow,
+            };
+            self.suppressed_keys.push(code.raw());
+            return FilterResult::Intercept(Some((hit, code)));
+        }
+
+        if !remote_input_source && let Some(key) = self.switcher_key(modifiers, handle) {
+            self.suppressed_keys.push(code.raw());
+            return FilterResult::Intercept(Some((Hit::Run(Builtin::Switcher(key)), code)));
+        }
+        // 잠긴 동안에는 허용된 단축키만 하고, 나머지 키는 잠금 화면에 보낸다 (session_lock.rs)
+        match self
+            .shortcut_for(modifiers, handle, sym)
+            .filter(|hit| self.allowed_while_locked(hit))
+        {
+            Some(hit) => {
+                self.suppressed_keys.push(code.raw());
+                FilterResult::Intercept(Some((hit, code)))
+            }
+            None => FilterResult::Forward,
         }
     }
 
@@ -410,8 +501,8 @@ impl BuntState {
         &mut self,
         modifiers: &ModifiersState,
         handle: &KeysymHandle<'_>,
+        sym: Keysym,
     ) -> Option<Hit> {
-        let sym = handle.modified_sym();
         let first_vt = Keysym::XF86_Switch_VT_1.raw();
         if (first_vt..=Keysym::XF86_Switch_VT_12.raw()).contains(&sym.raw()) {
             return Some(Hit::Run(Builtin::SwitchVt(
@@ -508,8 +599,10 @@ impl BuntState {
     }
 
     fn run(&mut self, builtin: Builtin) {
-        // 잠긴 동안에는 입력 소스 전환, 가상 터미널 전환, 세션 끝내기만 한다 (session_lock.rs)
-        if self.session_lock.is_locked() && !session_lock::runs_while_locked(builtin) {
+        // 잠긴 동안과 로그인 화면(bunt-greeter)에서는 입력 소스 전환, 가상 터미널 전환, 세션 끝내기, 음량만 한다 (session_lock.rs)
+        if (self.session_lock.is_locked() || self.cross_screen.is_greeter())
+            && !session_lock::runs_while_locked(builtin)
+        {
             return;
         }
         match builtin {
@@ -526,6 +619,7 @@ impl BuntState {
             Builtin::HideApp => self.hide_active_app(),
             Builtin::HideOthers => self.hide_other_apps(),
             Builtin::ToggleFullscreen => self.toggle_fullscreen(),
+            Builtin::Tile(action) => self.apply_tile_action(action),
             Builtin::CloseWindow => {
                 let focus = self
                     .seat
@@ -702,7 +796,9 @@ impl BuntState {
             return;
         };
         self.stop_key_repeat();
-        if self.caps_lock_key(code, pressed) {
+        if (is_shift(code) && self.handle_zone_shift(code.raw(), pressed))
+            || self.caps_lock_key(code, pressed)
+        {
             return;
         }
         let serial = SERIAL_COUNTER.next_serial();
@@ -714,49 +810,7 @@ impl BuntState {
             key_state,
             serial,
             time,
-            |state, modifiers, handle| {
-                let code = handle.raw_code();
-                state.track_modifier_chord(
-                    pressed,
-                    handle.modified_sym().is_modifier_key(),
-                    modifiers,
-                );
-                if !pressed {
-                    if !modifiers.logo {
-                        state.finish_switching();
-                    }
-                    return match state.suppressed_keys.iter().position(|k| *k == code.raw()) {
-                        Some(idx) => {
-                            state.suppressed_keys.swap_remove(idx);
-                            FilterResult::Intercept(None)
-                        }
-                        None => FilterResult::Forward,
-                    };
-                }
-                if state.screenshot_area.as_ref().is_some_and(AreaSelection::takes_keys) {
-                    state.suppressed_keys.push(code.raw());
-                    let hit = match handle.modified_sym() {
-                        Keysym::Escape => Hit::Run(Builtin::CancelScreenshot),
-                        Keysym::space => Hit::Run(Builtin::ScreenshotWindowMode),
-                        _ => Hit::Swallow,
-                    };
-                    return FilterResult::Intercept(Some((hit, code)));
-                }
-                if let Some(key) = state.switcher_key(modifiers, &handle) {
-                    state.suppressed_keys.push(code.raw());
-                    return FilterResult::Intercept(Some((Hit::Run(Builtin::Switcher(key)), code)));
-                }
-                match state
-                    .shortcut_for(modifiers, &handle)
-                    .filter(|hit| state.allowed_while_locked(hit))
-                {
-                    Some(hit) => {
-                        state.suppressed_keys.push(code.raw());
-                        FilterResult::Intercept(Some((hit, code)))
-                    }
-                    None => FilterResult::Forward,
-                }
-            },
+            |state, modifiers, handle| state.filter_key(pressed, true, modifiers, &handle),
         );
         if let Some(Some((hit, code))) = hit {
             self.perform(hit, code);
@@ -873,6 +927,9 @@ impl BuntState {
         state: ButtonState,
         time: u32,
     ) -> Option<Serial> {
+        if state == ButtonState::Pressed {
+            self.shift_tap.cancel();
+        }
         let pointer = self.seat.get_pointer()?;
         if self.screenshot_button(button, state) {
             return None;
@@ -984,5 +1041,89 @@ impl BuntState {
         }
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::input::keyboard::xkb;
+
+    fn code(evdev: u32) -> Keycode {
+        Keycode::new(evdev + EVDEV_OFFSET)
+    }
+
+    #[test]
+    fn shift_tap_matches_either_side_once_within_250_ms() {
+        let mut tap = ShiftTap::default();
+        for (shift, other) in [(code(42), code(54)), (code(54), code(42))] {
+            tap.press(shift, 1_000, false, true);
+            assert!(!tap.release(other, 2_000));
+            assert!(tap.release(shift, 251_000));
+            assert!(!tap.release(shift, 251_001));
+
+            tap.press(shift, 1_000, false, true);
+            assert!(!tap.release(shift, 251_001));
+        }
+    }
+
+    #[test]
+    fn shift_tap_does_not_fire_after_chord_or_other_held_input() {
+        let mut tap = ShiftTap::default();
+        let shift = code(42);
+        for other in [code(30), code(54)] {
+            tap.press(shift, 1_000, false, true);
+            tap.press(other, 2_000, false, false);
+            assert!(!tap.release(other, 3_000));
+            assert!(!tap.release(shift, 4_000));
+        }
+
+        tap.press(shift, 5_000, false, false);
+        assert!(!tap.release(shift, 6_000));
+    }
+
+    #[test]
+    fn shift_tap_repeated_press_neither_extends_nor_restores_candidate() {
+        let mut tap = ShiftTap::default();
+        let shift = code(42);
+        tap.press(shift, 1_000, false, true);
+        tap.press(shift, 240_000, true, true);
+        assert!(!tap.release(shift, 260_000));
+
+        tap.press(shift, 300_000, false, true);
+        tap.cancel();
+        tap.press(shift, 320_000, true, true);
+        assert!(!tap.release(shift, 340_000));
+    }
+
+    #[test]
+    fn remote_hangeul_is_an_input_source_key_even_without_an_xkb_binding() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_string(
+            &ctx,
+            r#"xkb_keymap {
+                xkb_keycodes { minimum = 8; maximum = 255; <LFSH> = 50; };
+                xkb_types { include "complete" };
+                xkb_compat { include "complete" };
+                xkb_symbols { key <LFSH> { [ Shift_L ] }; };
+            };"#
+                .into(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("minimal XKB keymap");
+        let state = xkb::State::new(&map);
+
+        let hangul = code(122);
+        let unmapped = state.key_get_one_sym(hangul);
+        assert_eq!(unmapped, Keysym::NoSymbol);
+        assert_eq!(shortcut_symbol(hangul, unmapped, true), (Keysym::Hangul, true));
+        assert_eq!(shortcut_symbol(hangul, unmapped, false), (Keysym::NoSymbol, false));
+
+        let shift = code(42);
+        assert_eq!(
+            shortcut_symbol(shift, state.key_get_one_sym(shift), true),
+            (Keysym::Shift_L, false),
+        );
     }
 }

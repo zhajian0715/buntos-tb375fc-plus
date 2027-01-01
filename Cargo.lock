@@ -250,6 +250,7 @@ name = "bunt-comp"
 version = "0.1.0"
 dependencies = [
  "bunt-i18n",
+ "bunt-layout",
  "gbm",
  "libc",
  "png",
@@ -313,6 +314,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bunt-layout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bunt-packagekit"
 version = "0.1.0"
 dependencies = [
@@ -337,10 +346,12 @@ dependencies = [
  "bunt-access",
  "bunt-face-glyph",
  "bunt-i18n",
+ "bunt-layout",
  "bunt-packagekit",
  "bunt-sound",
  "gio-unix",
  "gtk4",
+ "serde_json",
 ]
 
 [[package]]
