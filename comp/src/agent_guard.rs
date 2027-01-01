@@ -107,6 +107,18 @@ impl HumanInput {
     }
 
     /// 세션을 잃으면(가상 터미널 전환) 누르고 있던 키와 단추를 떼는 이벤트가 오지 않는다
+    pub fn has_key(&self, code: u32) -> bool {
+        self.keys.contains(&code)
+    }
+
+    pub fn has_button(&self, button: u32) -> bool {
+        self.buttons.contains(&button)
+    }
+
+    pub fn has_any_button(&self) -> bool {
+        !self.buttons.is_empty()
+    }
+
     pub fn release_all(&mut self) {
         self.keys.clear();
         self.buttons.clear();

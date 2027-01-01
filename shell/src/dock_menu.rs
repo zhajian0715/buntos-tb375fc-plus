@@ -105,7 +105,7 @@ pub fn build(
                 action.connect_activate(move |_, _| match way {
                     NewWindow::DesktopAction => {
                         let context = gtk::gdk::Display::default()
-                            .map(|display| display.app_launch_context());
+                            .map(|display| crate::app_launch_context(&display));
                         info.launch_action("new-window", context.as_ref());
                     }
                     NewWindow::Launch => (requests.launch)(),

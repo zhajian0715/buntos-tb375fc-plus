@@ -12,6 +12,7 @@ mod background_effect;
 mod blur;
 mod caps_lock;
 mod clipboard;
+mod cross_screen;
 mod config;
 mod cursor;
 mod dbus;

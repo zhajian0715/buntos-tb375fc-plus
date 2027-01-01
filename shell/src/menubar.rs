@@ -26,6 +26,7 @@ use crate::{
     input_source::{self, InputSources},
     interface_settings, layer_window, menu_names, network, notification_center,
     notifications::Notifications,
+    osk::Osk,
     popups, power, recording, session, shell_settings, sound, status_items, stay_awake,
     toplevels::Toplevels,
 };
@@ -49,6 +50,7 @@ pub fn build(
     notifications: &Notifications,
     services: &Services,
     input_sources: &InputSources,
+    osk: Option<&Osk>,
 ) -> gtk::ApplicationWindow {
     add_actions(app, tr);
     let window = bar_window(
@@ -58,6 +60,7 @@ pub fn build(
         notifications,
         services,
         input_sources,
+        osk,
         None,
     );
     window.present();
@@ -73,6 +76,7 @@ fn bar_window(
     notifications: &Notifications,
     services: &Services,
     input_sources: &InputSources,
+    osk: Option<&Osk>,
     monitor: Option<&gtk::gdk::Monitor>,
 ) -> gtk::ApplicationWindow {
     let window = layer_window(app, "bunt-menubar");
@@ -104,7 +108,14 @@ fn bar_window(
     items.extend([
         stay_awake::extra(tr, &services.stay_awake).upcast(),
         control_center::focus_extra(tr).upcast(),
-        input_source::extra(tr, input_sources).upcast(),
+    ]);
+    if monitor.is_none()
+        && let Some(osk) = osk
+    {
+        items.push(osk.menubar_button(tr).upcast());
+    }
+    items.extend([
+        input_source::extra(tr, input_sources, osk).upcast(),
         bluetooth::extra(tr, &services.bluetooth).upcast(),
         sound::extra(tr, &services.sound).upcast(),
         power::extra(tr, &services.power).upcast(),
@@ -162,6 +173,7 @@ struct SecondaryBars {
     notifications: Notifications,
     services: Services,
     input_sources: InputSources,
+    osk: Option<Osk>,
     /// 커넥터 이름 → 그 화면의 막대
     bars: RefCell<HashMap<String, gtk::ApplicationWindow>>,
     primary: RefCell<Option<String>>,
@@ -176,6 +188,7 @@ pub fn follow_secondary_displays(
     notifications: &Notifications,
     services: &Services,
     input_sources: &InputSources,
+    osk: Option<&Osk>,
 ) {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
@@ -187,6 +200,7 @@ pub fn follow_secondary_displays(
         notifications: notifications.clone(),
         services: services.clone(),
         input_sources: input_sources.clone(),
+        osk: osk.cloned(),
         bars: RefCell::default(),
         primary: RefCell::default(),
         subscription: RefCell::default(),
@@ -309,6 +323,7 @@ impl SecondaryBars {
                 &self.notifications,
                 &self.services,
                 &self.input_sources,
+                self.osk.as_ref(),
                 Some(&monitor),
             );
             crate::follow_color_scheme(vec![window.clone()]);
@@ -726,7 +741,7 @@ pub fn open_settings(page: Option<&str>) {
             return;
         }
     };
-    let context = gtk::gdk::Display::default().map(|display| display.app_launch_context());
+    let context = gtk::gdk::Display::default().map(|display| crate::app_launch_context(&display));
     if let Err(err) = info.launch(&[], context.as_ref()) {
         eprintln!("bunt-shell: failed to start {command}: {err}");
     }

@@ -729,6 +729,9 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
             }
             // 쓰지 않을 때 끈 화면을 깨우는 입력은 앱에 보내지 않는다 (idle.rs). 그래도 사람이 한 일이다
             if state.idle_event(&event) {
+                if matches!(event, InputEvent::TouchDown { .. }) {
+                    state.cross_screen_preempt(crate::cross_screen::RevokeReason::TouchOverride);
+                }
                 state.idle_swallowed_human(&event);
                 return;
             }
@@ -3087,6 +3090,7 @@ impl BuntState {
         self.update_bars(None);
         self.update_minimize_effects();
         self.check_recording();
+        self.check_cross_screen_video_guard();
         let bar_places = match self.backend.outputs.get(&crtc) {
             Some(surface) => self.bar_places(&surface.output),
             None => Vec::new(),
@@ -3318,6 +3322,27 @@ impl BuntState {
         {
             let scene: Vec<&Elements> = elements.iter().collect();
             recording.capture(renderer, &scene);
+        }
+        if self.cross_screen.has_active_video_tap() {
+            let is_primary = self.space.outputs().next().is_none_or(|p| *p == output);
+            let blocked = self.idle.sleeping || self.session_lock.is_locked();
+            let (lw, lh) = self
+                .space
+                .output_geometry(&output)
+                .map(|g| (g.size.w.max(1), g.size.h.max(1)))
+                .unwrap_or((1472, 920));
+            let mono_ms = self.start_time.elapsed().as_millis() as u64;
+            let scene: Vec<&Elements> = elements.iter().collect();
+            self.cross_screen.capture_video_frame(
+                renderer,
+                &output,
+                &scene,
+                is_primary,
+                blocked,
+                lw,
+                lh,
+                mono_ms,
+            );
         }
         // 미러링 (mirror.rs): 이 화면을 복제하는 화면이 있으면 커서까지 넣은 같은 장면을 텍스처에 그린다. 화면
         // 기록과 같은 자리, 같은 방식이고 바뀐 곳만 다시 그린다. 복제본이 없으면 텍스처를 버린다
@@ -3879,6 +3904,7 @@ impl BuntState {
                 .recording
                 .as_ref()
                 .is_some_and(crate::recording::Recording::wants_frame)
+            || self.cross_screen.wants_video_frame()
     }
 }
 

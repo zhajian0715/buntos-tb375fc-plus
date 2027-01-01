@@ -8,7 +8,7 @@
 # 바뀐 곳(2026-12-11): buntos.profile=release를 넣었다. 커널 꾸러미가 켜진 명령줄로 이 기기의 프로필을 안다(설계안 7.2a절).
 # 루트를 못 붙여 initramfs에 머물면 복구 메뉴가 뜬다. USB 직렬 셸(ttyGS0)은 메뉴의 "터미널"을 골랐을 때만 열린다
 # (바뀐 곳(2026-12-09): 예전에는 initramfs가 늘 열었다).
-console=tty0 log_buf_len=1M
+console=tty0 log_buf_len=1M swiotlb=131072
 root=PARTLABEL=buntos rootflags=subvol=buntos-full rootfstype=btrfs rw
 systemd.firstboot=no drm_client_lib.active=
 buntos.profile=release buntos.wait=10

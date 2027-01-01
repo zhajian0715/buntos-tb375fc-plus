@@ -611,6 +611,8 @@ pub enum Request {
     ResetShortcuts(String),
     /// 최소화한 창(번호)을 제자리에 놓고 포커스를 준다
     RestoreMinimized(u32),
+    /// 앞의 활성 창을 화면 왼쪽이나 오른쪽 절반에 맞춘다
+    TileActiveWindow(crate::state::TileSide),
     /// 앱 전환 창에서 포인터로 가리킨 앱. `activate`면 그 앱으로 바꾼다
     SelectSwitcher {
         index: u32,
@@ -2065,6 +2067,21 @@ impl Api {
         let shell_pid = self.snapshot.lock().unwrap().shell_pid;
         check_shell(connection, &header, shell_pid).await?;
         self.request(Request::RestoreMinimized(id))
+    }
+
+    /// 앞의 활성 창을 화면의 왼쪽("left") 또는 오른쪽("right") 절반에 맞춘다. 셸만 부른다
+    async fn tile_active_window(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+        side: &str,
+    ) -> fdo::Result<()> {
+        let shell_pid = self.snapshot.lock().unwrap().shell_pid;
+        check_shell(connection, &header, shell_pid).await?;
+        let side = crate::state::TileSide::parse(side).ok_or_else(|| {
+            fdo::Error::InvalidArgs(format!("side must be left or right (got {side})"))
+        })?;
+        self.request(Request::TileActiveWindow(side))
     }
 
     /// 셸이 시스템 설정의 "최소화된 윈도우 애니메이션"(org.buntos.shell의 minimize-effect)을 알린다.

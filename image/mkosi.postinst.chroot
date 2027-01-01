@@ -76,3 +76,6 @@ if [[ -x /usr/bin/bunt-greeter ]]; then
 else
 	systemctl disable greetd.service
 fi
+
+# User services and desktop clients need the packaged public files even with umask 077.
+bash /usr/libexec/buntos/session-file-modes

@@ -51,9 +51,15 @@ fn watch_links(model: &gio::MenuModel, index: i32, popover: &glib::WeakRef<gtk::
 
 /// 메뉴 막대(GtkPopoverMenuBar)의 메뉴마다 follow를 단다. 메뉴 막대는 모델을 바꿀 때마다 메뉴를 새로
 /// 만들므로 모델을 바꾼 뒤에 부른다. 막대의 위 항목(앱 이름, 파일 등)은 보통 레이블이라 이름이 있다
-pub fn follow_bar(bar: &gtk::PopoverMenuBar) {
+pub fn follow_bar(bar: &gtk::PopoverMenuBar, watched: &mut Vec<glib::WeakRef<gtk::PopoverMenu>>) {
+    watched.retain(|p| p.upgrade().is_some());
     for_each_descendant(bar.upcast_ref(), &mut |widget| {
-        if let Some(popover) = widget.downcast_ref::<gtk::PopoverMenu>() {
+        if let Some(popover) = widget.downcast_ref::<gtk::PopoverMenu>()
+            && !watched
+                .iter()
+                .any(|p| p.upgrade().as_ref() == Some(popover))
+        {
+            watched.push(popover.downgrade());
             follow(popover);
         }
     });
@@ -186,5 +192,17 @@ mod tests {
         popover.popdown();
         popover.unparent();
         window.destroy();
+        crate::appmenu::check_menu_changes();
+        if std::env::var_os("BUNT_SHELL_LOCAL_CACHE").is_some() {
+            let context = crate::app_launch_context(&gtk::gdk::Display::default().unwrap());
+            for entry in context.environment() {
+                assert!(!entry.to_string_lossy().starts_with("GSK_CACHE_TIMEOUT="));
+                assert!(
+                    !entry
+                        .to_string_lossy()
+                        .starts_with("BUNT_SHELL_LOCAL_CACHE=")
+                );
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ const FCITX: &str = "org.fcitx.Fcitx5";
 const CONTROLLER_PATH: &str = "/controller";
 const CONTROLLER: &str = "org.fcitx.Fcitx.Controller1";
 /// 단축키로 바꾼 입력 소스를 따라가는 간격
-const POLL_INTERVAL: Duration = Duration::from_millis(400);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// fcitx5가 입력 소스 목록을 저장하는 파일 (사용자 설정 디렉터리 아래)
 const PROFILE: &str = "fcitx5/profile";
 
@@ -284,7 +284,11 @@ fn display_name(tr: &Translations, source: &Source) -> String {
     }
 }
 
-pub fn extra(tr: &Rc<Translations>, sources: &InputSources) -> gtk::MenuButton {
+pub fn extra(
+    tr: &Rc<Translations>,
+    sources: &InputSources,
+    osk: Option<&crate::osk::Osk>,
+) -> gtk::MenuButton {
     // 테두리를 그리는 글자다. 단추가 터치 모드에서 44px로 높아져도 글자 높이 그대로 가운데에 둔다
     let label = gtk::Label::builder()
         .css_classes(["input-badge"])
@@ -304,6 +308,7 @@ pub fn extra(tr: &Rc<Translations>, sources: &InputSources) -> gtk::MenuButton {
 
     let tr = tr.clone();
     let sources = sources.clone();
+    let osk = osk.cloned();
     menu.on_show(move |menu| {
         let current = sources.current();
         for source in sources.sources() {
@@ -318,6 +323,15 @@ pub fn extra(tr: &Rc<Translations>, sources: &InputSources) -> gtk::MenuButton {
             );
         }
         menu.separator();
+        if let Some(osk) = &osk {
+            let label = tr.get(if osk.is_up() {
+                "osk-toggle-hide"
+            } else {
+                "osk-toggle-show"
+            });
+            let toggled = osk.clone();
+            menu.action(&label, move || toggled.toggle());
+        }
         // 한/영 키는 한국어 입력 소스가 있을 때만 적는다: 중국어나 영어만 쓰는 사람의 키보드에는 그 키가 없다
         let hangul = sources.sources().iter().any(|source| source.id == "hangul");
         menu.text(&tr.get(if hangul {

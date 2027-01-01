@@ -9,18 +9,18 @@
  * 앱마다 읽으므로 디자인 토큰(tokens.css)의 변수를 쓰지 않고 값을 직접 쓴다. 규칙은 디자인 스펙 9장.
  */
 
-/* 닫기, 최소화, 확대 차례로 14px 원을 8px 띄운다. 창 왼쪽 끝에서 16px쯤 안쪽에 둔다(제목 막대의 안쪽
-   여백 6px에 10px를 더한다) */
+/* 닫기, 최소화, 확대 차례로 14px 원을 12px(투명 여백 4px×2 + 간격 4px) 띄운다. 단추의 투명 안쪽 여백(위아래 8px, 좌우 4px)으로
+   터치 누를 영역을 22×30px로 넓히고, 위아래 음수 바깥 여백(-8px)으로 제목 막대 높이는 그대로 지킨다 */
 windowcontrols {
-  border-spacing: 8px;
+  border-spacing: 4px;
 }
 
 windowcontrols.start {
-  margin-left: 10px;
+  margin-left: 6px;
 }
 
 windowcontrols.end {
-  margin-right: 10px;
+  margin-right: 6px;
 }
 
 windowcontrols > button,
@@ -28,8 +28,8 @@ windowcontrols > button:hover,
 windowcontrols > button:active {
   min-width: 14px;
   min-height: 14px;
-  margin: 0;
-  padding: 0;
+  margin: -8px 0;
+  padding: 8px 4px;
   border: none;
   border-radius: 100%;
   background: none;

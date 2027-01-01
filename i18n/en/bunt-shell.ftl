@@ -25,6 +25,8 @@ app-menu-new-window = New Window
 app-menu-close = Close
 app-menu-window = Window
 app-menu-zoom = Zoom
+app-menu-tile-left = Move Window to Left Side of Screen
+app-menu-tile-right = Move Window to Right Side of Screen
 app-menu-fullscreen-enter = Enter Full Screen
 app-menu-fullscreen-leave = Exit Full Screen
 app-menu-help = Help
@@ -145,6 +147,8 @@ input-source-shortcut = Switch with Ctrl+Space or the Han/Eng key
 # Without a Korean input source (2-Set Korean): the Han/Eng key is left out
 input-source-shortcut-plain = Switch with Ctrl+Space
 input-source-settings = Keyboard Settings…
+osk-toggle-show = Show On-Screen Keyboard
+osk-toggle-hide = Hide On-Screen Keyboard
 
 ## Control Center
 
@@ -156,6 +160,10 @@ cc-unavailable = Unavailable
 cc-focus = Do Not Disturb
 cc-dark-mode = Dark Mode
 cc-auto-brightness = Automatic Brightness
+cc-screen-rotation = Screen Orientation
+cc-landscape = Landscape
+cc-portrait = Portrait
+cc-keyboard = On-Screen Keyboard
 cc-low-power = Low Power Mode
 cc-stay-awake = Stay Awake
 cc-display = Display

@@ -254,6 +254,7 @@ dependencies = [
  "libc",
  "png",
  "serde",
+ "serde_json",
  "smithay",
  "toml",
  "tracing",

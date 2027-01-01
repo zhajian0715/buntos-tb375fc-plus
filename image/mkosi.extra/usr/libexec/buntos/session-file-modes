@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Staging on a Mac with umask 077 may hide public desktop files from non-root sessions.
+# Only adjust named, packaged assets; never recurse through /etc or user directories.
+set -eu
+prefix=${1:-}
+mode() {
+    local bits=$1 file
+    shift
+    for file; do
+        file="$prefix$file"
+        if [[ ! -L "$file" && -e "$file" && $(stat -c %u "$file") == "$EUID" ]]; then
+            chmod "$bits" -- "$file"
+        fi
+    done
+}
+mode 0755 /usr/libexec/buntos/{session-file-modes,user-dirs,auto-brightness} \
+    /usr/share/alsa/ucm2/conf.d/TB375FC /usr/share/fcitx5/themes/buntos{,-dark} \
+    /etc/xdg/fcitx5{,/conf} /usr/local/share/applications /usr/share/buntos
+mode 0644 /usr/share/alsa/ucm2/conf.d/TB375FC/{HiFi,TB375FC}.conf \
+    /usr/share/wireplumber/wireplumber.conf.d/50-buntos-tb375fc-volume.conf \
+    /usr/share/libinput/50-buntos-tb375fc.quirks /usr/lib/systemd/user/buntos-auto-brightness.service \
+    /usr/share/fcitx5/themes/buntos{,-dark}/{theme.conf,highlight.png,next.png,prev.png,panel.png} \
+    /etc/xdg/fcitx5/{profile,config,conf/classicui.conf,conf/notifications.conf} \
+    /usr/share/xdg-desktop-portal/buntos-portals.conf /usr/share/applications/mimeapps.list \
+    /usr/local/share/applications/{fcitx5-configtool,foot-server,footclient,org.gnome.Software}.desktop \
+    /usr/lib/environment.d/70-buntos-games.conf /usr/share/buntos/{flathub.flatpakrepo,base-packages} \
+    /usr/share/keyrings/buntos-archive-keyring.pgp /etc/apt/sources.list.d/buntos.sources \
+    /etc/apt/preferences.d/{70-buntos-tb375fc,buntos.pref} /etc/apt/apt.conf.d/70-buntos-guard

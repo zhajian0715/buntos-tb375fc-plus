@@ -213,15 +213,20 @@ pub fn build(
             let (shown, setter, texts) = (show.clone(), services.clone(), tr.clone());
             button.connect_clicked(move |button| {
                 let on = button.is_active();
-                shown(
-                    button,
-                    &State {
-                        on,
-                        status: switch_text(&texts, on),
-                        ..read(&setter, &texts)
-                    },
-                );
                 set(&setter, on);
+                let after = read(&setter, &texts);
+                if after.on == on || !after.usable {
+                    shown(button, &after);
+                } else {
+                    shown(
+                        button,
+                        &State {
+                            on,
+                            status: switch_text(&texts, on),
+                            ..after
+                        },
+                    );
+                }
             });
             let (weak, services, tr) = (button.downgrade(), services.clone(), tr.clone());
             Tile {

@@ -1264,7 +1264,7 @@ impl BuntState {
     ) -> Option<EdgeSwipe> {
         let output = self.space.outputs().next()?;
         let screen = self.space.output_geometry(output)?;
-        let keyboard = self.keyboard_top(output).is_some();
+        let keyboard = self.keyboard_active_or_cooling(output);
         EdgeSwipe::begin(slot, pos, time, screen, |bar| {
             self.bar_hidden(bar) && !(keyboard && bar == Bar::Dock)
         })
@@ -1289,10 +1289,13 @@ impl BuntState {
         else {
             return true;
         };
+        let start_loc = start_data.location;
         let grab = TouchMoveSurfaceGrab {
             start_data,
             window,
             initial_window_location,
+            moved: false,
+            last_location: start_loc,
         };
         touch.set_grab(self, grab, serial);
         true

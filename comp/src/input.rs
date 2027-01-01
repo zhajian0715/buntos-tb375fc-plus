@@ -119,13 +119,19 @@ impl BuntState {
                 self.pointer_moved(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
-                self.agent_guard.human.button(
-                    event.button_code(),
-                    event.state() == ButtonState::Pressed,
-                    now,
-                );
+                let btn = event.button_code();
+                let pressed = event.state() == ButtonState::Pressed;
+                let was_human = self.agent_guard.human.has_button(btn);
+                let held_by_remote = self.cross_screen.has_remote_button(btn);
+                self.agent_guard.human.button(btn, pressed, now);
                 self.pointer_device_used();
-                self.on_button::<I>(event);
+                if crate::cross_screen::should_forward_union_transition(
+                    pressed,
+                    was_human,
+                    held_by_remote,
+                ) {
+                    self.on_button::<I>(event);
+                }
             }
             InputEvent::PointerAxis { event } => {
                 self.agent_guard.human.pointer(now);
@@ -134,6 +140,7 @@ impl BuntState {
             }
             // 터치 화면. 입력 모드와 상관없이 늘 받는다 (touch.rs)
             InputEvent::TouchDown { event } => {
+                self.cross_screen_preempt(crate::cross_screen::RevokeReason::TouchOverride);
                 self.agent_guard.human.touch_down(now);
                 if self.input_devices.touched() {
                     self.queue_redraw_all();
@@ -195,6 +202,18 @@ impl BuntState {
                 code.raw().saturating_sub(EVDEV_OFFSET),
             ) + EVDEV_OFFSET,
         );
+        let was_human = self.agent_guard.human.has_key(code.raw());
+        let held_by_remote = self.cross_screen.has_remote_key(code.raw());
+        if !crate::cross_screen::should_forward_union_transition(
+            pressed,
+            was_human,
+            held_by_remote,
+        ) {
+            self.agent_guard
+                .human
+                .key(code.raw(), pressed, false, std::time::Instant::now());
+            return;
+        }
         // Caps Lock 키는 짧게 누른 것인지 뗄 때에야 알므로 키보드 상태와 앱에 보내지 않고 따로 받는다
         if self.caps_lock_key(code, pressed) {
             self.agent_guard
@@ -413,6 +432,12 @@ impl BuntState {
         if let Some(key) = VolumeKey::of(sym) {
             return Some(Hit::Run(Builtin::Volume(key)));
         }
+        if sym == Keysym::XF86_SelectiveScreenshot {
+            return Some(Hit::Run(Builtin::Screenshot {
+                area: true,
+                clipboard: true,
+            }));
+        }
         // 배열과 Shift에 상관없이 그 키의 첫 단계 라틴 기호로 맞춘다 (⇧⌘3은 #이 아니라 3)
         let key = shortcuts::normalize(handle.raw_latin_sym_or_raw_current_sym().unwrap_or(sym));
         if key.is_modifier_key() {
@@ -521,6 +546,15 @@ impl BuntState {
             Builtin::ScreenshotToolbar => self
                 .dbus
                 .send(Command::ShortcutActivated("screenshot.toolbar")),
+            Builtin::ScreenshotPin => self
+                .dbus
+                .send(Command::ShortcutActivated("screenshot.pin")),
+            Builtin::ScreenshotAnnotate => self
+                .dbus
+                .send(Command::ShortcutActivated("screenshot.annotate")),
+            Builtin::ClipboardHistory => self
+                .dbus
+                .send(Command::ShortcutActivated("screenshot.history")),
             Builtin::CancelScreenshot => self.cancel_screenshot(),
             Builtin::ScreenshotWindowMode => self.toggle_screenshot_window(),
             Builtin::Switcher(key) => self.switcher_key_pressed(key),
@@ -661,6 +695,77 @@ impl BuntState {
         }
     }
 
+    /// Injects a remote XKB keycode (already offset once by EVDEV_OFFSET = 8) through the desktop shortcut,
+    /// CapsLock IME switch, and Fcitx5 input-method pipeline without recording physical `agent_guard.human` holds.
+    pub(crate) fn inject_remote_xkb_key(&mut self, code: Keycode, pressed: bool, time: u32) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        self.stop_key_repeat();
+        if self.caps_lock_key(code, pressed) {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.agent_guard.note_agent_serial(serial);
+        let key_state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let hit = keyboard.input::<Option<(Hit, Keycode)>, _>(
+            self,
+            code,
+            key_state,
+            serial,
+            time,
+            |state, modifiers, handle| {
+                let code = handle.raw_code();
+                state.track_modifier_chord(
+                    pressed,
+                    handle.modified_sym().is_modifier_key(),
+                    modifiers,
+                );
+                if !pressed {
+                    if !modifiers.logo {
+                        state.finish_switching();
+                    }
+                    return match state.suppressed_keys.iter().position(|k| *k == code.raw()) {
+                        Some(idx) => {
+                            state.suppressed_keys.swap_remove(idx);
+                            FilterResult::Intercept(None)
+                        }
+                        None => FilterResult::Forward,
+                    };
+                }
+                if state.screenshot_area.as_ref().is_some_and(AreaSelection::takes_keys) {
+                    state.suppressed_keys.push(code.raw());
+                    let hit = match handle.modified_sym() {
+                        Keysym::Escape => Hit::Run(Builtin::CancelScreenshot),
+                        Keysym::space => Hit::Run(Builtin::ScreenshotWindowMode),
+                        _ => Hit::Swallow,
+                    };
+                    return FilterResult::Intercept(Some((hit, code)));
+                }
+                if let Some(key) = state.switcher_key(modifiers, &handle) {
+                    state.suppressed_keys.push(code.raw());
+                    return FilterResult::Intercept(Some((Hit::Run(Builtin::Switcher(key)), code)));
+                }
+                match state
+                    .shortcut_for(modifiers, &handle)
+                    .filter(|hit| state.allowed_while_locked(hit))
+                {
+                    Some(hit) => {
+                        state.suppressed_keys.push(code.raw());
+                        FilterResult::Intercept(Some((hit, code)))
+                    }
+                    None => FilterResult::Forward,
+                }
+            },
+        );
+        if let Some(Some((hit, code))) = hit {
+            self.perform(hit, code);
+        }
+        if let Some(builtin) = self.chord_hit.take() {
+            self.run(builtin);
+        }
+    }
+
     pub fn stop_key_repeat(&mut self) {
         if let Some(token) = self.key_repeat.take() {
             self.loop_handle.remove(token);
@@ -668,7 +773,7 @@ impl BuntState {
     }
 
     /// 상대 움직임으로 포인터가 갈 자리: 화면이 맞닿은 변으로만 다른 화면에 넘어간다 (layout::clamp_motion)
-    fn clamp_to_outputs(
+    pub(crate) fn clamp_to_outputs(
         &self,
         from: Point<f64, Logical>,
         to: Point<f64, Logical>,

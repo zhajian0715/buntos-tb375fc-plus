@@ -281,6 +281,7 @@ impl BuntState {
     /// 잠자기 직전 (logind PrepareForSleep): 잠그고, 잠금 화면을 모든 화면에 낸 뒤 잠자기를 늦추던 logind 잠금을
     /// 놓는다. 깨어난 화면에 잠그기 전의 앱이 보이지 않고, 깨면 잠금 화면이 곧바로 보인다
     pub fn lock_before_sleep(&mut self) {
+        self.cross_screen_preempt(crate::cross_screen::RevokeReason::Sleep);
         // 시스템 설정에서 「잠그지 않음」을 고르면 잠들 때도 잠그지 않는다 (macOS의 「잠자기 후 암호 요구: 안 함」)
         if crate::idle::lock_delay(self.prefs.lock_after_blank_secs)
             == crate::idle::LockDelay::Never
@@ -315,6 +316,7 @@ impl BuntState {
     /// 컴포지터 쪽 잠금: 하던 일(앱 전환, 스크린샷 영역, 메뉴, 창 끌기)을 그만두고 키보드와 포인터를 앱에서 뗀다.
     /// 이 순간부터 앱 창과 셸을 그리지 않는다
     fn enter_locked(&mut self) {
+        self.cross_screen_preempt(crate::cross_screen::RevokeReason::ScreenLocked);
         self.finish_switching();
         self.cancel_screenshot();
         self.screenshot_capture = None;
@@ -839,6 +841,9 @@ mod tests {
                 area: false,
                 clipboard: false,
             },
+            Builtin::ScreenshotPin,
+            Builtin::ScreenshotAnnotate,
+            Builtin::ClipboardHistory,
         ] {
             assert!(!runs_while_locked(builtin), "{builtin:?}");
         }

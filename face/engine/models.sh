@@ -21,7 +21,7 @@ fetch() {
 	if [[ -f "$dir/$name" ]] && echo "$sum  $dir/$name" | sha256sum --check --status; then
 		return
 	fi
-	curl -fsSL --retry 3 -o "$dir/$name.part" "$url"
+	curl -fsSL --retry 8 --retry-all-errors -C - -o "$dir/$name.part" "$url"
 	if ! echo "$sum  $dir/$name.part" | sha256sum --check --status; then
 		echo "$name: 받은 파일의 sha256이 맞지 않는다 ($url)" >&2
 		rm -f "$dir/$name.part"

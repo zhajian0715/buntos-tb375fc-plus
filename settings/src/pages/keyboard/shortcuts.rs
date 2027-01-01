@@ -1205,7 +1205,7 @@ mod tests {
     use super::*;
 
     /// 컴포지터가 처음 내놓는 단축키 (분류마다 보이는 순서)
-    const KNOWN: [&str; 60] = [
+    const KNOWN: [&str; 63] = [
         "launcher.show",
         "launcher.dock-autohide",
         "windows.next-app",
@@ -1226,6 +1226,9 @@ mod tests {
         "screenshot.area",
         "screenshot.area-clipboard",
         "screenshot.toolbar",
+        "screenshot.pin",
+        "screenshot.annotate",
+        "screenshot.history",
         "text.line-start",
         "text.line-end",
         "text.document-start",

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Automatic USB-NCM internet fallback supervisor for TB375FC buntOS.
+# Whenever wlan0 has NO default route and the host Mac's USB SOCKS5 gateway (172.16.42.2:10842) is reachable,
+# brings up an isolated verge-mihomo TUN (tb-usb-tun) excluding 172.16.42.0/24 and Tailscale 100.64.0.0/10.
+# As soon as wlan0 acquires a native Wi-Fi default route, cleanly stops tb-usb-tun so native Wi-Fi takes over.
+
+set -euo pipefail
+
+RUN_DIR="/run/tb-usb-net"
+CFG_FILE="${RUN_DIR}/config.yaml"
+MAC_IP="${MAC_USB_IP:-172.16.42.2}"
+MAC_PORT="${MAC_USB_SOCKS_PORT:-10842}"
+MIHOMO_BIN="/usr/bin/verge-mihomo"
+
+if [ ! -x "$MIHOMO_BIN" ]; then
+  echo "tb-usb-net-fallback: ${MIHOMO_BIN} not found" >&2
+  exit 1
+fi
+
+mkdir -p "$RUN_DIR"
+for asset in Country.mmdb ASN.mmdb geoip.dat geosite.dat; do
+  if [ -f "/usr/lib/Clash Verge/resources/${asset}" ] && [ ! -e "${RUN_DIR}/${asset}" ]; then
+    ln -sf "/usr/lib/Clash Verge/resources/${asset}" "${RUN_DIR}/${asset}"
+  fi
+done
+cat > "$CFG_FILE" <<EOF
+mode: rule
+log-level: warning
+ipv6: false
+allow-lan: false
+bind-address: 127.0.0.1
+mixed-port: 17899
+external-controller: ""
+interface-name: usb0
+
+dns:
+  enable: true
+  ipv6: false
+  listen: 127.0.0.1:10533
+  enhanced-mode: redir-host
+  respect-rules: true
+  proxy-server-nameserver:
+    - 223.5.5.5
+  nameserver:
+    - tcp://223.5.5.5#mac-usb
+    - tcp://119.29.29.29#mac-usb
+
+tun:
+  enable: true
+  stack: system
+  device: tb-usb-tun
+  inet4-address:
+    - 198.18.0.1/30
+  auto-route: false
+  auto-detect-interface: false
+  strict-route: false
+  dns-hijack:
+    - any:53
+
+proxies:
+  - name: mac-usb
+    type: socks5
+    server: ${MAC_IP}
+    port: ${MAC_PORT}
+    udp: true
+
+rules:
+  - IP-CIDR,172.16.42.0/24,DIRECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - MATCH,mac-usb
+EOF
+
+child_pid=""
+
+stop_tunnel() {
+  ip -4 route del 100.64.0.0/10 dev tb-usb-tun 2>/dev/null || true
+  ip -4 route del default dev tb-usb-tun metric 900 2>/dev/null || true
+  if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
+    echo "tb-usb-net-fallback: stopping tb-usb-tun (PID ${child_pid})"
+    kill -TERM "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+  fi
+  child_pid=""
+  if wifi_has_default_route; then
+    systemctl start tailscaled.service 2>/dev/null || true
+  fi
+}
+
+trap 'stop_tunnel; systemctl start tailscaled.service 2>/dev/null || true; exit 0' INT TERM EXIT
+
+wifi_has_default_route() {
+  ip -4 route show default dev wlan0 2>/dev/null | grep -q .
+}
+
+mac_socks_reachable() {
+  ip -4 addr show dev usb0 2>/dev/null | grep -q "172\.16\.42\." || return 1
+  python3 - "$MAC_IP" "$MAC_PORT" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.8)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    s.sendall(b"\x05\x01\x00")
+    ok = s.recv(2) == b"\x05\x00"
+except Exception:
+    ok = False
+finally:
+    s.close()
+raise SystemExit(0 if ok else 1)
+PY
+}
+
+while true; do
+  if wifi_has_default_route; then
+    if [ -n "$child_pid" ]; then
+      echo "tb-usb-net-fallback: wlan0 acquired native default route; yielding to Wi-Fi"
+      stop_tunnel
+    fi
+  else
+    if [ -n "$child_pid" ] && ! kill -0 "$child_pid" 2>/dev/null; then
+      child_pid=""
+    fi
+    if [ -z "$child_pid" ]; then
+      if mac_socks_reachable; then
+        if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
+          printf 'nameserver 223.5.5.5\n' >> /etc/resolv.conf || true
+        fi
+        echo "tb-usb-net-fallback: wlan0 offline & host Mac USB gateway reachable -> starting tb-usb-tun"
+        # Pause local tailscaled while wlan0 is offline so 100.64.0.0/10 routes cleanly via the host Mac's native Tailscale utun
+        systemctl stop tailscaled.service 2>/dev/null || true
+        "$MIHOMO_BIN" -d "$RUN_DIR" -f "$CFG_FILE" &
+        child_pid="$!"
+        for _ in $(seq 1 25); do
+          if ip link show dev tb-usb-tun >/dev/null 2>&1; then
+            ip link set dev tb-usb-tun up 2>/dev/null || true
+            ip -4 route replace default dev tb-usb-tun metric 900
+            ip -4 route replace 100.64.0.0/10 dev tb-usb-tun
+            break
+          fi
+          sleep 0.2
+        done
+      fi
+    elif ! mac_socks_reachable; then
+      echo "tb-usb-net-fallback: host Mac USB gateway unreachable -> tearing down tb-usb-tun"
+      stop_tunnel
+    fi
+  fi
+  sleep 4
+done

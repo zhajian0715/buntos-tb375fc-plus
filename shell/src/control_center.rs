@@ -21,6 +21,7 @@ use crate::{
     interface_settings,
     network::Network,
     power::Power,
+    rotation::Rotation,
     sound::Sound,
     stay_awake::StayAwake,
 };
@@ -38,6 +39,7 @@ pub struct Services {
     pub power: Power,
     pub sound: Sound,
     pub stay_awake: StayAwake,
+    pub rotation: Rotation,
 }
 
 pub fn notification_settings() -> Option<gio::Settings> {

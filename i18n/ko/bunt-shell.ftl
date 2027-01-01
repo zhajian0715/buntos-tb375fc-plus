@@ -25,6 +25,8 @@ app-menu-new-window = 새 창
 app-menu-close = 닫기
 app-menu-window = 창
 app-menu-zoom = 확대/축소
+app-menu-tile-left = 화면 왼쪽으로 윈도우 이동
+app-menu-tile-right = 화면 오른쪽으로 윈도우 이동
 app-menu-fullscreen-enter = 전체 화면 시작
 app-menu-fullscreen-leave = 전체 화면 종료
 app-menu-help = 도움말
@@ -145,6 +147,8 @@ input-source-shortcut = Ctrl+Space 또는 한/영 키로 전환
 # 한국어 입력 소스(두벌식)가 없을 때. 한/영 키를 적지 않는다
 input-source-shortcut-plain = Ctrl+Space로 전환
 input-source-settings = 키보드 설정…
+osk-toggle-show = 화면 키보드 보기
+osk-toggle-hide = 화면 키보드 가리기
 
 ## 제어 센터
 
@@ -156,6 +160,10 @@ cc-unavailable = 사용할 수 없음
 cc-focus = 방해 금지
 cc-dark-mode = 다크 모드
 cc-auto-brightness = 자동 밝기
+cc-screen-rotation = 화면 방향
+cc-landscape = 가로
+cc-portrait = 세로
+cc-keyboard = 화면 키보드
 cc-low-power = 저전력 모드
 cc-stay-awake = 깨어 있기
 cc-display = 디스플레이

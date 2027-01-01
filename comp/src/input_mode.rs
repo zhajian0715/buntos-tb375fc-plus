@@ -215,6 +215,7 @@ pub struct InputDevices<D = InputDevice> {
     queued: bool,
     /// 포인터 장치를 실제로 쓴 뒤 화면을 아직 누르지 않았다 (cursor_shown)
     pointer_used: bool,
+    remote_pointer_active: bool,
 }
 
 impl<D: PartialEq> InputDevices<D> {
@@ -225,6 +226,7 @@ impl<D: PartialEq> InputDevices<D> {
             mode: setting.resolve(InputMode::Pointer),
             queued: false,
             pointer_used: false,
+            remote_pointer_active: false,
         }
     }
 
@@ -252,8 +254,17 @@ impl<D: PartialEq> InputDevices<D> {
     /// 쓴 뒤에만 그린다. 키보드가 포인터 갈래를 함께 알려도 왼쪽 위에 커서가 남지 않는다. 터치스크린이
     /// 없으면 macOS처럼 늘 그린다
     pub fn cursor_shown(&self) -> bool {
+        if self.remote_pointer_active {
+            return true;
+        }
         let census = self.census();
         census.pointers > 0 && (census.touchscreens == 0 || self.pointer_used)
+    }
+
+    pub fn set_remote_pointer_active(&mut self, active: bool) -> bool {
+        let before = self.cursor_shown();
+        self.remote_pointer_active = active;
+        self.cursor_shown() != before
     }
 
     /// 포인터 장치를 썼다. 커서가 새로 보이면 true

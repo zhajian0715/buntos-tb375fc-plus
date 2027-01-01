@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Transparent WaylandTextInputV3 wrapper for /opt/wechat/RadiumWMPF/runtime/WeChatAppEx.
+# Strips parent Qt's QT_IM_MODULE and injects Wayland text-input-v3 flags into the browser process only,
+# preserving argv[0] as WeChatAppEx.
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+ORIG_ARGV0="${SELF_DIR}/WeChatAppEx"
+REAL_BIN="${SELF_DIR}/WeChatAppEx.real"
+
+if [ ! -x "$REAL_BIN" ]; then
+  echo "WeChatAppEx-wrapper: missing executable ${REAL_BIN}" >&2
+  exit 127
+fi
+
+unset GTK_IM_MODULE QT_IM_MODULE QT_IM_MODULES SDL_IM_MODULE XMODIFIERS
+
+is_subproc=0
+has_wayland_ime=0
+for arg in "$@"; do
+  case "$arg" in
+    --type=*) is_subproc=1 ;;
+    --enable-wayland-ime*) has_wayland_ime=1 ;;
+  esac
+done
+
+if [ "$is_subproc" -eq 0 ] && [ "$has_wayland_ime" -eq 0 ]; then
+  exec -a "$ORIG_ARGV0" "$REAL_BIN" \
+    --enable-wayland-ime \
+    --wayland-text-input-version=3 \
+    --enable-features=WaylandTextInputV3 \
+    "$@"
+fi
+
+exec -a "$ORIG_ARGV0" "$REAL_BIN" "$@"

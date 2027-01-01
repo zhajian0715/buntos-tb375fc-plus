@@ -18,6 +18,9 @@ pub struct Rules {
     mode: InputMode,
     /// 키보드가 떠 있다 (칸이 꺼져 숨기를 기다리는 동안도)
     up: bool,
+    /// 사람이 메뉴 막대·메뉴의 수동 키보드 단추로 띄웠다: 글 입력(text-input-v3)이 없는 앱(Remmina 등)이나 포인터
+    /// 모드에서도 저절로 숨지 않고, 가리기 키나 수동 토글을 다시 누를 때까지 유지한다
+    pinned: bool,
     /// 키보드로 Enter를 보냈다: 그 칸이 꺼지면(주소 칸에서 페이지로 갔다, 검색했다) 뒤따라 저절로 켜진 칸에 키보드를
     /// 남기지 않는다
     submitted: bool,
@@ -35,6 +38,24 @@ pub enum Decision {
 }
 
 impl Rules {
+    pub fn is_up(&self) -> bool {
+        self.up
+    }
+
+    /// 사람이 수동으로 화면 키보드를 켜거나 껐다 (메뉴 막대 키보드 단추·입력 소스 메뉴)
+    pub fn toggle_manual(&mut self) -> Decision {
+        self.submitted = false;
+        if self.up {
+            self.up = false;
+            self.pinned = false;
+            Decision::Hide
+        } else {
+            self.up = true;
+            self.pinned = true;
+            Decision::Show
+        }
+    }
+
     /// 사람이 글 칸을 눌렀다
     pub fn tapped(&mut self) -> Decision {
         self.submitted = false;
@@ -49,6 +70,14 @@ impl Rules {
 
     /// 글 칸이 켜졌거나 꺼졌다 (포커스가 옮겨 갔다). 이것만으로는 뜨지 않는다
     pub fn text_input(&mut self, active: bool) -> Decision {
+        if self.pinned && self.up {
+            self.submitted = false;
+            return if active {
+                Decision::Show
+            } else {
+                Decision::Stay
+            };
+        }
         if !active && std::mem::take(&mut self.submitted) && self.up {
             self.up = false;
             return Decision::Hide;
@@ -68,6 +97,9 @@ impl Rules {
 
     /// 꺼진 칸이 다시 켜지지 않은 채 기다리는 시간이 지났다
     pub fn hide_delay_passed(&mut self) -> Decision {
+        if self.pinned && self.up {
+            return Decision::Stay;
+        }
         self.up = false;
         Decision::Hide
     }
@@ -75,6 +107,9 @@ impl Rules {
     /// 입력 모드가 바뀌었다 (키보드를 떼거나 붙였다). 터치 모드가 되어도 칸을 눌러야 뜬다
     pub fn mode(&mut self, mode: InputMode) -> Decision {
         self.mode = mode;
+        if self.pinned && self.up {
+            return Decision::Stay;
+        }
         match mode {
             InputMode::Pointer => {
                 self.up = false;
@@ -87,6 +122,8 @@ impl Rules {
     /// 키보드 가리기 키를 눌렀다
     pub fn hide_key(&mut self) -> Decision {
         self.up = false;
+        self.pinned = false;
+        self.submitted = false;
         Decision::Hide
     }
 }
@@ -189,5 +226,23 @@ mod tests {
         // 채팅처럼 Enter 뒤에도 칸이 켜져 있으면 그대로다
         rules.submitted();
         assert_eq!(rules.text_input(true), Decision::Show);
+    }
+
+    #[test]
+    fn manual_toggle_pins_keyboard_across_non_text_input_apps_until_hidden() {
+        let mut rules = Rules::default();
+        assert!(!rules.is_up());
+        assert_eq!(rules.toggle_manual(), Decision::Show);
+        assert!(rules.is_up());
+        // text-input이 없거나 포인터 모드가 되어도 수동으로 띄운 동안은 유지한다
+        assert_eq!(rules.text_input(false), Decision::Stay);
+        assert_eq!(rules.mode(InputMode::Pointer), Decision::Stay);
+        // 키보드 가리기 키로 내리면 고정도 함께 풀린다
+        assert_eq!(rules.hide_key(), Decision::Hide);
+        assert!(!rules.is_up());
+        rules.mode(InputMode::Touch);
+        assert_eq!(rules.toggle_manual(), Decision::Show);
+        assert_eq!(rules.toggle_manual(), Decision::Hide);
+        assert!(!rules.is_up());
     }
 }

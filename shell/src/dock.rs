@@ -57,7 +57,7 @@ const HINT_SPACING: i32 = 4;
 
 /// 앱을 실행한다. D-Bus로 활성화하는 앱이면 GIO가 D-Bus로 띄운다
 pub fn launch(info: &impl IsA<gio::AppInfo>, widget: &impl IsA<gtk::Widget>) {
-    let context = widget.display().app_launch_context();
+    let context = crate::app_launch_context(&widget.display());
     match info.launch(&[], Some(&context)) {
         Ok(()) => launcher::remember(info),
         Err(err) => {

@@ -175,13 +175,35 @@ pub fn memory_total() -> Option<u64> {
 
 /// 루트 파일 시스템의 (전체, 남은) 바이트
 pub fn disk_space() -> Option<(u64, u64)> {
-    let info = gio::File::for_path("/")
+    space_at(std::path::Path::new("/"))
+}
+
+fn space_at(path: &std::path::Path) -> Option<(u64, u64)> {
+    let info = gio::File::for_path(path)
         .query_filesystem_info("filesystem::size,filesystem::free", gio::Cancellable::NONE)
         .ok()?;
     Some((
         info.attribute_uint64("filesystem::size"),
         info.attribute_uint64("filesystem::free"),
     ))
+}
+
+/// Only count a separate, local buntOS data volume. Do not count an
+/// ordinary directory, a bind of the root volume, or unrelated media.
+pub fn data_disk_space() -> Option<(u64, u64)> {
+    let path = glib::home_dir().join("Data");
+    let expected = std::fs::canonicalize("/dev/disk/by-label/buntos-data").ok()?;
+    let mount = gio_unix::MountEntry::for_mount_path(&path).0?;
+    if mount.mount_path() != path
+        || mount.fs_type() != "btrfs"
+        || std::fs::canonicalize(mount.device_path()).ok()? != expected
+        || std::fs::metadata("/").ok()?.dev() == std::fs::metadata(&path).ok()?.dev()
+        || std::fs::canonicalize(gio_unix::MountEntry::for_mount_path("/").0?.device_path()).ok()?
+            == expected
+    {
+        return None;
+    }
+    space_at(&path)
 }
 
 /// 표시 언어를 적어 두는 파일. systemd의 environment.d 형식이며, 세션을 시작하는

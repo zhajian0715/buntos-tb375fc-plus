@@ -253,6 +253,7 @@ pub struct BuntState {
     pub agent_guard: crate::agent_guard::AgentGuard,
     /// AI 대상 강조 테두리 (agent_target.rs)
     pub agent_target: crate::agent_target::AgentTarget,
+    pub cross_screen: crate::cross_screen::CrossScreenState,
 }
 
 impl BuntState {
@@ -380,6 +381,7 @@ impl BuntState {
         let osk = crate::osk::OskState::new(&dh);
         let candidates = crate::candidates::CandidateState::new(&dh);
         let agent_guard = crate::agent_guard::AgentGuard::new(config.agent.yield_ms);
+        let cross_screen = crate::cross_screen::CrossScreenState::start(&loop_handle);
 
         Ok(Self {
             config,
@@ -444,6 +446,7 @@ impl BuntState {
             candidates,
             agent_guard,
             agent_target: crate::agent_target::AgentTarget::default(),
+            cross_screen,
         })
     }
 
@@ -1461,15 +1464,29 @@ impl BuntState {
         self.watch_window_areas();
     }
 
-    /// 최대화·전체 화면 창이 그 화면에서 채울 영역. 둘 다 아니면 None
+    /// 최대화·전체 화면·좌우 분할 창이 그 화면에서 채울 영역. 보통 떠 있는 창이면 None
     fn filled_area(
         &self,
         output: &Output,
         toplevel: &ToplevelSurface,
     ) -> Option<Rectangle<i32, Logical>> {
         match Self::fill_of(toplevel) {
-            Fill::Normal => None,
+            Fill::Normal => {
+                let side = Self::tile_side_of(toplevel)?;
+                let usable = self.window_area_on(output, Fill::Normal)?;
+                Some(tiled_area(usable, side))
+            }
             fill => self.window_area_on(output, fill),
+        }
+    }
+
+    pub(crate) fn tile_side_of(toplevel: &ToplevelSurface) -> Option<TileSide> {
+        let left = Self::has_state(toplevel, xdg_toplevel::State::TiledLeft);
+        let right = Self::has_state(toplevel, xdg_toplevel::State::TiledRight);
+        match (left, right) {
+            (true, false) => Some(TileSide::Left),
+            (false, true) => Some(TileSide::Right),
+            _ => None,
         }
     }
 
@@ -1505,12 +1522,21 @@ impl BuntState {
         }
         let restore = window.user_data().get_or_insert(RestoreGeometry::default);
         let normal = !Self::has_state(surface, xdg_toplevel::State::Maximized)
-            && !Self::has_state(surface, xdg_toplevel::State::Fullscreen);
+            && !Self::has_state(surface, xdg_toplevel::State::Fullscreen)
+            && Self::tile_side_of(surface).is_none();
         if on && normal {
             *restore.0.borrow_mut() = self.space.element_geometry(&window);
         }
         surface.with_pending_state(|pending| {
             if on {
+                for tiled in [
+                    xdg_toplevel::State::TiledLeft,
+                    xdg_toplevel::State::TiledRight,
+                    xdg_toplevel::State::TiledTop,
+                    xdg_toplevel::State::TiledBottom,
+                ] {
+                    pending.states.unset(tiled);
+                }
                 pending.states.set(state);
             } else {
                 pending.states.unset(state);
@@ -1548,8 +1574,94 @@ impl BuntState {
         self.refresh_window_info(&window);
     }
 
-    /// 끌어 옮기기를 시작할 때 창의 자리. 최대화된 창을 끌면 원래 크기로 되돌리고, 누른 자리(`grab_x`, 전역 좌표)가 제목
-    /// 표시줄의 같은 비율 위치에 오게 한다. 포인터와 손가락(touch.rs)의 옮기기가 함께 쓴다. 전에는 move_request 안에 있었다
+    /// 창을 화면의 왼쪽이나 오른쪽 절반에 맞춘다 (터치·마우스 가장자리 스냅, 메뉴 막대 「창」 메뉴)
+    pub fn tile_window(&mut self, window: &Window, side: TileSide) {
+        if self.session_lock.is_locked() {
+            return;
+        }
+        let Some(surface) = window.toplevel() else {
+            return;
+        };
+        if windows::is_hidden(window) {
+            self.restore_hidden(window);
+        }
+        let restore = window.user_data().get_or_insert(RestoreGeometry::default);
+        let normal = !Self::has_state(surface, xdg_toplevel::State::Maximized)
+            && !Self::has_state(surface, xdg_toplevel::State::Fullscreen)
+            && Self::tile_side_of(surface).is_none();
+        if normal {
+            *restore.0.borrow_mut() = self.space.element_geometry(window);
+        }
+        let Some(output) = self.window_screen(window) else {
+            return;
+        };
+        let Some(usable) = self.window_area_on(&output, Fill::Normal) else {
+            return;
+        };
+        let target = tiled_area(usable, side);
+        surface.with_pending_state(|pending| {
+            pending.states.unset(xdg_toplevel::State::Fullscreen);
+            pending.states.unset(xdg_toplevel::State::Maximized);
+            pending.states.unset(xdg_toplevel::State::TiledLeft);
+            pending.states.unset(xdg_toplevel::State::TiledRight);
+            pending.states.set(xdg_toplevel::State::TiledTop);
+            pending.states.set(xdg_toplevel::State::TiledBottom);
+            pending.states.set(match side {
+                TileSide::Left => xdg_toplevel::State::TiledLeft,
+                TileSide::Right => xdg_toplevel::State::TiledRight,
+            });
+            pending.size = Some(target.size);
+        });
+        let behind = Self::opened_behind(window);
+        self.space.map_element(window.clone(), target.loc, !behind);
+        if behind {
+            self.keep_focused_in_front();
+        }
+        if surface.is_initial_configure_sent() {
+            surface.send_pending_configure();
+        }
+        self.refresh_window_info(window);
+        self.queue_redraw_all();
+    }
+
+    pub fn tile_active_window(&mut self, side: TileSide) {
+        if let Some(window) = self.active_window() {
+            self.tile_window(&window, side);
+        }
+    }
+
+    pub(crate) fn snap_dragged_window(&mut self, window: &Window, at: Point<f64, Logical>) {
+        if self.session_lock.is_locked() || !self.space.elements().any(|w| w == window) {
+            return;
+        }
+        let Some(output) = self
+            .space
+            .output_under(at)
+            .next()
+            .cloned()
+            .or_else(|| self.window_screen(window))
+        else {
+            return;
+        };
+        let Some(screen) = self.space.output_geometry(&output) else {
+            return;
+        };
+        let top = self.window_area_on(&output, Fill::Normal).map(|a| a.loc.y);
+        match crate::grabs::edge_snap_target(at, screen, top) {
+            Some(crate::grabs::SnapTarget::Left) => self.tile_window(window, TileSide::Left),
+            Some(crate::grabs::SnapTarget::Right) => self.tile_window(window, TileSide::Right),
+            Some(crate::grabs::SnapTarget::Maximize) => {
+                if let Some(toplevel) = window.toplevel() {
+                    self.set_window_state(toplevel, xdg_toplevel::State::Maximized, true);
+                    self.queue_redraw_all();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// 끌어 옮기기를 시작할 때 창의 자리. 최대화되거나 좌우 분할된 창을 끌면 원래 크기로 되돌리고, 누른 자리(`grab_x`,
+    /// 전역 좌표)가 제목 표시줄의 같은 비율 위치에 오게 한다
     pub(crate) fn start_moving(
         &mut self,
         surface: &ToplevelSurface,
@@ -1557,21 +1669,75 @@ impl BuntState {
         grab_x: f64,
     ) -> Option<Point<i32, Logical>> {
         let mut initial_window_location = self.space.element_location(window)?;
-        if Self::has_state(surface, xdg_toplevel::State::Maximized) {
-            let maximized_width = window.geometry().size.w.max(1);
+        let was_maximized = Self::has_state(surface, xdg_toplevel::State::Maximized);
+        let was_tiled = Self::tile_side_of(surface).is_some();
+        if was_maximized || was_tiled {
+            let current_width = window.geometry().size.w.max(1);
             let restored_width = window
                 .user_data()
                 .get::<RestoreGeometry>()
                 .and_then(|restore| *restore.0.borrow())
-                .map_or(maximized_width, |geo| geo.size.w);
-            self.set_window_state(surface, xdg_toplevel::State::Maximized, false);
+                .map_or(current_width, |geo| geo.size.w);
+            if was_maximized {
+                self.set_window_state(surface, xdg_toplevel::State::Maximized, false);
+            } else {
+                let previous = window
+                    .user_data()
+                    .get::<RestoreGeometry>()
+                    .and_then(|restore| restore.0.borrow_mut().take());
+                surface.with_pending_state(|pending| {
+                    for tiled in [
+                        xdg_toplevel::State::TiledLeft,
+                        xdg_toplevel::State::TiledRight,
+                        xdg_toplevel::State::TiledTop,
+                        xdg_toplevel::State::TiledBottom,
+                    ] {
+                        pending.states.unset(tiled);
+                    }
+                    pending.size = previous.map(|geo| geo.size).filter(|size| !size.is_empty());
+                });
+                if surface.is_initial_configure_sent() {
+                    surface.send_pending_configure();
+                }
+                self.refresh_window_info(window);
+            }
             let ratio =
-                (grab_x - f64::from(initial_window_location.x)) / f64::from(maximized_width);
+                ((grab_x - f64::from(initial_window_location.x)) / f64::from(current_width)).clamp(0.0, 1.0);
             initial_window_location.x = (grab_x - ratio * f64::from(restored_width)).round() as i32;
             self.space
                 .map_element(window.clone(), initial_window_location, true);
         }
         Some(initial_window_location)
+    }
+}
+
+/// 화면 왼쪽·오른쪽 절반 분할 배치 방향
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileSide {
+    Left,
+    Right,
+}
+
+impl TileSide {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// 사용 가능한 창 영역(`usable`)을 왼쪽 또는 오른쪽 절반으로 나눈 사각형
+pub(crate) fn tiled_area(usable: Rectangle<i32, Logical>, side: TileSide) -> Rectangle<i32, Logical> {
+    let left_w = (usable.size.w / 2).max(1);
+    let h = usable.size.h.max(1);
+    match side {
+        TileSide::Left => Rectangle::new(usable.loc, (left_w, h).into()),
+        TileSide::Right => {
+            let right_w = (usable.size.w - usable.size.w / 2).max(1);
+            Rectangle::new((usable.loc.x + usable.size.w / 2, usable.loc.y).into(), (right_w, h).into())
+        }
     }
 }
 
@@ -1853,10 +2019,13 @@ impl XdgShellHandler for BuntState {
             return;
         };
 
+        let start_loc = start_data.location;
         let grab = MoveSurfaceGrab {
             start_data,
             window,
             initial_window_location,
+            moved: false,
+            last_location: start_loc,
         };
         pointer.set_grab(self, grab, serial, Focus::Clear);
     }
@@ -2321,6 +2490,9 @@ impl BuntState {
     /// 사라진 표면이나 키보드를 받지 않는 레이어 표면(팝업 메뉴를 닫은 메뉴바 포함)에 남았으면 활성 창
     /// (없으면 맨 위 창)에 돌려준다. 열려 있는 팝업 메뉴의 포커스는 건드리지 않는다
     pub fn refresh_layer_focus(&mut self) {
+        if self.auth_dialog_open() {
+            self.cross_screen_preempt(crate::cross_screen::RevokeReason::AuthDialog);
+        }
         // 잠긴 동안에는 키보드를 잠금 표면에 둔다. 인증 창 같은 독점 레이어도 받지 않는다 (session_lock.rs)
         if self.session_lock.is_locked() {
             self.focus_lock_surface();
@@ -2595,6 +2767,7 @@ impl BuntState {
                 self.shortcuts_changed();
             }
             Request::RestoreMinimized(id) => self.restore_minimized(id),
+            Request::TileActiveWindow(side) => self.tile_active_window(side),
             Request::SelectSwitcher { index, activate } => self.select_switcher(index, activate),
             Request::ScreenshotOptions(options) => self.screenshot_options = options,
             // 선택 부분은 ⇧⌘5의 선택 영역을 찍는다 (screenshot.rs). 전에는 ⇧⌘4처럼 끌어서 골랐다

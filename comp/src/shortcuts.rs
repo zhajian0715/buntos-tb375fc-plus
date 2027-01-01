@@ -193,6 +193,12 @@ pub enum Builtin {
     },
     /// ⇧⌘5 스크린샷 도구 막대를 연다. 셸이 한다
     ScreenshotToolbar,
+    /// F3: 클립보드 이미지/텍스트를 화면 위에 贴图(pin)한다 (tb-snip-pin)
+    ScreenshotPin,
+    /// Shift+F1: 클립보드 이미지를 주석/모자이크/OCR 창으로 연다 (tb-snip-pin)
+    ScreenshotAnnotate,
+    /// Shift+Super+V: 검색 가능한 클립보드 기록 창을 연다 (tb-snip-pin)
+    ClipboardHistory,
     /// Esc: 스크린샷 영역 고르기를 그만둔다 (고르는 동안만, 표에 없는 고정 키)
     CancelScreenshot,
     /// 스페이스: 스크린샷 영역 고르기와 창 고르기를 바꾼다 (고르는 동안만, 표에 없는 고정 키)
@@ -556,6 +562,24 @@ pub const DEFS: &[Def] = &[
         Category::Screenshots,
         "<Shift><Super>5",
         Builtin::ScreenshotToolbar,
+    ),
+    run(
+        "screenshot.pin",
+        Category::Screenshots,
+        "F3",
+        Builtin::ScreenshotPin,
+    ),
+    run(
+        "screenshot.annotate",
+        Category::Screenshots,
+        "<Shift>F1",
+        Builtin::ScreenshotAnnotate,
+    ),
+    run(
+        "screenshot.history",
+        Category::Screenshots,
+        "<Shift><Super>v",
+        Builtin::ClipboardHistory,
     ),
     // 글 입력 칸의 커서 움직임과 지우기 (macOS의 텍스트 편집 단축키)
     text(
@@ -1532,5 +1556,42 @@ mod tests {
             check(&info, "app.other-command-keys", "<Super>b", true),
             Ok(String::new())
         );
+    }
+
+    #[test]
+    fn snip_pin_and_clipboard_history_shortcuts() {
+        let shortcuts = Shortcuts::new(&BTreeMap::new());
+        let expected = [
+            ("screenshot.pin", "F3", Builtin::ScreenshotPin),
+            ("screenshot.annotate", "<Shift>F1", Builtin::ScreenshotAnnotate),
+            (
+                "screenshot.history",
+                "<Shift><Super>v",
+                Builtin::ClipboardHistory,
+            ),
+        ];
+        let info = shortcuts.info();
+        for (id, default_accel, builtin) in expected {
+            for place in [APP, TYPING, TERMINAL] {
+                assert_eq!(
+                    shortcuts.lookup(accel(default_accel), place),
+                    Some(Hit::Run(builtin)),
+                    "{id} at {place:?}"
+                );
+            }
+            let entry = info.iter().find(|entry| entry.id == id).unwrap();
+            assert_eq!(entry.category, "screenshots");
+            assert_eq!(entry.kind, "key");
+            assert_eq!(entry.default, default_accel);
+            assert_eq!(entry.accelerator, default_accel);
+        }
+        let mut prefs = BTreeMap::new();
+        remember(&mut prefs, "screenshot.pin", "<Super>F3".into(), true);
+        let changed = Shortcuts::new(&prefs);
+        assert_eq!(
+            changed.lookup(accel("<Super>F3"), APP),
+            Some(Hit::Run(Builtin::ScreenshotPin))
+        );
+        assert_eq!(changed.lookup(accel("F3"), APP), None);
     }
 }

@@ -770,9 +770,12 @@ impl Desktop {
     /// 고른 항목을 기본 앱으로 연다 (폴더는 파일 앱)
     fn open_selected(&self) {
         for (_, file) in self.selected_items() {
-            if let Err(err) =
-                gio::AppInfo::launch_default_for_uri(&file.uri(), None::<&gio::AppLaunchContext>)
-            {
+            if let Err(err) = gio::AppInfo::launch_default_for_uri(
+                &file.uri(),
+                gtk::gdk::Display::default()
+                    .map(|display| crate::app_launch_context(&display))
+                    .as_ref(),
+            ) {
                 eprintln!("bunt-shell: cannot open {}: {err}", file.uri());
             }
         }

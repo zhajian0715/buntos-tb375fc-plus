@@ -25,6 +25,8 @@ app-menu-new-window = 新建窗口
 app-menu-close = 关闭
 app-menu-window = 窗口
 app-menu-zoom = 缩放
+app-menu-tile-left = 移到屏幕左侧
+app-menu-tile-right = 移到屏幕右侧
 app-menu-fullscreen-enter = 进入全屏
 app-menu-fullscreen-leave = 退出全屏
 app-menu-help = 帮助
@@ -145,6 +147,8 @@ input-source-shortcut = 按 Ctrl+空格键或韩/英键切换
 # 没有韩语输入法（两套式）时：不写韩/英键
 input-source-shortcut-plain = 按 Ctrl+空格键切换
 input-source-settings = 键盘设置…
+osk-toggle-show = 显示屏幕键盘
+osk-toggle-hide = 隐藏屏幕键盘
 
 ## 控制中心
 
@@ -156,6 +160,10 @@ cc-unavailable = 不可用
 cc-focus = 勿扰模式
 cc-dark-mode = 深色模式
 cc-auto-brightness = 自动调节亮度
+cc-screen-rotation = 屏幕方向
+cc-landscape = 横屏
+cc-portrait = 竖屏
+cc-keyboard = 屏幕键盘
 cc-low-power = 低电量模式
 cc-stay-awake = 保持唤醒
 cc-display = 显示器

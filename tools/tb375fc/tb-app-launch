@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Unified Wayland + fcitx5 (pure text-input-v3) + native gsettings proxy + 8GB RAM guard launcher for TB375FC buntOS.
+# Usage: tb-app-launch <electron|qt|tauri|gtk> <app-id> <mem-high> <heap-mb> <binary> [args...]
+if [ "$#" -lt 5 ]; then
+  echo "Usage: tb-app-launch <electron|qt|tauri|gtk> <app-id> <mem-high> <heap-mb> <binary> [args...]" >&2
+  exit 2
+fi
+
+kind="$1"; app_id="$2"; mem_high="$3"; heap_mb="$4"; binary="$5"
+shift 5
+
+export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"
+export LANG="${LANG:-zh_CN.UTF-8}"
+export LC_CTYPE="${LC_CTYPE:-zh_CN.UTF-8}"
+
+# buntOS uses pure Wayland input-method-v2 <-> zwp_text_input_v3.
+# Clear legacy D-Bus/XIM input module variables so apps never bypass zwp_text_input_v3.
+unset GTK_IM_MODULE QT_IM_MODULE QT_IM_MODULES SDL_IM_MODULE XMODIFIERS
+
+case "$app_id" in
+  clash-verge)
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY _TB_PROXY_AUTO_MANAGED
+    ;;
+  codex-desktop|antigravity)
+    if [ -r /usr/local/lib/tb-proxy-env.sh ]; then
+      # shellcheck source=/dev/null
+      . /usr/local/lib/tb-proxy-env.sh
+    fi
+    ;;
+esac
+
+if [ -r /proc/meminfo ]; then
+  avail_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+  if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 1228800 ] && command -v notify-send >/dev/null 2>&1; then
+    avail_mb="$((avail_kb / 1024))"
+    notify-send -a "AI 工作台" -u normal "内存偏紧 (${avail_mb} MiB 可用)" \
+      "正在启动 ${app_id}，建议关闭暂时不用的桌面应用以保持流畅。" >/dev/null 2>&1 || true
+  fi
+fi
+
+extra_args=()
+case "$kind" in
+  electron)
+    export ELECTRON_OZONE_PLATFORM_HINT="wayland"
+    extra_args+=(
+      "--ozone-platform=wayland"
+      "--enable-wayland-ime"
+      "--wayland-text-input-version=3"
+      "--enable-features=WaylandTextInputV3"
+    )
+    if [ "$heap_mb" -gt 0 ] 2>/dev/null; then
+      extra_args+=("--js-flags=--max-old-space-size=${heap_mb}")
+    fi
+    bin_dir="$(dirname "$(readlink -f "$binary" 2>/dev/null || echo "$binary")")"
+    sandbox="${bin_dir}/chrome-sandbox"
+    if [ -e "$sandbox" ] && ! [ -u "$sandbox" ]; then
+      extra_args+=("--no-sandbox")
+    fi
+    ;;
+  qt)
+    export QT_QPA_PLATFORM="wayland;xcb"
+    export QT_AUTO_SCREEN_SCALE_FACTOR="1"
+    if [ "$app_id" = "wechat" ]; then
+      # WeChat 4.x statically links Qt 5.15 with WaylandTextInputV3ContextPlugin under key "text-input-unstable-v3".
+      # Unsetting QT_IM_MODULE in Qt 5.15 falls back to zwp_text_input_v2 (absent in bunt-comp) -> dead-key compose.
+      export QT_IM_MODULE="text-input-unstable-v3"
+    else
+      # System Qt 6.11+ natively supports zwp_text_input_v3 via QT_WAYLAND_TEXT_INPUT_PROTOCOL.
+      export QT_WAYLAND_TEXT_INPUT_PROTOCOL="zwp_text_input_v3"
+    fi
+    ;;
+  tauri)
+    export GDK_BACKEND="wayland"
+    export WEBKIT_DISABLE_DMABUF_RENDERER="1"
+    ;;
+  gtk)
+    export GDK_BACKEND="wayland"
+    ;;
+  *)
+    echo "Unknown launcher kind: $kind" >&2
+    exit 2
+    ;;
+esac
+
+# Compute smooth MemoryHigh for 8GB RAM + MGLRU + ZRAM:
+# Tight MemoryHigh (e.g. 1600M/1800M) causes kernel synchronous direct-reclaim stalls and inflates PSI > 55%,
+# triggering premature systemd-oomd kills. Scale by 1.5x (min 2400M for electron/qt, cap 4200M) and let ZRAM absorb cold pages.
+effective_mem_high="$mem_high"
+if [[ "$mem_high" =~ ^([0-9]+)([Mm])$ ]]; then
+  raw_mb="${BASH_REMATCH[1]}"
+  scaled_mb=$(( raw_mb * 3 / 2 ))
+  if [ "$kind" = "electron" ] || [ "$kind" = "qt" ]; then
+    [ "$scaled_mb" -lt 2400 ] && scaled_mb=2400
+  fi
+  [ "$scaled_mb" -gt 4200 ] && scaled_mb=4200
+  effective_mem_high="${scaled_mb}M"
+fi
+
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && \
+   command -v systemd-run >/dev/null 2>&1 && \
+   [ "${TB_NO_SCOPE:-0}" != "1" ]; then
+  exec systemd-run --user --scope --quiet \
+    --unit="tb-app-${app_id}-$$" \
+    -p "MemoryHigh=${effective_mem_high}" \
+    -p "ManagedOOMMemoryPressure=kill" \
+    -p "ManagedOOMMemoryPressureLimit=85%" \
+    -p "ManagedOOMMemoryPressureDurationSec=20s" \
+    -- "$binary" "${extra_args[@]}" "$@"
+fi
+
+exec "$binary" "${extra_args[@]}" "$@"

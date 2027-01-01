@@ -132,7 +132,7 @@ impl Press {
             }
             Self::App(id) => {
                 let context =
-                    gtk::gdk::Display::default().map(|display| display.app_launch_context());
+                    gtk::gdk::Display::default().map(|display| crate::app_launch_context(&display));
                 if let Some(info) = gio_unix::DesktopAppInfo::new(id)
                     && let Err(err) = info.launch(&[], context.as_ref())
                 {
@@ -241,7 +241,7 @@ const CALCULATOR: &str = "org.gnome.Calculator.desktop";
 const SLEEP_ICON: &str = "org.buntos.Sleep-symbolic";
 
 /// 모든 제어 항목. 분류 안에서 이 차례로 보인다
-pub static CONTROLS: [Control; 15] = [
+pub static CONTROLS: [Control; 17] = [
     Control {
         present: |services| services.network.has_wifi() || services.network.available(),
         ..switch(
@@ -278,6 +278,17 @@ pub static CONTROLS: [Control; 15] = [
             Group::Display,
             |_, tr| State::switch(tr, backlight::auto_enabled()),
             |_, on| backlight::set_auto(on),
+        )
+    },
+    Control {
+        present: |services| services.rotation.available(),
+        ..switch(
+            "screen-rotation",
+            "cc-screen-rotation",
+            "object-rotate-right-symbolic",
+            Group::Display,
+            screen_rotation,
+            |services, portrait| services.rotation.set_portrait(portrait),
         )
     },
     slider(
@@ -386,6 +397,16 @@ pub static CONTROLS: [Control; 15] = [
         Group::Apps,
         Press::Action("clipboard-history"),
     ),
+    Control {
+        present: |_| Press::Action("toggle-keyboard").usable(),
+        ..button(
+            "on-screen-keyboard",
+            "cc-keyboard",
+            "input-keyboard-symbolic",
+            Group::Apps,
+            Press::Action("toggle-keyboard"),
+        )
+    },
 ];
 
 fn wifi(services: &Services, tr: &Translations) -> State {
@@ -416,6 +437,20 @@ fn bluetooth(services: &Services, tr: &Translations) -> State {
         state.status = tr.get("cc-unavailable");
     }
     state
+}
+
+fn screen_rotation(services: &Services, tr: &Translations) -> State {
+    let portrait = services.rotation.is_portrait();
+    State {
+        on: portrait,
+        status: tr.get(if portrait {
+            "cc-portrait"
+        } else {
+            "cc-landscape"
+        }),
+        usable: services.rotation.available(),
+        instead: None,
+    }
 }
 
 pub fn find(id: &str) -> Option<&'static Control> {
@@ -474,6 +509,8 @@ pub fn subscribe(services: &Services, changed: impl Fn() + Clone + 'static) {
     services.bluetooth.subscribe(move |_| listener());
     let listener = changed.clone();
     services.power.subscribe(move |_| listener());
+    let listener = changed.clone();
+    services.rotation.subscribe(move |_| listener());
     services.stay_awake.subscribe(move |_| changed());
 }
 

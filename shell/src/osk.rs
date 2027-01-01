@@ -28,6 +28,7 @@ use std::{
     time::Duration,
 };
 
+use bunt_i18n::Translations;
 use bunt_keyboard::{
     Candidates, CompositorKeyboard, InputMode, Keyboard, Room, TextInputEvent, mode,
     rules::{Decision, Rules},
@@ -41,10 +42,10 @@ use crate::input_source::InputSources;
 const NAMESPACE: &str = "bunt-osk";
 /// 컴포지터가 알린 글 입력 상태를 처리하는 간격. GTK가 소켓에서 읽어 둔 이벤트를 이 간격으로 처리한다
 /// (toplevels.rs와 같은 방법). 포인터 모드에서는 키보드가 뜨지 않으므로 쌓인 것만 가끔 비운다
-const READ_TOUCH: Duration = Duration::from_millis(50);
-const READ_POINTER: Duration = Duration::from_secs(1);
+const READ_TOUCH: Duration = Duration::from_millis(12);
+const READ_POINTER: Duration = Duration::from_millis(150);
 /// 키보드가 떠 있는 동안의 간격. 친 글자의 후보가 바로 따라 나와야 한다
-const READ_TYPING: Duration = Duration::from_millis(20);
+const READ_TYPING: Duration = Duration::from_millis(10);
 /// 글 입력이 꺼진 뒤 숨기까지 기다리는 시간. 다른 칸으로 옮기면 꺼졌다가 바로 켜진다
 const HIDE_DELAY: Duration = Duration::from_millis(250);
 /// 키보드 위로 비킨 창과 키보드 사이의 틈
@@ -60,6 +61,8 @@ struct Inner {
     hide_timer: RefCell<Option<glib::SourceId>>,
     /// 글 입력 상태를 처리하는 타이머 (입력 모드마다 간격이 다르다)
     reader: RefCell<Option<glib::SourceId>>,
+    /// 화면 키보드가 뜨거나 숨을 때 알리는 구독자 (메뉴 막대 수동 키보드 단추)
+    listeners: RefCell<Vec<Box<dyn Fn(bool)>>>,
 }
 
 #[derive(Clone)]
@@ -95,6 +98,7 @@ impl Osk {
             rules: Cell::default(),
             hide_timer: RefCell::default(),
             reader: RefCell::default(),
+            listeners: RefCell::default(),
         }));
         osk.follow_sources();
         osk.connect_keyboard();
@@ -109,6 +113,60 @@ impl Osk {
 
     pub fn window(&self) -> &gtk::ApplicationWindow {
         &self.0.window
+    }
+
+    pub fn is_up(&self) -> bool {
+        self.0.rules.get().is_up()
+    }
+
+    /// 사람이 수동으로 화면 키보드를 띄우거나 숨긴다
+    pub fn toggle(&self) {
+        self.read_text_input();
+        self.decide(Rules::toggle_manual);
+    }
+
+    pub fn subscribe(&self, listener: impl Fn(bool) + 'static) {
+        listener(self.is_up());
+        self.0.listeners.borrow_mut().push(Box::new(listener));
+    }
+
+    fn notify_visibility(&self, shown: bool) {
+        for listener in self.0.listeners.borrow().iter() {
+            listener(shown);
+        }
+    }
+
+    /// 메뉴 막대의 수동 키보드 토글 단추. 자동 감지가 닿지 않는 원격 데스크톱·캔버스 앱에서도 한 번 눌러 띄운다
+    pub fn menubar_button(&self, tr: &Rc<Translations>) -> gtk::Button {
+        let show_label = tr.get("osk-toggle-show");
+        let button = gtk::Button::builder()
+            .icon_name("input-keyboard-symbolic")
+            .tooltip_text(&show_label)
+            .css_classes(["osk-toggle"])
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(&show_label)]);
+        let toggled = self.clone();
+        button.connect_clicked(move |_| toggled.toggle());
+        let weak = button.downgrade();
+        let tr = tr.clone();
+        self.subscribe(move |up| {
+            let Some(button) = weak.upgrade() else {
+                return;
+            };
+            let label = tr.get(if up {
+                "osk-toggle-hide"
+            } else {
+                "osk-toggle-show"
+            });
+            if up {
+                button.add_css_class("active");
+            } else {
+                button.remove_css_class("active");
+            }
+            button.set_tooltip_text(Some(&label));
+            button.update_property(&[gtk::accessible::Property::Label(&label)]);
+        });
+        button
     }
 
     /// 배열과 단축 줄의 콘솔 키는 지금 입력 소스를, 지구본 키와 스페이스 막대의 이름은 입력 소스가 둘 이상인지를 따른다
@@ -276,6 +334,7 @@ impl Osk {
         }
         self.apply_input_region();
         set_inset(inner.keyboard.heights().1);
+        self.notify_visibility(true);
     }
 
     fn hide_soon(&self) {
@@ -296,6 +355,7 @@ impl Osk {
     fn hide(&self) {
         let inner = &self.0;
         cancel(&inner.hide_timer);
+        self.notify_visibility(false);
         if !inner.keyboard.is_revealed() {
             return;
         }

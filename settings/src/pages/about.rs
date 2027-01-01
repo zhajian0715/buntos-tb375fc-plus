@@ -49,7 +49,9 @@ pub fn build(context: &Rc<Context>) -> gtk::Widget {
         |bytes| glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS).into(),
     );
     hardware.append(&info_row(&tr.get("about-memory"), &memory));
-    hardware.append(&info_row(&tr.get("about-disk"), &disk_description(tr)));
+    for (key, space) in storage_rows(system::disk_space(), system::data_disk_space()) {
+        hardware.append(&info_row(&tr.get(key), &disk_description(tr, space)));
+    }
     if let Some(display) = display_description(tr) {
         hardware.append(&info_row(&tr.get("about-display"), &display));
     }
@@ -175,8 +177,23 @@ fn processor_description(tr: &Translations) -> String {
     }
 }
 
-fn disk_description(tr: &Translations) -> String {
-    let Some((total, free)) = system::disk_space() else {
+type Space = (u64, u64);
+
+fn storage_rows(root: Option<Space>, data: Option<Space>) -> Vec<(&'static str, Option<Space>)> {
+    if let (Some((size, free)), Some((extra, available))) = (root, data)
+        && let (Some(total), Some(left)) = (size.checked_add(extra), free.checked_add(available))
+    {
+        return vec![
+            ("about-storage-total", Some((total, left))),
+            ("about-storage-root", root),
+            ("about-storage-data", data),
+        ];
+    }
+    vec![("about-disk", root)]
+}
+
+fn disk_description(tr: &Translations, space: Option<Space>) -> String {
+    let Some((total, free)) = space else {
         return tr.get("unknown");
     };
     let mut args = FluentArgs::new();
@@ -201,4 +218,30 @@ fn display_description(tr: &Translations) -> Option<String> {
     // 주사율은 mHz 단위다
     args.set("refresh", (monitor.refresh_rate() + 500) / 1000);
     Some(tr.get_with("about-display-mode", &args))
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn volume_totals_and_missing_data() {
+        let root = Some((48_358_195_200, 38_687_789_056));
+        let data = Some((68_719_476_736, 66_554_167_296));
+        let rows = storage_rows(root, data);
+        assert_eq!(rows[0].1, Some((117_077_671_936, 105_241_956_352)));
+        assert_eq!(rows[1].1, root);
+        assert_eq!(rows[2].1, data);
+        assert_eq!(storage_rows(root, None), vec![("about-disk", root)]);
+        assert_eq!(storage_rows(None, data), vec![("about-disk", None)]);
+        assert_eq!(storage_rows(root, Some((u64::MAX, 0))).len(), 1);
+    }
+
+    #[test]
+    fn mounted_volumes_on_this_host() {
+        let tr = Translations::load(crate::TRANSLATIONS);
+        for (key, value) in storage_rows(system::disk_space(), system::data_disk_space()) {
+            eprintln!("{}  {}", tr.get(key), disk_description(&tr, value));
+        }
+    }
 }

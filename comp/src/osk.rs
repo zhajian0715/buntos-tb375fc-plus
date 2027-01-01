@@ -40,8 +40,12 @@ use smithay::{
     input::keyboard::{FilterResult, Keycode, Keysym, xkb},
     output::Output,
     reexports::{
-        wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
-            ContentHint, ContentPurpose, ZwpTextInputV3,
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_protocols::{
+            wp::text_input::zv3::server::zwp_text_input_v3::{
+                ContentHint, ContentPurpose, ZwpTextInputV3,
+            },
+            xdg::shell::server::xdg_toplevel,
         },
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
@@ -116,6 +120,25 @@ const CURSOR_LEFT: i32 = 44;
 /// 글 커서의 오른쪽으로 이만큼 안이면 그 칸이다. 1280px 화면에서 Firefox의 주소 칸은 글 커서 오른쪽 794px까지이고, 그 옆의
 /// 단추(메뉴 단추 993px)는 칸이 아니다
 const CURSOR_RIGHT: i32 = 800;
+/// 이미 켜진 글 입력 표면을 가볍게 다시 눌렀을 때(키보드를 숨긴 뒤 Chromium·Electron·Qt·WebKit 입력 칸 재터치),
+/// 앱이 wl_touch.up을 처리해 포커스를 풀거나(Disable) 다시 켜는(Enable) 요청을 보낼 시간을 기다리는 간격
+const ACTIVE_RE_TAP_SETTLE: Duration = Duration::from_millis(55);
+/// 창 위쪽 제목 줄(닫기·최대화·끌기 영역) 높이. 조용한 재터치 판정에서 제목 줄 누르기는 제외한다
+const TITLEBAR_GUARD_Y: f64 = 36.0;
+const UNFOCUSED_CURSOR_ABOVE_GUARD: i32 = 48;
+
+/// 터치 떼기(wl_touch.up) 직후 비동기로 text-input-v3를 켜는 툴킷인지. 네이티브 GTK4 앱(org.buntos.*, org.gnome.*)은
+/// 누르는 동안(touch_down) 곧바로 켜고, 뗀 뒤 켜는 것은 탭 전환 뒤 검색 칸 자동 포커스일 수 있으므로 커서 위치를 본다.
+/// 그 밖의 브라우저·Electron·Chromium·Tauri(WebKit)·Qt 앱은 모두 뗀 뒤(GestureTap) 포커스를 옮긴다
+fn trusts_fast_enable(app_id: &str) -> bool {
+    let id = app_id.to_ascii_lowercase();
+    !(id.starts_with("org.buntos.") || id.starts_with("org.gnome."))
+}
+
+fn prefers_explicit_enable_protocol(app_id: &str) -> bool {
+    let id = app_id.to_ascii_lowercase();
+    id.starts_with("org.buntos.") || id.starts_with("org.gnome.") || id.starts_with("firefox")
+}
 
 /// 화면 키보드의 키 하나. 글자는 지금 키 배열(us)에 있는 것만 친다. 한글 자모는 셸이 두벌식 자리의 라틴 글자로
 /// 보내고(ㅂ은 q, ㅃ은 Q) 입력기가 조합한다
@@ -303,6 +326,12 @@ pub struct OskState {
     secret: Option<ObjectId>,
     /// 마지막으로 알린 단축 줄의 명령
     commands: EditCommands,
+    /// 마지막으로 알린 글 커서 사각형 (표면 루트와 전역 논리 좌표)
+    last_cursor: Option<(WlSurface, Rectangle<i32, Logical>)>,
+    /// 조용한 재터치 타이머 세대 번호 (새 입력·취소·Enable·Disable이 오면 무효화)
+    quiet_tap_turn: u64,
+    /// 화면 키보드가 마지막으로 보였던 시각. 키보드가 막 내려가는 350ms 동안 아래 가장자리 Dock 스와이프 오동작을 막는다
+    last_shown_at: std::cell::Cell<Option<Instant>>,
 }
 
 impl OskState {
@@ -317,6 +346,9 @@ impl OskState {
             terminal: None,
             secret: None,
             commands: EditCommands::ALL,
+            last_cursor: None,
+            quiet_tap_turn: 0,
+            last_shown_at: std::cell::Cell::new(None),
         }
     }
 
@@ -352,10 +384,16 @@ struct Pressing {
     /// 이 누르기로 키보드 포커스가 그 앱으로 왔다. 포커스를 받은 앱은 누른 곳과 상관없이 전에 포커스를 가진 칸의 글 입력을
     /// 켜므로, 누르는 동안의 첫 enable은 세지 않는다
     focus_arrived: bool,
+    /// 이 누르기 시작 시점에 포커스를 새로 가져왔는지 (비포커스 창 첫 터치 판별용)
+    brought_focus: bool,
     /// 눌린 앱이 글 입력을 켜지 않은 채 글 상태를 보냈다. GTK의 글 칸은 눌리면 입력기를 초기화해 이렇게 보낸다
     reset: bool,
     /// 켜진 글 입력을 초기화 없이 다시 켰다. 글 커서가 누른 자리에 있는지 본다
     enabled_again: bool,
+    /// 포커스 복원용 첫 enable 외에 실제 글 입력 켜기 프로토콜 요청이 있었는지
+    protocol_seen: bool,
+    /// 이번 누르기 동안 앱이 먼저 보낸 글 커서 자리 (Enable보다 먼저 오는 툴킷 대비)
+    cursor: Option<Rectangle<i32, Logical>>,
     /// 글 칸을 누른 것으로 알아봤다. 뗀 뒤에 알린다
     on_field: bool,
 }
@@ -403,8 +441,11 @@ impl TapWatch {
                 start,
                 released: None,
                 focus_arrived,
+                brought_focus: focus_arrived,
                 reset: false,
                 enabled_again: false,
+                protocol_seen: false,
+                cursor: None,
                 on_field: false,
             })
         };
@@ -432,7 +473,9 @@ impl TapWatch {
 
     /// 눌린 앱이 켜진 글 입력을 다시 켰다
     fn enabled_again(&mut self, now: Instant) {
+        let mut cached_cursor = None;
         if let Some(press) = self.press.as_mut() {
+            press.protocol_seen = true;
             // 초기화 뒤 곧바로(누르는 동안이나 뗀 뒤 TURN_ON_WINDOW 안) 다시 켜면 그 칸을 누른 것이다. 더 늦으면 누른
             // 것(링크, 앱의 다른 단추) 뒤에 앱이 스스로 옮긴 포커스일 수 있다: 글 커서가 누른 자리에 나올 때만 누른 칸이다
             let soon = press
@@ -448,30 +491,44 @@ impl TapWatch {
                     "tap: enabled again; waiting for the cursor"
                 );
                 press.enabled_again = true;
+                cached_cursor = press.cursor;
             }
+        }
+        if let Some(rect) = cached_cursor {
+            self.cursor(rect, now);
         }
     }
 
-    /// 누른 표면이 꺼진 글 입력을 켰다. `trust_fast`면 뗀 뒤 곧(TURN_ON_FAST) 켠 것을 글 커서 없이 누른 칸으로 본다:
-    /// Firefox만 그렇다. 칸을 누르면 뗀 뒤에 켜고 글 커서를 옛 자리나 0으로 알리기 때문이다. GTK 앱은 누른 칸을 누르는
-    /// 동안 켜므로, 뗀 뒤에 켠 칸은 앱이 스스로 옮긴 포커스일 수 있다(소프트웨어 앱은 탭을 누르면 4~50ms 뒤 검색 칸을
-    /// 켰다, TB375FC 2026-12-13): 글 커서가 누른 자리에 나올 때만 누른 칸이다
+    /// 누른 표면이 꺼진 글 입력을 켰다. `trust_fast`면 뗀 뒤 곧(TURN_ON_FAST) 켠 것을 글 커서 없이 누른 칸으로 본다
     fn enabled(&mut self, now: Instant, trust_fast: bool) {
-        let Some(press) = self.press.as_mut() else {
-            return;
-        };
-        match press.released {
-            None => press.on_field |= !std::mem::take(&mut press.focus_arrived),
-            Some(released) => {
-                let after = now.duration_since(released);
-                tracing::debug!(?after, "tap: field turned on after the release");
-                if after <= TURN_ON_FAST && trust_fast {
-                    self.tapped = true;
-                } else if after <= TURN_ON_WINDOW {
-                    // 늦게 켰다: 페이지가 스스로 옮긴 포커스일 수 있다. 글 커서가 누른 자리에 나오는지 본다
-                    press.enabled_again = true;
+        let mut cached_cursor = None;
+        {
+            let Some(press) = self.press.as_mut() else {
+                return;
+            };
+            match press.released {
+                None => {
+                    if !std::mem::take(&mut press.focus_arrived) {
+                        press.protocol_seen = true;
+                        press.on_field = true;
+                    }
+                }
+                Some(released) => {
+                    press.protocol_seen = true;
+                    let after = now.duration_since(released);
+                    tracing::debug!(?after, "tap: field turned on after the release");
+                    if after <= TURN_ON_FAST && trust_fast {
+                        self.tapped = true;
+                    } else if after <= TURN_ON_WINDOW {
+                        // 늦게 켰다: 페이지가 스스로 옮긴 포커스일 수 있다. 글 커서가 누른 자리에 나오는지 본다
+                        press.enabled_again = true;
+                        cached_cursor = press.cursor;
+                    }
                 }
             }
+        }
+        if let Some(rect) = cached_cursor {
+            self.cursor(rect, now);
         }
     }
 
@@ -485,9 +542,13 @@ impl TapWatch {
 
     /// 앱이 글 커서의 자리를 알렸다 (전역 좌표)
     fn cursor(&mut self, rect: Rectangle<i32, Logical>, now: Instant) {
-        let Some(press) = self.press.as_mut().filter(|press| press.enabled_again) else {
+        let Some(press) = self.press.as_mut() else {
             return;
         };
+        press.cursor = Some(rect);
+        if !press.enabled_again {
+            return;
+        }
         let within =
             |start: f64, from: i32, to: i32| f64::from(from) <= start && start < f64::from(to);
         press.on_field |= within(
@@ -500,6 +561,19 @@ impl TapWatch {
             rect.loc.x + CURSOR_RIGHT,
         );
         self.settle(now);
+    }
+
+    /// 프로토콜 켜기 요청 없이 조용히 끝난 유효한 짧은 탭이면(누른 자리, 포커스 진입 여부)를 돌려준다
+    fn quiet_released_tap(&self) -> Option<(Point<f64, Logical>, bool)> {
+        if self.tapped {
+            return None;
+        }
+        let press = self.press.as_ref()?;
+        if press.released.is_some() && !press.on_field && !press.protocol_seen {
+            Some((press.start, press.brought_focus))
+        } else {
+            None
+        }
     }
 
     /// 칸을 누른 것으로 알아봤고 뗐으면 알린다. 뗀 지 오래됐으면 앱이 스스로 한 일이다
@@ -749,7 +823,8 @@ impl BuntState {
             return Err(KeysRefused::Locked);
         }
         let place = self.key_place();
-        if !self.text_input_active() || !offered(self.secret_field(), place).contains(command) {
+        let secret = self.text_input_active() && self.secret_field();
+        if !offered(secret, place).contains(command) {
             return Err(KeysRefused::NotOffered(command));
         }
         if let Some(Hit::Send { keys, .. }) = shortcuts::action_of(command.shortcut(), place) {
@@ -802,6 +877,9 @@ impl BuntState {
         let locked = self.session_lock.is_locked();
         self.candidates.publish(locked);
         let active = !locked && self.text_input_active();
+        if !active {
+            self.osk.last_cursor = None;
+        }
         if active != self.osk.published {
             self.osk.published = active;
             tracing::debug!("text input {}", if active { "on" } else { "off" });
@@ -820,7 +898,7 @@ impl BuntState {
                 }
             }
         }
-        if std::mem::take(&mut self.osk.tap.tapped) && active {
+        if std::mem::take(&mut self.osk.tap.tapped) && active && !self.cross_screen.is_active() {
             tracing::debug!("text field tapped");
             for watcher in &self.osk.watchers {
                 watcher.tapped();
@@ -841,19 +919,99 @@ impl BuntState {
         surface: Option<&WlSurface>,
         focus_before: Option<&WlSurface>,
     ) {
+        self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
         let focus_arrived = self.keyboard_focus().as_ref() != focus_before;
         self.osk.tap.press(start, focus_arrived);
         self.osk.pressed = surface.cloned();
+    }
+
+    pub(crate) fn disable_requested(&mut self) {
+        self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
+        self.osk.last_cursor = None;
+    }
+
+    fn window_state_flags(&self, root: &WlSurface) -> Option<(bool, bool)> {
+        let window = self.window_for_surface(root)?;
+        let toplevel = window.toplevel()?;
+        Some(toplevel.with_pending_state(|pending| {
+            (
+                pending.states.contains(xdg_toplevel::State::Maximized),
+                pending.states.contains(xdg_toplevel::State::Fullscreen),
+            )
+        }))
+    }
+
+    fn active_text_input_matches(&self, target: &WlSurface) -> bool {
+        self.text_input_active()
+            && self
+                .seat
+                .text_input()
+                .focus()
+                .is_some_and(|focus| same_surface(target, &focus))
     }
 
     /// 누르기를 뗐다 (`end`는 뗀 자리, 전역 좌표)
     pub(crate) fn note_release(&mut self, end: Point<f64, Logical>) {
         let whole_field = self.pressed_terminal();
         self.osk.tap.release(end, whole_field, Instant::now());
+        let Some((start, brought_focus)) = self.osk.tap.quiet_released_tap() else {
+            return;
+        };
+        let Some(pressed) = self.osk.pressed.clone() else {
+            return;
+        };
+        if !self.active_text_input_matches(&pressed) {
+            return;
+        }
+        let root = self.root_surface(&pressed);
+        if let Some(window) = self.window_for_surface(&root) {
+            let (_, app_id) = crate::toplevels::title_and_app_id(&window);
+            if prefers_explicit_enable_protocol(&app_id) {
+                return;
+            }
+            if let Some(loc) = self.space.element_location(&window)
+                && start.y < f64::from(loc.y) + TITLEBAR_GUARD_Y
+            {
+                return;
+            }
+        }
+        if brought_focus
+            && let Some((cursor_root, rect)) = &self.osk.last_cursor
+            && cursor_root == &root
+            && start.y < f64::from(rect.loc.y - UNFOCUSED_CURSOR_ABOVE_GUARD)
+        {
+            return;
+        }
+        let flags_before = self.window_state_flags(&root);
+        self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
+        let turn = self.osk.quiet_tap_turn;
+        let result = self.loop_handle.insert_source(
+            Timer::from_duration(ACTIVE_RE_TAP_SETTLE),
+            move |_, _, state| {
+                if state.osk.quiet_tap_turn == turn
+                    && !state.session_lock.is_locked()
+                    && !state.cross_screen.is_active()
+                    && !state.human_grab()
+                    && !state.seat.get_touch().is_some_and(|t| t.is_grabbed())
+                    && state.active_text_input_matches(&pressed)
+                    && state.window_state_flags(&root) == flags_before
+                {
+                    tracing::debug!("tap: active text-input surface tapped quietly; showing osk");
+                    state.osk.tap.tapped = true;
+                    state.publish_text_input();
+                    let _ = state.display_handle.flush_clients();
+                }
+                TimeoutAction::Drop
+            },
+        );
+        if let Err(err) = result {
+            tracing::warn!("failed to schedule active text-input tap settle timer: {err}");
+        }
     }
 
     /// 누르기를 그만뒀다
     pub(crate) fn note_press_cancelled(&mut self) {
+        self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
         self.osk.tap.cancel();
     }
 
@@ -876,6 +1034,7 @@ impl BuntState {
 
     /// 포커스를 가진 앱이 글 입력을 켜는 요청(enable)을 보냈다 (ime.rs)
     pub(crate) fn enable_requested(&mut self, text_input: &ZwpTextInputV3) {
+        self.osk.quiet_tap_turn = self.osk.quiet_tap_turn.wrapping_add(1);
         // enable은 앞의 상태를 지운다(text-input-v3). 앱이 내용의 종류를 다시 알리지 않으면 보통 칸이다
         if self.osk.secret.as_ref() == Some(&text_input.id()) {
             self.osk.secret = None;
@@ -898,9 +1057,9 @@ impl BuntState {
         {
             let trust_fast = self
                 .window_for_surface(&self.root_surface(pressed))
-                .is_some_and(|window| {
+                .is_none_or(|window| {
                     let (_, app_id) = crate::toplevels::title_and_app_id(&window);
-                    app_id.starts_with("firefox")
+                    trusts_fast_enable(&app_id)
                 });
             self.osk.tap.enabled(Instant::now(), trust_fast);
         }
@@ -921,13 +1080,17 @@ impl BuntState {
         if height <= 0 {
             return;
         }
-        let origin = self
+        let focus_and_origin = self
             .seat
             .text_input()
             .focus()
-            .and_then(|focus| self.surface_origin(&focus));
-        if let Some(origin) = origin {
+            .and_then(|focus| {
+                let origin = self.surface_origin(&focus)?;
+                Some((self.root_surface(&focus), origin))
+            });
+        if let Some((root, origin)) = focus_and_origin {
             let rect = Rectangle::new((origin.x + x, origin.y + y).into(), (width, height).into());
+            self.osk.last_cursor = Some((root, rect));
             self.osk.tap.cursor(rect, Instant::now());
         }
     }
@@ -951,7 +1114,17 @@ impl BuntState {
                     .as_ref(),
             )
         })?;
+        self.osk.last_shown_at.set(Some(Instant::now()));
         Some(output_geo.loc.y + geo.loc.y + top.clamp(0, geo.size.h))
+    }
+
+    pub(crate) fn keyboard_active_or_cooling(&self, output: &Output) -> bool {
+        self.keyboard_top(output).is_some()
+            || self
+                .osk
+                .last_shown_at
+                .get()
+                .is_some_and(|at| at.elapsed() <= Duration::from_millis(350))
     }
 
     /// 그 점에서 포인터가 화면 키보드에 가는지. 에이전트의 화면 좌표 누르기를 거절할 때 쓴다 (agent.rs)
@@ -1706,5 +1879,58 @@ mod tests {
             )],
         };
         assert_eq!(input_top(Some(&subtract_only)), None);
+    }
+
+    #[test]
+    fn cursor_reported_before_enable_counts_for_late_or_gtk_enable() {
+        let mut tap = Tap::gtk();
+        tap.press()
+            .release()
+            .wait(Duration::from_millis(5))
+            .cursor(295)
+            .enable();
+        assert!(tap.tapped());
+    }
+
+    #[test]
+    fn quiet_tap_only_triggers_when_no_enable_protocol_ran() {
+        let mut tap = Tap::new();
+        tap.press().release();
+        assert_eq!(
+            tap.watch.quiet_released_tap(),
+            Some((Point::from((100.0, 300.0)), false))
+        );
+        // 포커스 진입 직후의 자동 복원 enable은 quiet_released_tap을 막지 않는다
+        let mut unfocused = Tap::new();
+        unfocused.press_bringing_focus().enable().commit().release();
+        assert_eq!(
+            unfocused.watch.quiet_released_tap(),
+            Some((Point::from((100.0, 300.0)), true))
+        );
+        // Firefox처럼 명시적 enable_again이 왔으나 커서가 먼 경우는 프로토콜이 이미 거절했으므로 조용한 탭이 아니다
+        let mut rejected = Tap::new();
+        rejected.press().release().enable_again().cursor(600);
+        assert!(!rejected.tapped());
+        assert_eq!(rejected.watch.quiet_released_tap(), None);
+    }
+
+    #[test]
+    fn fast_enable_trusts_web_electron_qt_and_guards_native_gtk4() {
+        for id in [
+            "qq",
+            "wechat",
+            "code",
+            "chatgpt",
+            "antigravity-app",
+            "clash-verge",
+            "cc-switch",
+            "chromium",
+            "firefox",
+            "",
+        ] {
+            assert!(trusts_fast_enable(id), "{id}");
+        }
+        assert!(!trusts_fast_enable("org.gnome.Software"));
+        assert!(!trusts_fast_enable("org.buntos.Settings"));
     }
 }

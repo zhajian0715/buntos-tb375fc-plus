@@ -51,6 +51,7 @@ mod polkit_agent;
 mod popups;
 mod power;
 mod recording;
+mod rotation;
 mod screenshot;
 mod sound;
 mod status_items;
@@ -104,6 +105,18 @@ const INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
 /// 셸 설정 (data/org.buntos.shell.gschema.xml). 시스템 설정의 메뉴 막대, 데스크탑 및 Dock 페이지가 바꾼다
 const SHELL_SCHEMA: &str = "org.buntos.shell";
 
+// On the TB375FC a GL program evicted between focus changes takes time
+// to link again even when Mesa finds its NIR on disk. Keep the finite
+// timeout selected by the launcher local to the shell.
+fn app_launch_context(display: &gtk::gdk::Display) -> gtk::gdk::AppLaunchContext {
+    let context = display.app_launch_context();
+    if std::env::var_os("BUNT_SHELL_LOCAL_CACHE").is_some() {
+        context.unsetenv("GSK_CACHE_TIMEOUT");
+        context.unsetenv("BUNT_SHELL_LOCAL_CACHE");
+    }
+    context
+}
+
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id(APP_ID)
@@ -143,6 +156,7 @@ fn main() -> glib::ExitCode {
             power: Power::start(),
             sound: Sound::start(),
             stay_awake: StayAwake::start(),
+            rotation: rotation::Rotation::start(),
         };
         // 배터리가 20, 10, 5 %로 내려가면 알린다
         crate::power::watch_low_battery(&services.power, &tr);
@@ -160,6 +174,7 @@ fn main() -> glib::ExitCode {
             &notifications,
             &services,
             &input_sources,
+            keyboard.as_ref(),
         );
         // 보조 디스플레이의 메뉴 막대 (화면마다 메뉴 막대가 있다)
         menubar::follow_secondary_displays(
@@ -169,6 +184,7 @@ fn main() -> glib::ExitCode {
             &notifications,
             &services,
             &input_sources,
+            keyboard.as_ref(),
         );
         let clipboard_history = clipboard::ClipboardHistory::start();
         let launcher = Launcher::new(app, &tr, toplevels.as_ref(), &clipboard_history);
@@ -185,7 +201,7 @@ fn main() -> glib::ExitCode {
             screenshot::share_options(&settings);
             minimized::share_effect(&settings);
         }
-        add_control_actions(app, &screenshot_toolbar, &launcher);
+        add_control_actions(app, &screenshot_toolbar, &launcher, keyboard.as_ref());
         // 음량 키의 표시
         let volume_hud = volume_hud::VolumeHud::start(app, &tr, &services.sound);
         compositor::follow_shortcuts(
@@ -218,7 +234,12 @@ fn main() -> glib::ExitCode {
 }
 
 /// 제어 센터의 단추가 부르는 동작 (controls.rs). 화면 잠금과 잠자기는 로고 메뉴의 것을 쓴다(session.rs)
-fn add_control_actions(app: &gtk::Application, toolbar: &screenshot::Toolbar, launcher: &Launcher) {
+fn add_control_actions(
+    app: &gtk::Application,
+    toolbar: &screenshot::Toolbar,
+    launcher: &Launcher,
+    keyboard: Option<&osk::Osk>,
+) {
     let shots = toolbar.clone();
     let screenshot = gio::ActionEntry::builder("screenshot")
         .activate(move |_, _, _| shots.open_for(false))
@@ -232,6 +253,12 @@ fn add_control_actions(app: &gtk::Application, toolbar: &screenshot::Toolbar, la
         .activate(move |_, _, _| launcher.show_clipboard())
         .build();
     app.add_action_entries([screenshot, recording, clipboard]);
+    if let Some(keyboard) = keyboard.cloned() {
+        let toggle_osk = gio::ActionEntry::builder("toggle-keyboard")
+            .activate(move |_, _, _| keyboard.toggle())
+            .build();
+        app.add_action_entries([toggle_osk]);
+    }
 }
 
 fn load_style() {

@@ -439,7 +439,10 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for BuntState {
                     state.preedit.reset();
                     state.enable_requested(resource);
                 }
-                zwp_text_input_v3::Request::Disable => state.preedit.reset(),
+                zwp_text_input_v3::Request::Disable => {
+                    state.preedit.reset();
+                    state.disable_requested();
+                }
                 zwp_text_input_v3::Request::SetCursorRectangle {
                     x,
                     y,

@@ -216,10 +216,44 @@ macro_rules! forward_other_touch_events {
     };
 }
 
+/// 창을 끌어 화면 가장자리에서 놓았을 때의 스냅 동작
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapTarget {
+    Left,
+    Right,
+    Maximize,
+}
+
+const SNAP_DRAG_MIN: f64 = 10.0;
+const SNAP_SIDE_BAND: f64 = 16.0;
+const SNAP_TOP_BAND: f64 = 8.0;
+
+pub(crate) fn edge_snap_target(
+    at: Point<f64, Logical>,
+    screen: Rectangle<i32, Logical>,
+    window_top: Option<i32>,
+) -> Option<SnapTarget> {
+    let bounds = screen.to_f64();
+    if !bounds.contains(at) {
+        return None;
+    }
+    if at.x < bounds.loc.x + SNAP_SIDE_BAND {
+        Some(SnapTarget::Left)
+    } else if at.x >= bounds.loc.x + bounds.size.w - SNAP_SIDE_BAND {
+        Some(SnapTarget::Right)
+    } else if at.y <= f64::from(window_top.unwrap_or(screen.loc.y)) + SNAP_TOP_BAND {
+        Some(SnapTarget::Maximize)
+    } else {
+        None
+    }
+}
+
 pub struct MoveSurfaceGrab {
     pub start_data: PointerGrabStartData<BuntState>,
     pub window: Window,
     pub initial_window_location: Point<i32, Logical>,
+    pub moved: bool,
+    pub last_location: Point<f64, Logical>,
 }
 
 impl PointerGrab<BuntState> for MoveSurfaceGrab {
@@ -232,11 +266,16 @@ impl PointerGrab<BuntState> for MoveSurfaceGrab {
     ) {
         // 그랩 중에는 어떤 클라이언트도 포인터 포커스를 받지 않는다
         handle.motion(data, None, event);
+        let delta = event.location - self.start_data.location;
+        if delta.x.hypot(delta.y) >= SNAP_DRAG_MIN {
+            self.moved = true;
+        }
+        self.last_location = event.location;
         drag_window(
             data,
             &self.window,
             self.initial_window_location,
-            event.location - self.start_data.location,
+            delta,
             event.location,
         );
     }
@@ -249,7 +288,12 @@ impl PointerGrab<BuntState> for MoveSurfaceGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&BTN_LEFT) {
+            let window = self.window.clone();
+            let snap = self.moved.then_some(self.last_location);
             handle.unset_grab(self, data, event.serial, event.time, true);
+            if let Some(at) = snap {
+                data.snap_dragged_window(&window, at);
+            }
         }
     }
 
@@ -263,6 +307,8 @@ pub struct TouchMoveSurfaceGrab {
     pub start_data: TouchGrabStartData<BuntState>,
     pub window: Window,
     pub initial_window_location: Point<i32, Logical>,
+    pub moved: bool,
+    pub last_location: Point<f64, Logical>,
 }
 
 impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
@@ -278,16 +324,90 @@ impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
             handle.motion(data, focus, event, seq);
             return;
         }
+        let delta = event.location - self.start_data.location;
+        if delta.x.hypot(delta.y) >= SNAP_DRAG_MIN {
+            self.moved = true;
+        }
+        self.last_location = event.location;
         drag_window(
             data,
             &self.window,
             self.initial_window_location,
-            event.location - self.start_data.location,
+            delta,
             event.location,
         );
     }
 
-    forward_other_touch_events!();
+    fn down(
+        &mut self,
+        _data: &mut BuntState,
+        _handle: &mut TouchInnerHandle<'_, BuntState>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        _event: &DownEvent,
+        _seq: Serial,
+    ) {
+    }
+
+    fn up(
+        &mut self,
+        data: &mut BuntState,
+        handle: &mut TouchInnerHandle<'_, BuntState>,
+        event: &UpEvent,
+        seq: Serial,
+    ) {
+        handle.up(data, event, seq);
+        if event.slot == self.start_data.slot {
+            let window = self.window.clone();
+            let snap = self.moved.then_some(self.last_location);
+            handle.unset_grab(self, data);
+            if let Some(at) = snap {
+                data.snap_dragged_window(&window, at);
+            }
+        }
+    }
+
+    fn frame(
+        &mut self,
+        data: &mut BuntState,
+        handle: &mut TouchInnerHandle<'_, BuntState>,
+        seq: Serial,
+    ) {
+        handle.frame(data, seq);
+    }
+
+    fn cancel(
+        &mut self,
+        data: &mut BuntState,
+        handle: &mut TouchInnerHandle<'_, BuntState>,
+        seq: Serial,
+    ) {
+        handle.cancel(data, seq);
+        handle.unset_grab(self, data);
+    }
+
+    fn shape(
+        &mut self,
+        data: &mut BuntState,
+        handle: &mut TouchInnerHandle<'_, BuntState>,
+        event: &ShapeEvent,
+        seq: Serial,
+    ) {
+        handle.shape(data, event, seq);
+    }
+
+    fn orientation(
+        &mut self,
+        data: &mut BuntState,
+        handle: &mut TouchInnerHandle<'_, BuntState>,
+        event: &OrientationEvent,
+        seq: Serial,
+    ) {
+        handle.orientation(data, event, seq);
+    }
+
+    fn start_data(&self) -> &TouchGrabStartData<BuntState> {
+        &self.start_data
+    }
 
     fn unset(&mut self, _data: &mut BuntState) {}
 }
@@ -767,6 +887,27 @@ mod tests {
                 Some(28)
             ),
             Size::from((400, 372))
+        );
+    }
+
+    #[test]
+    fn edge_snap_detects_left_right_and_menubar_top() {
+        let screen = rect(0, 0, 1472, 920);
+        assert_eq!(
+            edge_snap_target((4.0, 400.0).into(), screen, Some(28)),
+            Some(SnapTarget::Left)
+        );
+        assert_eq!(
+            edge_snap_target((1468.0, 400.0).into(), screen, Some(28)),
+            Some(SnapTarget::Right)
+        );
+        assert_eq!(
+            edge_snap_target((600.0, 32.0).into(), screen, Some(28)),
+            Some(SnapTarget::Maximize)
+        );
+        assert_eq!(
+            edge_snap_target((600.0, 120.0).into(), screen, Some(28)),
+            None
         );
     }
 }

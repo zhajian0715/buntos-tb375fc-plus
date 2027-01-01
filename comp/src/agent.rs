@@ -394,7 +394,7 @@ impl BuntState {
 
     /// 사람이 시작한 포인터 잡기(옮기기, 크기 바꾸기, 메뉴, 끌어 놓기)나 스크린샷 영역 고르기가 있는지. 에이전트의
     /// 누르기·키로 연 메뉴의 잡기는 그 serial로 가린다: 에이전트는 제가 연 메뉴의 항목을 누를 수 있다
-    fn human_grab(&self) -> bool {
+    pub(crate) fn human_grab(&self) -> bool {
         self.screenshot_area.is_some()
             || self.seat.get_pointer().is_some_and(|pointer| {
                 pointer.is_grabbed()
@@ -634,7 +634,7 @@ impl BuntState {
         }
     }
 
-    fn auth_dialog_open(&self) -> bool {
+    pub(crate) fn auth_dialog_open(&self) -> bool {
         self.space.outputs().any(|output| {
             layer_map_for_output(output)
                 .layers()

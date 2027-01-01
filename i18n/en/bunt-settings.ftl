@@ -69,6 +69,9 @@ about-processor-model = { $model }, { $count ->
 }
 about-memory = Memory
 about-disk = Storage
+about-storage-total = Total Linux storage
+about-storage-root = System (/)
+about-storage-data = Data (~/Data)
 about-disk-free = { $free } available of { $total }
 about-display = Display
 about-display-mode = { $width } × { $height }, { $refresh } Hz
