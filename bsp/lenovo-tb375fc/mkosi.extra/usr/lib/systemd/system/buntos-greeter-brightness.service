@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Set comfortable TB375FC greeter brightness before login
+After=systemd-modules-load.service systemd-backlight@backlight:backlight.service
+Before=greetd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/buntos/greeter-brightness
+
+[Install]
+WantedBy=multi-user.target

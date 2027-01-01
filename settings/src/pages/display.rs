@@ -359,9 +359,14 @@ fn name_args(name: &str) -> FluentArgs<'static> {
     args
 }
 
-/// 내장 화면 밝기 장치 (이름, 지금 값, 최댓값)
+/// 내장 화면 밝기 장치 (이름, 지금 값, 최댓값; 결정적 선택: "backlight" 우선)
 fn backlight() -> Option<(String, u32, u32)> {
-    let entry = std::fs::read_dir(BACKLIGHT_DIR).ok()?.flatten().next()?;
+    let mut entries: Vec<_> = std::fs::read_dir(BACKLIGHT_DIR).ok()?.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    let entry = entries
+        .iter()
+        .find(|entry| entry.file_name() == "backlight")
+        .or_else(|| entries.first())?;
     let read = |file: &str| -> Option<u32> {
         std::fs::read_to_string(entry.path().join(file))
             .ok()?

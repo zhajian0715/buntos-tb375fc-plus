@@ -3,183 +3,503 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Auto-brightness from the SCP light sensor (tb375fc-als).
 
-Runs as a user service while ~/.config/buntos/auto-brightness exists. Every second it reads lux, maps it
-to 5-90 % of the backlight maximum (never fully dark, never full) and fades the backlight there.
-Small changes in light are ignored. A change it did not make is the user's preference: once it holds
-still it becomes a lasting offset on the curve (saved in ~/.config/buntos/auto-brightness).
-Nothing is done while the backlight is 0 (screen off) or the session is not the active one (another
-session in front): then a change of brightness is not taken as the user's either.
+Runs as a user service while ~/.config/buntos/auto-brightness exists (the enable marker).
+User manual brightness offsets are stored separately in ~/.config/buntos/auto-brightness-offset
+(with automatic one-time migration from legacy numeric values in ~/.config/buntos/auto-brightness)
+so toggling auto-brightness off never races with daemon writes.
 
-Changed (2026-12-14, tested on the TB375FC): it read the light every 5 s and wanted two readings in a
-row, so the screen followed 10-15 s late, and a fade was at most 12 even steps of raw level in 1.4 s,
-which looked like jumps, most of all when dimming. Now it reads every second and follows a change of
-about 1.6x after 2 readings when it gets brighter and 3 when it gets darker (a hand or a shadow passes),
-and fades in perceived lightness (gamma) with an ease in and out, writing about every TICK seconds
-through logind (which keeps the check that only the session in front sets it). The brightness sliders
-of the control centre and System Settings follow what it writes.
+Key stability guarantees (TB375FC):
+- Uses a persistent D-Bus system bus connection (gi.repository.Gio) instead of spawning busctl
+  at 33 Hz, and listens to logind PrepareForSleep to abort fades immediately on suspend/resume.
+- Checks both backlight brightness == 0 AND bl_power != 0 (idle DPMS blanking) before sampling
+  and on every fade tick, preventing hidden fades or false offset learning while the panel is off.
+- Applies in_illuminance_scale, a 5-sample sliding median filter, a 6-second sustained-zero
+  darkness guard (rejecting transient sensor/shadow dips to 0), asymmetric log-lux hysteresis,
+  and a >=4% dead-band so steady indoor light never oscillates.
+- Respects /sys/class/backlight/<dev>/scale: fades linearly in level space when the kernel
+  backlight table is already non-linear (perceptual), avoiding double-gamma crushing at low levels.
 """
-import glob, math, os, subprocess, time
+
+from collections import deque
+import glob
+import math
+import os
+import subprocess
+import tempfile
+import time
+
+try:
+    import gi
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import Gio, GLib
+    HAS_GIO = True
+except Exception:
+    Gio = None
+    GLib = None
+    HAS_GIO = False
 
 CONF = os.path.expanduser("~/.config/buntos/auto-brightness")
-FLOOR, CEIL = 0.05, 0.90
-CHECK = 1.0     # seconds between light readings
-IDLE = 5.0      # ... while the backlight is 0 (screen off)
-STEP_LOG = 0.2  # a change of about 1.6x in light before the screen follows
-SETTLE_UP = 2   # ... seen on this many readings in a row when it gets brighter
-SETTLE_DOWN = 3  # ... and this many when it gets darker
-HOLD = 1        # a brightness we did not write must read the same this many more times before it is learned
-FADE = 1.5      # the longest fade, seconds: a change of FADE_SPAN or more in perceived lightness
-FADE_MIN = 0.5  # the shortest fade
+OFFSET_CONF = os.path.expanduser("~/.config/buntos/auto-brightness-offset")
+
+FLOOR = 0.05
+CEIL = 0.90
+CHECK = 0.5          # seconds between light readings (aligned with poll_ms=500)
+IDLE = 2.0           # seconds between checks while panel is blanked/off or sleeping
+MEDIAN_WINDOW = 5    # sliding median window (2.5 s at CHECK=0.5 s)
+STEP_LOG_UP = 0.18   # ~1.51x brighter required before raising brightness
+STEP_LOG_DOWN = 0.25 # ~1.78x darker required before lowering brightness
+SETTLE_UP = 3        # consecutive ticks brighter (~1.5 s)
+SETTLE_DOWN = 6      # consecutive ticks darker (~3.0 s)
+ZERO_GUARD_SECS = 6.0  # require sustained 0 lux before dropping from lit anchor to dark
+DEADBAND_FRAC = 0.04   # >= 4% of max_brightness before moving (4 steps on 0..100)
+HOLD = 4             # consecutive identical ticks (~2.0 s) before learning manual offset
+RESUME_GRACE_SECS = 2.5  # suppress ALS moves & offset learning immediately after wake
+FADE = 1.4
+FADE_MIN = 0.45
 FADE_SPAN = 0.3
-TICK = 0.03     # aim for one write this often during a fade (each write starts busctl)
-GAMMA = 2.2     # fade evenly in perceived lightness, not in raw backlight levels
+TICK = 0.03
+GAMMA_LINEAR_PANEL = 2.2
 LOG_TOP = math.log10(3001)
 
-def sensor():
-    for name in glob.glob("/sys/bus/iio/devices/*/name"):
-        if open(name).read().strip() == "tb375fc-als":
-            return os.path.dirname(name)
+
+
+def _read_text(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+def find_sensor(iio_root="/sys/bus/iio/devices"):
+    for name in sorted(glob.glob(os.path.join(iio_root, "*", "name"))):
+        try:
+            if _read_text(name) == "tb375fc-als":
+                return os.path.dirname(name)
+        except OSError:
+            continue
     return None
 
-def backlight():
-    devs = sorted(glob.glob("/sys/class/backlight/*"))
+
+def select_backlight(backlight_root="/sys/class/backlight"):
+    """Deterministically pick the internal backlight device (prefer 'backlight', else sorted first)."""
+    devs = sorted(glob.glob(os.path.join(backlight_root, "*")))
     if not devs:
         return None
-    dev = devs[0]
-    return dev, os.path.basename(dev), int(open(dev + "/max_brightness").read())
+    preferred = os.path.join(backlight_root, "backlight")
+    dev = preferred if preferred in devs else devs[0]
+    try:
+        mx = int(_read_text(os.path.join(dev, "max_brightness")))
+    except (OSError, ValueError):
+        return None
+    if mx <= 0:
+        return None
+    scale = "unknown"
+    try:
+        scale = _read_text(os.path.join(dev, "scale"))
+    except OSError:
+        pass
+    return dev, os.path.basename(dev), mx, scale
 
-def session():
-    out = subprocess.run(["busctl", "get-property", "org.freedesktop.login1",
-                          "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User",
-                          "Display"], capture_output=True, text=True).stdout.split()
-    out = out[-1].strip('"') if len(out) >= 3 else ""
-    return out if out.startswith("/") else None
 
-def active(path):
-    """The session is the one in front (logind Session.Active)"""
-    out = subprocess.run(["busctl", "get-property", "org.freedesktop.login1", path,
-                          "org.freedesktop.login1.Session", "Active"],
-                         capture_output=True, text=True).stdout.split()
-    return out[-1:] == ["true"]
+def read_bl_power(dev):
+    """Return integer bl_power (0 == FB_BLANK_UNBLANK / on). Missing file defaults to 0."""
+    try:
+        return int(_read_text(os.path.join(dev, "bl_power")))
+    except (OSError, ValueError):
+        return 0
+
+
+def read_lux(als_dir):
+    raw = float(_read_text(os.path.join(als_dir, "in_illuminance_raw")))
+    scale = 1.0
+    try:
+        scale = float(_read_text(os.path.join(als_dir, "in_illuminance_scale")))
+    except (OSError, ValueError):
+        pass
+    return max(0.0, raw * scale)
+
 
 def curve(level, offset):
-    # level is log10(lux + 1). Log scale: ~1 lux dark room -> low end, ~3000 lux bright indoor/window -> top
     return min(1.0, max(0.0, level / LOG_TOP + offset))
 
-def read_offset():
+
+def read_and_migrate_offset(conf_path=CONF, offset_path=OFFSET_CONF):
+    """Read offset from offset_path; if absent, migrate legacy numeric value from conf_path."""
     try:
-        return float(open(CONF).read().strip() or 0)
+        val = float(_read_text(offset_path))
+        return max(-0.6, min(0.6, val))
     except (OSError, ValueError):
-        return 0.0
+        pass
+    try:
+        raw = _read_text(conf_path)
+        if raw:
+            val = max(-0.6, min(0.6, float(raw)))
+            save_offset(val, offset_path)
+            return val
+    except (OSError, ValueError):
+        pass
+    return 0.0
 
-def set_level(path, name, value):
-    return subprocess.run(["busctl", "call", "org.freedesktop.login1", path,
-                           "org.freedesktop.login1.Session", "SetBrightness", "ssu",
-                           "backlight", name, str(value)], capture_output=True).returncode == 0
 
-def fade(dev, name, mx, path, cur, want):
-    """Fade from cur to want in perceived lightness with an ease in and out. Returns the last level
-    written, or None if logind refused. Stops early when someone else moves the brightness."""
-    a, b = (cur / mx) ** (1 / GAMMA), (want / mx) ** (1 / GAMMA)
+def save_offset(offset, offset_path=OFFSET_CONF):
+    """Atomically persist manual brightness offset without touching the enable marker file."""
+    parent = os.path.dirname(offset_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".auto-brightness-offset.", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"{offset:.3f}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, offset_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def compute_fade_steps(cur, want, mx, panel_scale="non-linear"):
+    """Compute smoothstep fade targets from cur to want.
+
+    When panel_scale == 'non-linear' (kernel PWM curve is already perceptual), fade linearly
+    in level space (gamma = 1.0) so low brightness levels are not crushed.
+    """
+    if cur == want or mx <= 0:
+        return [], 0.0
+    gamma = 1.0 if panel_scale == "non-linear" else GAMMA_LINEAR_PANEL
+    a = (max(0, cur) / mx) ** (1.0 / gamma)
+    b = (max(0, want) / mx) ** (1.0 / gamma)
     length = FADE_MIN + (FADE - FADE_MIN) * min(1.0, abs(b - a) / FADE_SPAN)
     steps = max(1, min(abs(want - cur), round(length / TICK)))
-    start, last = time.monotonic(), cur
+    targets = []
+    last = cur
     for i in range(1, steps + 1):
         t = i / steps
-        t = t * t * (3 - 2 * t)
-        new = want if i == steps else max(1, round(mx * (a + (b - a) * t) ** GAMMA))
+        t = t * t * (3.0 - 2.0 * t)
+        if i == steps:
+            new = want
+        else:
+            new = max(1, min(mx, round(mx * ((a + (b - a) * t) ** gamma))))
         if new != last:
-            if not set_level(path, name, new):
-                return None
+            targets.append((length * i / steps, new))
             last = new
-        delay = start + length * i / steps - time.monotonic()
+    return targets, length
+
+
+class LogindClient:
+    """Persistent system D-Bus client for org.freedesktop.login1 with PrepareForSleep tracking."""
+
+    def __init__(self):
+        self.bus = None
+        self.sleeping = False
+        self.resume_until = 0.0
+        self._sub_id = None
+        if HAS_GIO:
+            try:
+                self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+                self._sub_id = self.bus.signal_subscribe(
+                    "org.freedesktop.login1",
+                    "org.freedesktop.login1.Manager",
+                    "PrepareForSleep",
+                    "/org/freedesktop/login1",
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_prepare_for_sleep,
+                )
+            except Exception:
+                self.bus = None
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            going_to_sleep = bool(params.unpack()[0])
+        except Exception:
+            return
+        self.sleeping = going_to_sleep
+        if not going_to_sleep:
+            self.resume_until = time.monotonic() + RESUME_GRACE_SECS
+
+    def pump_events(self):
+        if not HAS_GIO:
+            return
+        ctx = GLib.MainContext.default()
+        while ctx.pending():
+            ctx.iteration(False)
+
+    def in_resume_grace(self, now=None):
+        now = time.monotonic() if now is None else now
+        return self.sleeping or now < self.resume_until
+
+    def session_path(self):
+        if self.bus is not None:
+            try:
+                res = self.bus.call_sync(
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1/user/self",
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.freedesktop.login1.User", "Display")),
+                    GLib.VariantType("(v)"),
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+                display = res.unpack()[0]
+                if isinstance(display, (tuple, list)) and len(display) >= 2:
+                    path = str(display[1])
+                    if path.startswith("/"):
+                        return path
+            except Exception:
+                pass
+        out = subprocess.run(
+            [
+                "busctl", "get-property", "org.freedesktop.login1",
+                "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User", "Display",
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        out = out[-1].strip('"') if len(out) >= 3 else ""
+        return out if out.startswith("/") else None
+
+    def is_active(self, path):
+        if not path:
+            return False
+        if self.bus is not None:
+            try:
+                res = self.bus.call_sync(
+                    "org.freedesktop.login1",
+                    path,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.freedesktop.login1.Session", "Active")),
+                    GLib.VariantType("(v)"),
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+                return bool(res.unpack()[0])
+            except Exception:
+                return False
+        out = subprocess.run(
+            [
+                "busctl", "get-property", "org.freedesktop.login1",
+                path, "org.freedesktop.login1.Session", "Active",
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        return out[-1:] == ["true"]
+
+    def set_brightness(self, path, name, value):
+        if not path:
+            return False
+        if self.bus is not None:
+            try:
+                self.bus.call_sync(
+                    "org.freedesktop.login1",
+                    path,
+                    "org.freedesktop.login1.Session",
+                    "SetBrightness",
+                    GLib.Variant("(ssu)", ("backlight", name, int(value))),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+                return True
+            except Exception:
+                return False
+        return (
+            subprocess.run(
+                [
+                    "busctl", "call", "org.freedesktop.login1", path,
+                    "org.freedesktop.login1.Session", "SetBrightness", "ssu",
+                    "backlight", name, str(int(value)),
+                ],
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+
+
+class AutoBrightnessController:
+    """Pure state machine for ALS filtering, hysteresis, zero-glitch guard, and manual offset learning."""
+
+    def __init__(self, mx, offset=0.0):
+        self.mx = mx
+        self.offset = max(-0.6, min(0.6, offset))
+        self.samples = deque(maxlen=MEDIAN_WINDOW)
+        self.anchor = None
+        self.ours = None
+        self.recent = []
+        self.foreign = None
+        self.held = 0
+        self.zero_since = None
+
+    def reset_for_blank_or_sleep(self):
+        self.ours = None
+        self.foreign = None
+        self.held = 0
+        self.recent.clear()
+        self.samples.clear()
+        self.zero_since = None
+
+    def step(self, lux, cur, bl_power, now, is_active, in_resume_grace=False):
+        """Process one tick. Returns (action, value) where action is 'none', 'set', or 'learned'."""
+        if bl_power != 0 or cur <= 0 or in_resume_grace:
+            self.reset_for_blank_or_sleep()
+            return ("none", None)
+
+        # Transient zero-lux guard when coming from a lit environment.
+        if lux <= 0.0 and self.anchor is not None and self.anchor > 0.5:
+            if self.zero_since is None:
+                self.zero_since = now
+            if now - self.zero_since < ZERO_GUARD_SECS:
+                return ("none", None)
+        else:
+            self.zero_since = None
+
+        level = math.log10(max(lux, 0.0) + 1.0)
+        self.samples.append(level)
+        filtered = sorted(self.samples)[len(self.samples) // 2]
+
+        # Detect external (user slider) change.
+        if self.ours is not None and abs(cur - self.ours) >= 2:
+            if self.foreign is None or abs(cur - self.foreign) >= 2:
+                self.foreign = cur
+                self.held = 0
+                return ("none", None)
+            self.held += 1
+            if self.held < HOLD:
+                return ("none", None)
+            self.foreign = None
+            self.held = 0
+            if not is_active:
+                self.ours = None
+                return ("none", None)
+            frac = (cur / self.mx - FLOOR) / (CEIL - FLOOR)
+            self.offset = max(-0.6, min(0.6, frac - curve(filtered, 0.0)))
+            self.ours = cur
+            self.anchor = filtered
+            self.recent.clear()
+            return ("learned", self.offset)
+
+        self.foreign = None
+        self.held = 0
+
+        # Asymmetric hysteresis on filtered log-lux.
+        if self.anchor is None:
+            self.anchor = filtered
+        else:
+            delta = filtered - self.anchor
+            step_thresh = STEP_LOG_UP if delta > 0 else STEP_LOG_DOWN
+            if abs(delta) >= step_thresh:
+                if self.recent and (self.recent[-1] > self.anchor) != (filtered > self.anchor):
+                    self.recent.clear()
+                self.recent.append(filtered)
+                needed = SETTLE_UP if delta > 0 else SETTLE_DOWN
+                if len(self.recent) < needed:
+                    return ("none", None)
+                self.anchor = sorted(self.recent)[len(self.recent) // 2]
+                self.recent.clear()
+            else:
+                self.recent.clear()
+                if self.ours is not None:
+                    return ("none", None)
+
+        want = max(1, min(self.mx, round((FLOOR + curve(self.anchor, self.offset) * (CEIL - FLOOR)) * self.mx)))
+        deadband = max(3, round(self.mx * DEADBAND_FRAC))
+        if self.ours is not None and abs(want - cur) < deadband:
+            return ("none", None)
+        if not is_active:
+            return ("none", None)
+        if want == cur:
+            self.ours = cur
+            return ("none", None)
+        return ("set", want)
+
+
+def fade(dev, name, mx, panel_scale, client, path, cur, want):
+    """Fade from cur to want, aborting immediately on sleep, bl_power != 0, or user takeover."""
+    targets, _ = compute_fade_steps(cur, want, mx, panel_scale)
+    if not targets:
+        return cur
+    start = time.monotonic()
+    last = cur
+    for target_time, new in targets:
+        client.pump_events()
+        if client.in_resume_grace() or read_bl_power(dev) != 0 or not os.path.exists(CONF):
+            return None
+        if not client.set_brightness(path, name, new):
+            return None
+        last = new
+        delay = start + target_time - time.monotonic()
         if delay > 0:
             time.sleep(delay)
-        # the user took over during the fade
         try:
-            if abs(int(open(dev + "/brightness").read()) - last) >= 2:
+            if read_bl_power(dev) != 0:
+                return None
+            actual = int(_read_text(os.path.join(dev, "brightness")))
+            if actual == 0 or abs(actual - last) >= 2:
                 break
         except (OSError, ValueError):
             break
     return last
 
+
 def main():
-    found = backlight()
+    found = select_backlight()
     if not found:
         return
-    dev, name, mx = found
-    offset, anchor, ours, path = read_offset(), None, None, None
-    recent = []          # light readings (log) that differ from the anchor, all on one side
-    foreign, held = None, 0
-    cur = None
+    dev, name, mx, panel_scale = found
+    client = LogindClient()
+    ctrl = AutoBrightnessController(mx, offset=read_and_migrate_offset())
+    path = None
+    blank_or_idle = False
+
     while os.path.exists(CONF):
-        time.sleep(IDLE if cur == 0 else CHECK)
-        als = sensor()
+        time.sleep(IDLE if blank_or_idle else CHECK)
+        client.pump_events()
+        if not os.path.exists(CONF):
+            break
+        als = find_sensor()
         if not als:
             continue
         try:
-            lux = int(open(als + "/in_illuminance_raw").read())
-            cur = int(open(dev + "/brightness").read())
+            bl_power = read_bl_power(dev)
+            cur = int(_read_text(os.path.join(dev, "brightness")))
         except (OSError, ValueError):
             continue
-        level = math.log10(max(lux, 0) + 1)
-        if cur == 0:
-            ours, foreign = None, None
+        if bl_power != 0 or cur <= 0 or client.sleeping:
+            blank_or_idle = True
+            ctrl.reset_for_blank_or_sleep()
             continue
-        if ours is not None and abs(cur - ours) >= 2:
-            # Someone else changed it (a slider being dragged writes many levels). Wait until it holds
-            # still, then only the user of the session in front counts: while another session is in
-            # front, forget ours so its brightness is not learned on the way back
-            if foreign is None or abs(cur - foreign) >= 2:
-                foreign, held = cur, 0
-                continue
-            held += 1
-            if held < HOLD:
-                continue
-            foreign = None
-            path = path or session()
-            if not path or not active(path):
-                ours = None
-                continue
-            # the user moved the slider: keep that as the new offset at this light level
-            frac = (cur / mx - FLOOR) / (CEIL - FLOOR)
-            offset = max(-0.6, min(0.6, frac - curve(level, 0)))
-            with open(CONF, "w") as f:
-                f.write(f"{offset:.3f}\n")
-            ours, anchor, recent = cur, level, []
+        blank_or_idle = False
+        try:
+            lux = read_lux(als)
+        except (OSError, ValueError):
             continue
-        foreign = None
-        # Hysteresis: the screen's own light, a hand or a passing shadow moves the reading a lot for a
-        # short while. Follow only a change of about 1.6x from the light the brightness was last set for,
-        # seen on SETTLE_UP (brighter) or SETTLE_DOWN (darker) readings in a row on the same side; then
-        # aim at the middle of those readings
-        if anchor is None:
-            anchor = level
-        elif abs(level - anchor) >= STEP_LOG:
-            if recent and (recent[-1] > anchor) != (level > anchor):
-                recent = []
-            recent.append(level)
-            if len(recent) < (SETTLE_UP if level > anchor else SETTLE_DOWN):
-                continue
-            anchor, recent = sorted(recent)[len(recent) // 2], []
-        else:
-            recent = []
-            if ours is not None:
-                continue
-        want = max(1, round((FLOOR + curve(anchor, offset) * (CEIL - FLOOR)) * mx))
-        # a dead band so small changes in light never move the screen
-        if abs(want - cur) < 3 and ours is not None:
-            continue
-        path = path or session()
-        if not path or not active(path):
-            continue
-        # Already there (after a resume the first reading can land on the same level): take it as ours
-        if want == cur:
-            ours = cur
-            continue
-        ours = fade(dev, name, mx, path, cur, want)
-        if ours is None:
-            path = None
+
+        path = path or client.session_path()
+        is_act = client.is_active(path) if path else False
+        action, val = ctrl.step(
+            lux=lux,
+            cur=cur,
+            bl_power=bl_power,
+            now=time.monotonic(),
+            is_active=is_act,
+            in_resume_grace=client.in_resume_grace(),
+        )
+        if action == "learned":
+            save_offset(val)
+        elif action == "set":
+            ours = fade(dev, name, mx, panel_scale, client, path, cur, val)
+            if ours is None:
+                ctrl.reset_for_blank_or_sleep()
+                path = None
+            else:
+                ctrl.ours = ours
+
 
 if __name__ == "__main__":
     main()

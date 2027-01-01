@@ -79,6 +79,7 @@ REQUIRED_FILES=(
   "${REPO_ROOT}/theme/gtk4-apps.css"
   "${REPO_ROOT}/theme/gtk3-apps.css"
   "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/auto-brightness"
+  "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/greeter-brightness"
   "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/lib/modprobe.d/tb375fc-scp.conf"
   "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/etc/systemd/user/wireplumber.service.d/no-root.conf"
   "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/etc/systemd/user/filter-chain.service.d/no-root.conf"
@@ -133,8 +134,10 @@ fi
 
 cp -f "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/auto-brightness" \
       "${STAGE_DIR}/payload/libexec/auto-brightness"
-chmod 0755 "${STAGE_DIR}/payload/libexec/auto-brightness"
-python3 -m py_compile "${STAGE_DIR}/payload/libexec/auto-brightness"
+cp -f "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/greeter-brightness" \
+      "${STAGE_DIR}/payload/libexec/greeter-brightness"
+chmod 0755 "${STAGE_DIR}/payload/libexec/auto-brightness" "${STAGE_DIR}/payload/libexec/greeter-brightness"
+python3 -m py_compile "${STAGE_DIR}/payload/libexec/auto-brightness" "${STAGE_DIR}/payload/libexec/greeter-brightness"
 rm -rf "${STAGE_DIR}/payload/libexec/__pycache__"
 
 # Verify every staged binary is a valid non-empty AArch64 ELF (e_machine == 0xB7 == 183)
@@ -164,16 +167,18 @@ for name in ("bunt-comp", "bunt-shell", "bunt-settings"):
     digests[name] = h.hexdigest()
     print(f"  verified {name}: ELF64 AArch64, {st.st_size / (1024*1024):.2f} MiB, sha256={digests[name][:12]}")
 
-ab_path = os.path.join(payload, "libexec", "auto-brightness")
-with open(ab_path, "rb") as f:
-    digests["auto-brightness"] = hashlib.sha256(f.read()).hexdigest()
-print(f"  verified auto-brightness: Python syntax OK, sha256={digests['auto-brightness'][:12]}")
+for helper in ("auto-brightness", "greeter-brightness"):
+    hp = os.path.join(payload, "libexec", helper)
+    with open(hp, "rb") as f:
+        digests[helper] = hashlib.sha256(f.read()).hexdigest()
+    print(f"  verified {helper}: Python syntax OK, sha256={digests[helper][:12]}")
 
 with open(os.path.join(payload, "digests.env"), "w", encoding="utf-8") as out:
     out.write(f"EXPECTED_COMP_SHA='{digests['bunt-comp']}'\n")
     out.write(f"EXPECTED_SHELL_SHA='{digests['bunt-shell']}'\n")
     out.write(f"EXPECTED_SETTINGS_SHA='{digests['bunt-settings']}'\n")
     out.write(f"EXPECTED_AB_SHA='{digests['auto-brightness']}'\n")
+    out.write(f"EXPECTED_GB_SHA='{digests['greeter-brightness']}'\n")
 PY
 
 # shellcheck disable=SC1091
@@ -201,6 +206,22 @@ cat > "${STAGE_DIR}/payload/systemd/buntos-auto-brightness-override.conf" <<'EOF
 [Service]
 ExecStart=
 ExecStart=/usr/local/libexec/tb375fc/auto-brightness
+EOF
+
+cat > "${STAGE_DIR}/payload/systemd/buntos-greeter-brightness.service" <<'EOF'
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Set comfortable TB375FC greeter brightness before login
+After=systemd-modules-load.service systemd-backlight@backlight:backlight.service
+Before=greetd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/tb375fc/greeter-brightness
+
+[Install]
+WantedBy=multi-user.target
 EOF
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
@@ -415,6 +436,7 @@ atomic_install "${REMOTE_STAGE}/bin/bunt-comp" /usr/bin/bunt-comp 0755 root root
 atomic_install "${REMOTE_STAGE}/bin/bunt-shell" /usr/local/libexec/tb375fc/bunt-shell 0755 root root
 atomic_install "${REMOTE_STAGE}/bin/bunt-settings" /usr/local/libexec/tb375fc/bunt-settings 0755 root root
 atomic_install "${REMOTE_STAGE}/libexec/auto-brightness" /usr/local/libexec/tb375fc/auto-brightness 0755 root root
+atomic_install "${REMOTE_STAGE}/libexec/greeter-brightness" /usr/local/libexec/tb375fc/greeter-brightness 0755 root root
 
 # 2. Launcher, Chromium flags & idempotent WeChatAppEx wrapper.
 atomic_install "${REMOTE_STAGE}/tools/tb-app-launch" /usr/local/bin/tb-app-launch 0755 root root
@@ -448,9 +470,17 @@ atomic_install "${REMOTE_STAGE}/systemd/filter-chain-no-root.conf" \
   /etc/systemd/user/filter-chain.service.d/no-root.conf 0644 root root
 atomic_install "${REMOTE_STAGE}/systemd/buntos-auto-brightness-override.conf" \
   /etc/systemd/user/buntos-auto-brightness.service.d/override.conf 0644 root root
+atomic_install "${REMOTE_STAGE}/systemd/buntos-greeter-brightness.service" \
+  /etc/systemd/system/buntos-greeter-brightness.service 0644 root root
 atomic_install "${REMOTE_STAGE}/modprobe/tb375fc-scp.conf" \
   /etc/modprobe.d/tb375fc-scp.conf 0644 root root
 
+if [ -w /sys/module/tb375fc_scp/parameters/poll_ms ]; then
+  printf '500\n' > /sys/module/tb375fc_scp/parameters/poll_ms || true
+fi
+
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable buntos-greeter-brightness.service >/dev/null 2>&1 || true
 systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || true
 systemctl --user -M root@ stop wireplumber.service filter-chain.service >/dev/null 2>&1 || true
 systemctl --user -M "${TARGET_USER}@" daemon-reload >/dev/null 2>&1 || true
@@ -586,7 +616,7 @@ APPLY
 
 echo "[5/5] Verifying post-deploy state, SHA-256 digests & running /proc/<pid>/exe on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' bash -s" <<'VERIFY_POST'
+  "TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' bash -s" <<'VERIFY_POST'
 set -euo pipefail
 TARGET_UID="$(id -u "$TARGET_USER")"
 
@@ -604,8 +634,10 @@ verify_sha /usr/bin/bunt-comp "$EXPECTED_COMP_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-shell "$EXPECTED_SHELL_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-settings "$EXPECTED_SETTINGS_SHA"
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
+verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
 
 test -f /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
+test -f /etc/systemd/system/buntos-greeter-brightness.service
 test -f /etc/modprobe.d/tb375fc-scp.conf
 
 ls -lh /usr/bin/bunt-comp \
