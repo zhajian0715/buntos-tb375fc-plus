@@ -16,7 +16,7 @@
     프로그램이 모두 볼 수 있다(BecomeMonitor, dbus-monitor).
   </description>
 
-  <interface name="bunt_osk_v1" version="2">
+  <interface name="bunt_osk_v1" version="3">
     <description summary="화면 키보드의 키를 누르고 글 입력 상태와 입력기의 후보를 받는다"/>
 
     <request name="destroy" type="destructor">
@@ -106,5 +106,27 @@
       <arg name="serial" type="uint" summary="이 후보들의 번호. select_candidate에 돌려준다"/>
       <arg name="highlighted" type="int" summary="스페이스가 고를 후보의 차례(0부터). 없으면 -1"/>
     </event>
+
+    <!-- 판 3: 키보드 표시 방식(고정·플로팅·분할)과 컴포지터 유리 흐림 사용 여부를 알린다 -->
+
+    <enum name="mode" since="3">
+      <description summary="화면 키보드의 배치 방식">
+        docked는 화면 아래에 붙어 앱 창과 입력기 팝업의 아래쪽을 비운다(판 1·2 기본 동작).
+        floating과 split은 앱 창 위에 떠서 창 크기를 줄이지 않는다.
+      </description>
+      <entry name="docked" value="0" summary="화면 아래 고정"/>
+      <entry name="floating" value="1" summary="둥근 모서리 플로팅 창"/>
+      <entry name="split" value="2" summary="좌우 분할"/>
+    </enum>
+
+    <request name="set_presentation" since="3">
+      <description summary="화면 키보드의 배치 방식과 컴포지터 유리 흐림 여부를 알린다">
+        docked가 아니면 컴포지터는 앱 창 자리(window_area)와 입력기 팝업 영역을 줄이지 않는다.
+        blur가 0이면 컴포지터는 화면 키보드 레이어의 배경 유리 흐림을 끈다(둥근 플로팅 창이나 분할 사이 틈의
+        사각형 흐림 번짐 방지). 보내기 전 기본값은 docked, blur=1이다.
+      </description>
+      <arg name="mode" type="uint" enum="mode" summary="배치 방식"/>
+      <arg name="blur" type="uint" summary="배경 유리 흐림을 쓰면 1, 끄면 0"/>
+    </request>
   </interface>
 </protocol>

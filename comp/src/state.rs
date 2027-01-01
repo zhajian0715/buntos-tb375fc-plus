@@ -1362,15 +1362,30 @@ impl BuntState {
         let map = layer_map_for_output(output);
         let relative = pos - output_geo.loc.to_f64();
         let now = Instant::now();
+        let hit = |layer: &LayerSurface| {
+            let geo = map.layer_geometry(layer)?;
+            let loc = geo.loc + self.layer_offset(output, layer, geo, output_geo.size.h, now)?;
+            let (surface, at) =
+                layer.surface_under(relative - loc.to_f64(), WindowSurfaceType::ALL)?;
+            Some((layer.clone(), surface, (at + loc + output_geo.loc).to_f64()))
+        };
+        // render::promote_layer와 1:1로 맞춰 특권 화면 키보드(bunt-osk)를 다른 Overlay 레이어보다 먼저 판정한다
+        if let Some(found) = map
+            .layers_on(Layer::Overlay)
+            .rev()
+            .filter(|layer| self.is_keyboard(layer.namespace(), layer.wl_surface()))
+            .find_map(hit)
+        {
+            return Some(found);
+        }
         [Layer::Overlay, Layer::Top].into_iter().find_map(|kind| {
-            map.layers_on(kind).rev().find_map(|layer| {
-                let geo = map.layer_geometry(layer)?;
-                let loc =
-                    geo.loc + self.layer_offset(output, layer, geo, output_geo.size.h, now)?;
-                let (surface, at) =
-                    layer.surface_under(relative - loc.to_f64(), WindowSurfaceType::ALL)?;
-                Some((layer.clone(), surface, (at + loc + output_geo.loc).to_f64()))
-            })
+            map.layers_on(kind)
+                .rev()
+                .filter(|layer| {
+                    kind != Layer::Overlay
+                        || !self.is_keyboard(layer.namespace(), layer.wl_surface())
+                })
+                .find_map(hit)
         })
     }
 
@@ -1392,7 +1407,7 @@ impl BuntState {
 
     /// 레이어가 바뀐 뒤 부른다. 창 영역이 달라졌으면(막대의 독점 영역, 자동 가리기, 화면 키보드) 떠 있는
     /// 입력기 팝업은 바로 다시 놓고, 화면을 채우는 창은 조금 뒤 다시 맞춘다
-    fn watch_window_areas(&mut self) {
+    pub(crate) fn watch_window_areas(&mut self) {
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         let areas: Option<Vec<[Rectangle<i32, Logical>; 3]>> = outputs
             .iter()
@@ -2605,7 +2620,10 @@ impl BuntState {
             {
                 continue;
             }
-            if layer.namespace() != MENUBAR_NAMESPACE || self.panels.menu_bar_background {
+            let allow_blur = (layer.namespace() != MENUBAR_NAMESPACE
+                || self.panels.menu_bar_background)
+                && (!self.is_keyboard(layer.namespace(), surface) || self.osk.blur_enabled());
+            if allow_blur {
                 surfaces.push(surface.clone());
             }
             surfaces.extend(

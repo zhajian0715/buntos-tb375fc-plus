@@ -48,7 +48,29 @@ mod protocol {
 }
 
 /// 이 크레이트가 아는 판
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+
+/// 화면 키보드의 표시 형태 (bunt_osk_v1 v3)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OskMode {
+    /// 화면 아래에 붙어 창 자리를 줄인다
+    #[default]
+    Docked,
+    /// 화면 위에 떠 다니며 창 자리를 줄이지 않는다
+    Floating,
+    /// 좌우로 갈라져 떠 다니며 창 자리를 줄이지 않는다
+    Split,
+}
+
+impl OskMode {
+    fn to_protocol(self) -> bunt_osk_v1::Mode {
+        match self {
+            Self::Docked => bunt_osk_v1::Mode::Docked,
+            Self::Floating => bunt_osk_v1::Mode::Floating,
+            Self::Split => bunt_osk_v1::Mode::Split,
+        }
+    }
+}
 
 /// 컴포지터가 셸에 알린 글 입력 소식
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +159,17 @@ impl CompositorKeyboard {
     pub fn select_candidate(&self, serial: u32, index: u32) {
         if self.0.osk.version() >= bunt_osk_v1::REQ_SELECT_CANDIDATE_SINCE {
             self.0.osk.select_candidate(serial, index);
+            self.flush();
+        }
+    }
+
+    /// 화면 키보드의 표시 형태(Docked/Floating/Split)와 컴포지터 배경 블러 여부를 알린다.
+    /// 옛 컴포지터(판 1~2)에는 없는 요청이라 보내지 않는다
+    pub fn set_presentation(&self, mode: OskMode, blur: bool) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_SET_PRESENTATION_SINCE {
+            self.0
+                .osk
+                .set_presentation(mode.to_protocol(), u32::from(blur));
             self.flush();
         }
     }
@@ -295,6 +328,16 @@ mod tests {
                 served::Request::SelectCandidate { serial, index } => {
                     let mut pressed = state.pressed.lock().unwrap();
                     pressed.push(format!("select {serial} {index}"));
+                }
+                served::Request::SetPresentation { mode, blur } => {
+                    let mode_name = match mode {
+                        wayland_server::WEnum::Value(served::Mode::Docked) => "docked",
+                        wayland_server::WEnum::Value(served::Mode::Floating) => "floating",
+                        wayland_server::WEnum::Value(served::Mode::Split) => "split",
+                        wayland_server::WEnum::Unknown(_) => "unknown",
+                    };
+                    let mut pressed = state.pressed.lock().unwrap();
+                    pressed.push(format!("present {mode_name} {blur}"));
                 }
                 served::Request::Destroy => {}
             }
@@ -540,5 +583,33 @@ mod tests {
             return;
         };
         assert!(CompositorKeyboard::bind(connection).is_none());
+    }
+
+    #[test]
+    fn presentation_mode_and_blur_go_over_v3() {
+        let Some((server, connection)) = connect(Some(VERSION)) else {
+            return;
+        };
+        let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        keyboard.set_presentation(OskMode::Floating, false);
+        keyboard.set_presentation(OskMode::Split, false);
+        keyboard.set_presentation(OskMode::Docked, true);
+        read_socket(&keyboard);
+        assert_eq!(
+            server.wait_for_keys(3),
+            ["present floating 0", "present split 0", "present docked 1"]
+        );
+    }
+
+    #[test]
+    fn a_v2_compositor_gets_no_presentation_requests() {
+        let Some((server, connection)) = connect(Some(2)) else {
+            return;
+        };
+        let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        keyboard.set_presentation(OskMode::Floating, false);
+        keyboard.send(Output::Char('a'));
+        read_socket(&keyboard);
+        assert_eq!(server.wait_for_keys(1), ["a"]);
     }
 }

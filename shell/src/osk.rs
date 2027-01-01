@@ -30,7 +30,7 @@ use std::{
 
 use bunt_i18n::Translations;
 use bunt_keyboard::{
-    Candidates, CompositorKeyboard, InputMode, Keyboard, Room, TextInputEvent, mode,
+    Candidates, CompositorKeyboard, InputMode, Keyboard, OskMode, Room, TextInputEvent, mode,
     rules::{Decision, Rules},
 };
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -58,6 +58,7 @@ struct Inner {
     compositor: CompositorKeyboard,
     sources: InputSources,
     rules: Cell<Rules>,
+    presentation_mode: Cell<OskMode>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     /// 글 입력 상태를 처리하는 타이머 (입력 모드마다 간격이 다르다)
     reader: RefCell<Option<glib::SourceId>>,
@@ -96,6 +97,7 @@ impl Osk {
             compositor,
             sources: sources.clone(),
             rules: Cell::default(),
+            presentation_mode: Cell::new(OskMode::Docked),
             hide_timer: RefCell::default(),
             reader: RefCell::default(),
             listeners: RefCell::default(),
@@ -103,6 +105,9 @@ impl Osk {
         osk.follow_sources();
         osk.connect_keyboard();
         osk.clip_input();
+        osk.0
+            .compositor
+            .set_presentation(OskMode::Docked, true);
         osk.0.compositor.watch_text_input();
         osk.read_every(READ_POINTER);
         // 입력 모드 구독이 화면 키보드를 셸이 끝날 때까지 붙든다(main은 Osk를 들고 있지 않는다)
@@ -322,6 +327,10 @@ impl Osk {
         if let Some(height) = screen_height(&inner.window) {
             inner.keyboard.set_screen_height(height);
         }
+        let mode = inner.presentation_mode.get();
+        inner
+            .compositor
+            .set_presentation(mode, mode == OskMode::Docked);
         // 암호 칸에서는 fcitx5가 영문 배열을 쓴다. 메뉴 막대가 다음에 읽을 때(0.4초)를 기다리지 않는다
         inner.sources.refresh();
         if !inner.window.is_visible() {
@@ -333,7 +342,8 @@ impl Osk {
             self.read_every(READ_TYPING);
         }
         self.apply_input_region();
-        set_inset(inner.keyboard.heights().1);
+        let (fill, centered) = insets_for(mode, inner.keyboard.heights().1);
+        set_insets(fill, centered);
         self.notify_visibility(true);
     }
 
@@ -364,7 +374,7 @@ impl Osk {
         // 포인터 모드가 되어 숨은 것이면 바로 뒤에 mode_changed가 더 늦춘다
         self.read_every(READ_TOUCH);
         self.apply_input_region();
-        set_inset(0);
+        set_insets(0, 0);
     }
 }
 
@@ -402,11 +412,28 @@ pub enum Avoid {
     Fill,
 }
 
-/// 키보드가 차지한 높이와 키보드를 피하는 셸 창
+/// 키보드가 차지한 높이와 키보드를 피하는 셸 창 (Fill과 Centered를 따로 둔다)
 #[derive(Default)]
 struct Inset {
-    height: i32,
+    fill_height: i32,
+    centered_height: i32,
     windows: Vec<(glib::WeakRef<gtk::ApplicationWindow>, Avoid)>,
+}
+
+impl Inset {
+    fn height_for(&self, how: Avoid) -> i32 {
+        match how {
+            Avoid::Fill => self.fill_height,
+            Avoid::Centered => self.centered_height,
+        }
+    }
+}
+
+fn insets_for(mode: OskMode, panel_height: i32) -> (i32, i32) {
+    match mode {
+        OskMode::Docked => (panel_height, panel_height),
+        OskMode::Floating | OskMode::Split => (0, 0),
+    }
 }
 
 thread_local! {
@@ -422,28 +449,33 @@ pub fn avoid_keyboard(window: &gtk::ApplicationWindow, how: Avoid) {
             .windows
             .retain(|(window, _)| window.upgrade().is_some());
         inset.windows.push((window.downgrade(), how));
-        inset.height
+        inset.height_for(how)
     });
     place(window, how, height);
 }
 
-fn set_inset(height: i32) {
-    let windows: Vec<(gtk::ApplicationWindow, Avoid)> = INSET.with(|inset| {
+fn set_insets(fill_height: i32, centered_height: i32) {
+    let windows: Vec<(gtk::ApplicationWindow, Avoid, i32)> = INSET.with(|inset| {
         let mut inset = inset.borrow_mut();
-        if inset.height == height {
+        if inset.fill_height == fill_height && inset.centered_height == centered_height {
             return Vec::new();
         }
-        inset.height = height;
+        inset.fill_height = fill_height;
+        inset.centered_height = centered_height;
         inset
             .windows
             .retain(|(window, _)| window.upgrade().is_some());
         inset
             .windows
             .iter()
-            .filter_map(|(window, how)| window.upgrade().map(|window| (window, *how)))
+            .filter_map(|(window, how)| {
+                window
+                    .upgrade()
+                    .map(|window| (window, *how, inset.height_for(*how)))
+            })
             .collect()
     });
-    for (window, how) in windows {
+    for (window, how, height) in windows {
         place(&window, how, height);
     }
 }
@@ -498,5 +530,12 @@ mod tests {
         // 들어가면 다시 가운데, 화면 끝까지
         assert_eq!(placement(Avoid::Centered, 0), Placement::Centered);
         assert_eq!(placement(Avoid::Fill, 0), Placement::Fill { bottom: 0 });
+    }
+
+    #[test]
+    fn only_docked_mode_reserves_shell_insets() {
+        assert_eq!(insets_for(OskMode::Docked, 328), (328, 328));
+        assert_eq!(insets_for(OskMode::Floating, 328), (0, 0));
+        assert_eq!(insets_for(OskMode::Split, 328), (0, 0));
     }
 }

@@ -105,6 +105,33 @@ pub fn place_bars(
     }
 }
 
+/// 조건에 맞는 요소를 원래 상대 순서를 유지한 채 맨 앞(최상위 Z 순서)으로 끌어올린다
+fn promote_matching<T>(items: &mut Vec<T>, pred: impl Fn(&T) -> bool) {
+    if !items.iter().any(&pred) {
+        return;
+    }
+    let mut promoted = Vec::new();
+    let mut rest = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if pred(&item) {
+            promoted.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    promoted.extend(rest);
+    *items = promoted;
+}
+
+/// 특정 레이어(화면 키보드)의 표면·하위 표면·팝업을 Space 요소 맨 앞(다른 Overlay 레이어보다 위)으로 올린다
+pub fn promote_layer(elements: &mut Vec<SpaceElement>, layer: &LayerSurface) {
+    let ids = surface_ids(layer);
+    promote_matching(elements, |element| match element {
+        SpaceRenderElements::Surface(surface) => ids.contains(surface.id()),
+        _ => false,
+    });
+}
+
 /// 레이어 표면과 그 하위 표면, 팝업의 렌더 요소 ID
 fn surface_ids(layer: &LayerSurface) -> HashSet<Id> {
     let mut ids = HashSet::new();
@@ -155,4 +182,26 @@ pub fn wallpaper(top: [u8; 3], bottom: [u8; 3], size: Size<i32, Physical>) -> Me
         Transform::Normal,
         Some(vec![Rectangle::from_size((1, height).into())]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promote_matching_lifts_targets_preserving_relative_order() {
+        let mut items = vec![("launcher", 1), ("osk", 2), ("window", 3), ("osk", 4)];
+        promote_matching(&mut items, |(tag, _)| *tag == "osk");
+        assert_eq!(
+            items,
+            vec![("osk", 2), ("osk", 4), ("launcher", 1), ("window", 3)]
+        );
+    }
+
+    #[test]
+    fn promote_matching_is_noop_when_absent() {
+        let mut items = vec![1, 2, 3];
+        promote_matching(&mut items, |&v| v == 9);
+        assert_eq!(items, vec![1, 2, 3]);
+    }
 }

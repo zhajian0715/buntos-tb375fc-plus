@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::input::KeyState,
     backend::renderer::utils::with_renderer_surface_state,
-    desktop::layer_map_for_output,
+    desktop::{LayerSurface, layer_map_for_output},
     input::keyboard::{FilterResult, Keycode, Keysym, xkb},
     output::Output,
     reexports::{
@@ -56,6 +56,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, get_parent, with_states},
+        shell::wlr_layer::Layer,
         text_input::TextInputSeat,
     },
 };
@@ -94,7 +95,7 @@ mod protocol {
 /// 셸의 화면 키보드 레이어 이름 (shell/src/osk.rs, agent/src/atspi.rs의 KEYBOARD_WINDOW)
 pub const KEYBOARD_NAMESPACE: &str = "bunt-osk";
 /// bunt_osk_v1의 판
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// evdev 키 코드 + 8 (xkb 키 코드)의 범위 (agent.rs와 같다)
 const KEYCODES: std::ops::RangeInclusive<u32> = 8..=255;
 /// 손가락이나 포인터가 이보다 덜 움직였으면 누르기다. 더 움직였으면 끌기나 스크롤이다 (touch.rs의 SLOP과 같은 값)
@@ -311,6 +312,51 @@ enum KeysRefused {
     NotOffered(EditCommand),
 }
 
+/// 화면 키보드 표시 형태 (bunt_osk_v1 v3)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OskMode {
+    /// 화면 아래에 붙여 창 자리를 줄인다
+    #[default]
+    Docked,
+    /// 화면 위에 떠 다니며 창 자리를 줄이지 않는다
+    Floating,
+    /// 좌우로 갈라져 떠 다니며 창 자리를 줄이지 않는다
+    Split,
+}
+
+impl OskMode {
+    fn from_protocol(mode: WEnum<bunt_osk_v1::Mode>) -> Option<Self> {
+        match mode {
+            WEnum::Value(bunt_osk_v1::Mode::Docked) => Some(Self::Docked),
+            WEnum::Value(bunt_osk_v1::Mode::Floating) => Some(Self::Floating),
+            WEnum::Value(bunt_osk_v1::Mode::Split) => Some(Self::Split),
+            WEnum::Unknown(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OskPresentation {
+    mode: OskMode,
+    blur: bool,
+}
+
+impl Default for OskPresentation {
+    fn default() -> Self {
+        Self {
+            mode: OskMode::Docked,
+            blur: true,
+        }
+    }
+}
+
+fn docked_keyboard_top(mode: OskMode, visible_top: Option<i32>) -> Option<i32> {
+    match mode {
+        OskMode::Docked => visible_top,
+        OskMode::Floating | OskMode::Split => None,
+    }
+}
+
 /// 화면 키보드 프로토콜의 상태 (BuntState의 osk)
 pub struct OskState {
     /// watch_text_input을 보낸 셸의 객체. 글 입력 상태를 이 객체에만 보낸다
@@ -332,6 +378,9 @@ pub struct OskState {
     quiet_tap_turn: u64,
     /// 화면 키보드가 마지막으로 보였던 시각. 키보드가 막 내려가는 350ms 동안 아래 가장자리 Dock 스와이프 오동작을 막는다
     last_shown_at: std::cell::Cell<Option<Instant>>,
+    /// 셸이 알린 화면 키보드 표시 형태와 블러 여부 (연결이 끊기면 기본값으로 돌아간다)
+    presentation: OskPresentation,
+    presentation_owner: Option<BuntOskV1>,
 }
 
 impl OskState {
@@ -349,7 +398,17 @@ impl OskState {
             last_cursor: None,
             quiet_tap_turn: 0,
             last_shown_at: std::cell::Cell::new(None),
+            presentation: OskPresentation::default(),
+            presentation_owner: None,
         }
+    }
+
+    pub(crate) fn mode(&self) -> OskMode {
+        self.presentation.mode
+    }
+
+    pub(crate) fn blur_enabled(&self) -> bool {
+        self.presentation.blur
     }
 
     /// 글 입력 객체가 내용의 종류를 알렸다 (ime.rs)
@@ -716,6 +775,22 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                     tracing::debug!("on-screen keyboard: dropped a candidate that is gone");
                 }
             }
+            bunt_osk_v1::Request::SetPresentation { mode, blur } => {
+                let Some(mode) = OskMode::from_protocol(mode) else {
+                    tracing::warn!("on-screen keyboard: unknown presentation mode {mode:?}");
+                    return;
+                };
+                let next = OskPresentation {
+                    mode,
+                    blur: blur != 0,
+                };
+                state.osk.presentation_owner = Some(resource.clone());
+                if state.osk.presentation != next {
+                    state.osk.presentation = next;
+                    state.watch_window_areas();
+                    state.queue_redraw_all();
+                }
+            }
             bunt_osk_v1::Request::Destroy => {}
         }
     }
@@ -723,6 +798,15 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
     fn destroyed(state: &mut Self, _client: ClientId, resource: &BuntOskV1, _data: &()) {
         state.osk.watchers.retain(|watcher| watcher != resource);
         state.candidates.forget(resource);
+        if state.osk.presentation_owner.as_ref() == Some(resource) {
+            state.osk.presentation_owner = None;
+            let default = OskPresentation::default();
+            if state.osk.presentation != default {
+                state.osk.presentation = default;
+                state.watch_window_areas();
+                state.queue_redraw_all();
+            }
+        }
     }
 }
 
@@ -1095,9 +1179,9 @@ impl BuntState {
         }
     }
 
-    /// 화면 키보드가 보이면 그 키가 놓인 영역의 위쪽 끝 (전역 y). 미끄러져 나오는 동안은 보이는 만큼이다.
-    /// 레이어 맵을 잠그므로 맵을 잠근 채 부르지 않는다
-    pub(crate) fn keyboard_top(&self, output: &Output) -> Option<i32> {
+    /// 화면 키보드가 보이면 그 입력 영역의 위쪽 끝 (전역 y). 표시 형태(Docked/Floating/Split)와 무관하게
+    /// 키보드가 실제로 떠 있는지 확인할 때도 쓴다. 레이어 맵을 잠그므로 맵을 잠근 채 부르지 않는다
+    fn keyboard_visible_top(&self, output: &Output) -> Option<i32> {
         let output_geo = self.space.output_geometry(output)?;
         let map = layer_map_for_output(output);
         let layer = map
@@ -1118,13 +1202,28 @@ impl BuntState {
         Some(output_geo.loc.y + geo.loc.y + top.clamp(0, geo.size.h))
     }
 
+    /// 화면 키보드가 도킹(Docked) 상태로 보이면 그 입력 영역의 위쪽 끝 (전역 y). 부동·분할 상태에서는 창 자리를
+    /// 줄이지 않도록 None을 돌려준다
+    pub(crate) fn keyboard_top(&self, output: &Output) -> Option<i32> {
+        docked_keyboard_top(self.osk.mode(), self.keyboard_visible_top(output))
+    }
+
     pub(crate) fn keyboard_active_or_cooling(&self, output: &Output) -> bool {
-        self.keyboard_top(output).is_some()
+        self.keyboard_visible_top(output).is_some()
             || self
                 .osk
                 .last_shown_at
                 .get()
                 .is_some_and(|at| at.elapsed() <= Duration::from_millis(350))
+    }
+
+    /// 이 출력의 Overlay 대역에 떠 있는 최상위 특권 화면 키보드 레이어 표면 (렌더 Z-order 승격용, upper_layer_under와 1:1)
+    pub(crate) fn keyboard_layer(&self, output: &Output) -> Option<LayerSurface> {
+        let map = layer_map_for_output(output);
+        map.layers_on(Layer::Overlay)
+            .rev()
+            .find(|layer| self.is_keyboard(layer.namespace(), layer.wl_surface()))
+            .cloned()
     }
 
     /// 그 점에서 포인터가 화면 키보드에 가는지. 에이전트의 화면 좌표 누르기를 거절할 때 쓴다 (agent.rs)
@@ -1142,7 +1241,7 @@ impl BuntState {
 
     /// 컴포지터가 띄운 셸이 그린, 보이는 화면 키보드 레이어인지. 다른 프로그램이 같은 이름의 레이어를 내도
     /// 창 자리를 줄이지 못한다
-    fn is_keyboard(&self, namespace: &str, surface: &WlSurface) -> bool {
+    pub(crate) fn is_keyboard(&self, namespace: &str, surface: &WlSurface) -> bool {
         if namespace != KEYBOARD_NAMESPACE {
             return false;
         }
@@ -1932,5 +2031,29 @@ mod tests {
         }
         assert!(!trusts_fast_enable("org.gnome.Software"));
         assert!(!trusts_fast_enable("org.buntos.Settings"));
+    }
+
+    #[test]
+    fn presentation_defaults_and_docked_inset_decoupling() {
+        let default = OskPresentation::default();
+        assert_eq!(default.mode, OskMode::Docked);
+        assert!(default.blur);
+        assert_eq!(
+            OskMode::from_protocol(WEnum::Value(bunt_osk_v1::Mode::Docked)),
+            Some(OskMode::Docked)
+        );
+        assert_eq!(
+            OskMode::from_protocol(WEnum::Value(bunt_osk_v1::Mode::Floating)),
+            Some(OskMode::Floating)
+        );
+        assert_eq!(
+            OskMode::from_protocol(WEnum::Value(bunt_osk_v1::Mode::Split)),
+            Some(OskMode::Split)
+        );
+        assert_eq!(OskMode::from_protocol(WEnum::Unknown(99)), None);
+        assert_eq!(docked_keyboard_top(OskMode::Docked, Some(516)), Some(516));
+        assert_eq!(docked_keyboard_top(OskMode::Docked, None), None);
+        assert_eq!(docked_keyboard_top(OskMode::Floating, Some(516)), None);
+        assert_eq!(docked_keyboard_top(OskMode::Split, Some(516)), None);
     }
 }
