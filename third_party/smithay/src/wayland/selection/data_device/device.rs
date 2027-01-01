@@ -80,14 +80,21 @@ where
                             }
                         }
                         // The StartDrag is in response to a pointer implicit grab, all is good
-                        handler.started(source.clone(), icon.clone(), seat.clone());
                         let start_data = pointer.grab_start_data().unwrap();
                         pointer.set_grab(
                             handler,
-                            dnd_grab::DnDGrab::new_pointer(dh, start_data, source, origin, seat, icon),
+                            dnd_grab::DnDGrab::new_pointer(
+                                dh,
+                                start_data,
+                                source.clone(),
+                                origin,
+                                seat.clone(),
+                                icon.clone(),
+                            ),
                             serial,
                             Focus::Clear,
                         );
+                        handler.started(source, icon, seat);
                         return;
                     }
                 }
@@ -103,13 +110,20 @@ where
                             }
                         }
                         // The StartDrag is in response to a touch implicit grab, all is good
-                        handler.started(source.clone(), icon.clone(), seat.clone());
                         let start_data = touch.grab_start_data().unwrap();
                         touch.set_grab(
                             handler,
-                            dnd_grab::DnDGrab::new_touch(dh, start_data, source, origin, seat, icon),
+                            dnd_grab::DnDGrab::new_touch(
+                                dh,
+                                start_data,
+                                source.clone(),
+                                origin,
+                                seat.clone(),
+                                icon.clone(),
+                            ),
                             serial,
                         );
+                        handler.started(source, icon, seat);
                         return;
                     }
                 }

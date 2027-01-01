@@ -43,6 +43,9 @@ pub struct Gpu {
     /// 프레임 바닥이 올릴 수 있는 가장 높은 GPU 클럭 (MHz). 0이면 GPU의 최고 클럭까지
     #[serde(default)]
     pub min_fps_max_mhz: u32,
+    /// 터치 동작 시작 때 쉬던 GPU를 바로 깨우는 무소음 시작 최소 클럭 (MHz). 0이면 끈다
+    #[serde(default = "default_touch_boost_mhz")]
+    pub touch_boost_mhz: u32,
 }
 
 impl Default for Gpu {
@@ -50,12 +53,17 @@ impl Default for Gpu {
         Self {
             min_fps: default_min_fps(),
             min_fps_max_mhz: 0,
+            touch_boost_mhz: default_touch_boost_mhz(),
         }
     }
 }
 
 fn default_min_fps() -> u32 {
-    60
+    120
+}
+
+fn default_touch_boost_mhz() -> u32 {
+    542
 }
 
 /// AI 에이전트 (agent_guard.rs)
@@ -229,12 +237,14 @@ mod tests {
         assert!(!config.session.exit_with_shell);
         // 입력 모드는 장치로 정한다
         assert_eq!(config.input.mode, ModeSetting::Auto);
-        // 사람이 화면을 움직이는 동안 60프레임을 지키고, GPU의 최고 클럭까지 올린다
-        assert_eq!(config.gpu.min_fps, 60);
+        // 사람이 화면을 움직이는 동안 120프레임(60 Hz 화면은 그 주사율)을 지키고, 터치 시작 때 542 MHz로 깨운다
+        assert_eq!(config.gpu.min_fps, 120);
         assert_eq!(config.gpu.min_fps_max_mhz, 0);
+        assert_eq!(config.gpu.touch_boost_mhz, 542);
         // [gpu]가 없는 옛 설정 파일도 같은 값이다
         let old: Config = toml::from_str(&DEFAULT.replace("[gpu]", "[gpu-unknown]")).unwrap();
-        assert_eq!(old.gpu.min_fps, 60);
+        assert_eq!(old.gpu.min_fps, 120);
+        assert_eq!(old.gpu.touch_boost_mhz, 542);
         // 사람 입력 뒤 AI는 1.5초 기다린다
         assert_eq!(config.agent.yield_ms, 1500);
     }

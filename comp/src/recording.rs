@@ -321,6 +321,7 @@ fn spawn_encoder(program: &Path, args: &[String], file: &File) -> io::Result<Chi
     // 보인다. 오래된 커널(5.11 전)이면 실패하고, 그때는 각 fd의 CLOEXEC에 맡긴다
     unsafe {
         command.pre_exec(move || {
+            crate::priority::reset_in_pre_exec()?;
             if libc::dup2(raw, OUTPUT_FD) < 0 {
                 return Err(io::Error::last_os_error());
             }

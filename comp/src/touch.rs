@@ -15,7 +15,7 @@
 //!   같다). 제스처로 잡은 손가락은 받던 앱에서 거둔다(wl_touch.cancel). 꺼낸 막대는 그 막대 밖을 누르거나, 막대를 누른
 //!   손가락을 떼거나, 포인터를 움직일 때까지 둔다(iPadOS의 Dock처럼 손을 떼도 남는다).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::input::{AbsolutePositionEvent, Event, InputBackend, TouchEvent, TouchSlot},
@@ -30,10 +30,15 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        calloop::timer::{TimeoutAction, Timer},
+        calloop::{
+            RegistrationToken,
+            timer::{TimeoutAction, Timer},
+        },
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
-    utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
+    utils::{
+        IsAlive, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform,
+    },
     wayland::shell::xdg::ToplevelSurface,
 };
 
@@ -186,6 +191,312 @@ impl EdgeSwipe {
     }
 }
 
+/// 한 VBlank 구간에 몰려 들어온 원시 터치 표본을 담는 고정 크기 이력 (힙 할당 없음)
+const RESAMPLE_HISTORY_CAP: usize = 8;
+/// VBlank 주기에 맞춘 인과 선형 보간 지연의 하한·상한 (120Hz 8.333ms 기준 6.249ms, 60Hz에서는 8ms로 제한)
+const MIN_RESAMPLE_LATENCY_US: u64 = 2_000;
+const MAX_RESAMPLE_LATENCY_US: u64 = 8_000;
+/// libinput 장치 시각이 살짝 뒤집힐 때 허용하는 지터 범위(50ms). 이보다 크게 되감기면 새 구간으로 다시 잡는다
+const BACKWARD_CLOCK_JITTER_MAX_US: u64 = 50_000;
+/// 논리 픽셀 자리 변화로 치는 최소 차이 (같은 자리의 중복 wl_touch.motion 방지)
+const POSITION_EPSILON: f64 = 1e-4;
+
+fn resample_latency_us(interval: Duration) -> u64 {
+    let interval_us = u64::try_from(interval.as_micros()).unwrap_or(8_333);
+    (interval_us.saturating_mul(3) / 4).clamp(MIN_RESAMPLE_LATENCY_US, MAX_RESAMPLE_LATENCY_US)
+}
+
+/// u32 밀리초 장치 시각(49.7일마다 순환)이 이전 전송 시각보다 뒤로 가지 않게 지킨다
+fn monotonic_time_ms(prev_ms: u32, candidate_ms: u32) -> u32 {
+    if candidate_ms.wrapping_sub(prev_ms) < (1u32 << 31) {
+        candidate_ms
+    } else {
+        prev_ms
+    }
+}
+
+fn points_differ(a: Point<f64, Logical>, b: Point<f64, Logical>) -> bool {
+    (a.x - b.x).abs() > POSITION_EPSILON || (a.y - b.y).abs() > POSITION_EPSILON
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TouchSample {
+    pos: Point<f64, Logical>,
+    hw_us: u64,
+}
+
+/// 터치 장치 좌표를 전역 논리 좌표로 옮길 때 쓰는 화면 배치 스냅샷. 회전·크기 변경·출력 분리·미러 전환이
+/// 제스처 도중에 일어나면 이전 좌표계에 쌓인 보간 표본을 비워 서로 다른 좌표계 사이를 섞어 보간하지 않게 한다
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TouchMapping {
+    output: Output,
+    geo: Rectangle<i32, Logical>,
+    transform: Transform,
+    mirror_source: Option<(Output, Size<i32, Physical>, Size<i32, Physical>)>,
+}
+
+/// 단일 손가락 연속 스크롤의 VBlank 정렬 인과(causal) 선형 리샘플러.
+///
+/// SPI 터치 컨트롤러(NT36532 등)의 비동기 보고 주기와 120Hz 디스플레이 VBlank 사이의 맥놀이(한 프레임 0패킷, 다음 프레임
+/// 2패킷)를 `tick_hw_us - latency_us` 시점의 조각별 선형 보간으로 평탄화한다. 미래 외삽(extrapolation)을 하지 않으므로
+/// 손가락이 급정지해도 오버슈트나 떼기 직전 역방향 튕김이 절대 일어나지 않는다.
+#[derive(Debug)]
+struct TouchResampler {
+    slot: TouchSlot,
+    samples: [TouchSample; RESAMPLE_HISTORY_CAP],
+    len: usize,
+    emitted_hw_us: u64,
+    emitted_pos: Point<f64, Logical>,
+    emitted_time_ms: u32,
+    latest_raw_hw_us: u64,
+    anchor_instant: Instant,
+    anchor_hw_us: u64,
+    last_tick_at: Option<Instant>,
+    mapping: Option<TouchMapping>,
+}
+
+impl TouchResampler {
+    fn new(
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        hw_us: u64,
+        emitted_time_ms: u32,
+        now: Instant,
+        mapping: Option<TouchMapping>,
+    ) -> Self {
+        let sample = TouchSample { pos, hw_us };
+        Self {
+            slot,
+            samples: [sample; RESAMPLE_HISTORY_CAP],
+            len: 1,
+            emitted_hw_us: hw_us,
+            emitted_pos: pos,
+            emitted_time_ms,
+            latest_raw_hw_us: hw_us,
+            anchor_instant: now,
+            anchor_hw_us: hw_us,
+            last_tick_at: None,
+            mapping,
+        }
+    }
+
+    fn latest(&self) -> TouchSample {
+        self.samples[self.len - 1]
+    }
+
+    fn has_pending(&self) -> bool {
+        self.latest().hw_us > self.emitted_hw_us
+    }
+
+    fn mapping_matches(&self, current: Option<&TouchMapping>) -> bool {
+        self.mapping.as_ref() == current
+    }
+
+    fn estimate_hw_us(&self, at: Instant) -> u64 {
+        if at >= self.anchor_instant {
+            let delta = u64::try_from(at.duration_since(self.anchor_instant).as_micros())
+                .unwrap_or(u64::MAX);
+            self.anchor_hw_us.saturating_add(delta)
+        } else {
+            let delta = u64::try_from(self.anchor_instant.duration_since(at).as_micros())
+                .unwrap_or(u64::MAX);
+            self.anchor_hw_us.saturating_sub(delta)
+        }
+    }
+
+    fn prune_consumed(&mut self) {
+        while self.len >= 2 && self.samples[1].hw_us <= self.emitted_hw_us {
+            self.samples.copy_within(1..self.len, 0);
+            self.len -= 1;
+        }
+    }
+
+    /// 고정 버퍼가 가득 찼을 때 오래된 표본을 버리기 전에 이미 내보낸(emitted) 지점을
+    /// 보간 시작점(samples[0])으로 재고정해, 부분 보간 뒤 오버플로우가 나도 궤적이 역전되지 않게 한다
+    fn evict_for_overflow(&mut self) {
+        if self.len < RESAMPLE_HISTORY_CAP {
+            return;
+        }
+        self.samples[0] = TouchSample {
+            pos: self.emitted_pos,
+            hw_us: self.emitted_hw_us,
+        };
+        self.samples.copy_within(2..RESAMPLE_HISTORY_CAP, 1);
+        self.len -= 1;
+    }
+
+    fn push_sample(&mut self, pos: Point<f64, Logical>, raw_hw_us: u64, recv_at: Instant) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
+        if raw_hw_us.saturating_add(BACKWARD_CLOCK_JITTER_MAX_US) < self.latest_raw_hw_us {
+            // 장치 시계가 크게 되감겼으면 하드웨어 보간 기준선만 새 시계로 다시 잡되,
+            // 클라이언트에 보낸 단조 시각(emitted_time_ms)은 절대 되돌리지 않는다
+            let base = TouchSample {
+                pos: self.emitted_pos,
+                hw_us: raw_hw_us,
+            };
+            self.samples[0] = base;
+            self.emitted_hw_us = raw_hw_us;
+            self.latest_raw_hw_us = raw_hw_us;
+            self.anchor_instant = recv_at;
+            self.anchor_hw_us = raw_hw_us;
+            if points_differ(pos, self.emitted_pos) {
+                self.samples[1] = TouchSample {
+                    pos,
+                    hw_us: raw_hw_us.saturating_add(1),
+                };
+                self.len = 2;
+            } else {
+                self.len = 1;
+            }
+            return;
+        }
+
+        if raw_hw_us < self.latest_raw_hw_us {
+            // 50ms 이내로 늦게 도착한 과거 표본은 버려 최신 궤적을 뒤로 되감지 않는다
+            return;
+        }
+
+        if raw_hw_us == self.latest_raw_hw_us {
+            // 같은 원시 시각으로 연속 도착한 패킷: 아직 내보낸 시각과 같고 자리가 달라졌으면 +1us로
+            // 구분해 다음 VBlank에서 빠뜨리지 않게 하고, 이미 대기 중인 표본이면 최신 좌표로 덮어쓴다
+            if self.latest().hw_us == self.emitted_hw_us {
+                if points_differ(pos, self.emitted_pos) {
+                    let bumped = self.latest().hw_us.saturating_add(1);
+                    self.evict_for_overflow();
+                    self.samples[self.len] = TouchSample {
+                        pos,
+                        hw_us: bumped,
+                    };
+                    self.len += 1;
+                }
+            } else {
+                let latest_hw_us = self.samples[self.len - 1].hw_us;
+                if self.len == 2
+                    && self.samples[0].hw_us < self.emitted_hw_us
+                    && self.emitted_hw_us < latest_hw_us
+                {
+                    self.samples[0] = TouchSample {
+                        pos: self.emitted_pos,
+                        hw_us: self.emitted_hw_us,
+                    };
+                }
+                self.samples[self.len - 1].pos = pos;
+            }
+            return;
+        }
+
+        self.latest_raw_hw_us = raw_hw_us;
+        let sample_hw_us = raw_hw_us.max(self.latest().hw_us.saturating_add(1));
+
+        // 최소 큐 지연 기준점 갱신: 항상 estimate_hw_us(tick >= recv_at) >= sample_hw_us를 보장한다
+        if recv_at >= self.anchor_instant {
+            let elapsed_us = u64::try_from(recv_at.duration_since(self.anchor_instant).as_micros())
+                .unwrap_or(u64::MAX);
+            let predicted = self.anchor_hw_us.saturating_add(elapsed_us);
+            if sample_hw_us > predicted {
+                self.anchor_instant = recv_at;
+                self.anchor_hw_us = sample_hw_us;
+            }
+        } else {
+            self.anchor_instant = recv_at;
+            self.anchor_hw_us = sample_hw_us;
+        }
+
+        self.prune_consumed();
+        self.evict_for_overflow();
+        self.samples[self.len] = TouchSample {
+            pos,
+            hw_us: sample_hw_us,
+        };
+        self.len += 1;
+    }
+
+    fn interpolate(&self, target_us: u64) -> Point<f64, Logical> {
+        if target_us <= self.samples[0].hw_us {
+            return self.samples[0].pos;
+        }
+        let latest = self.latest();
+        if target_us >= latest.hw_us {
+            return latest.pos;
+        }
+        for pair in self.samples[..self.len].windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if target_us <= b.hw_us {
+                let span = b.hw_us.saturating_sub(a.hw_us);
+                if span == 0 {
+                    return b.pos;
+                }
+                let alpha = (target_us.saturating_sub(a.hw_us)) as f64 / (span as f64);
+                return Point::from((
+                    a.pos.x + (b.pos.x - a.pos.x) * alpha,
+                    a.pos.y + (b.pos.y - a.pos.y) * alpha,
+                ));
+            }
+        }
+        latest.pos
+    }
+
+    fn sample_at_tick(
+        &mut self,
+        tick_at: Instant,
+        interval: Duration,
+    ) -> Option<(TouchSlot, Point<f64, Logical>, u32)> {
+        if let Some(prev_tick) = self.last_tick_at
+            && tick_at.saturating_duration_since(prev_tick) < interval / 2
+        {
+            return None;
+        }
+        self.last_tick_at = Some(tick_at);
+        if !self.has_pending() {
+            return None;
+        }
+        let now_hw_us = self.estimate_hw_us(tick_at);
+        let raw_target_us = now_hw_us.saturating_sub(resample_latency_us(interval));
+        if raw_target_us <= self.emitted_hw_us {
+            return None;
+        }
+        let target_us = raw_target_us.min(self.latest().hw_us);
+        let pos = self.interpolate(target_us);
+        self.emitted_hw_us = target_us;
+        self.prune_consumed();
+        if !points_differ(pos, self.emitted_pos) {
+            return None;
+        }
+        let time_ms = monotonic_time_ms(self.emitted_time_ms, (target_us / 1000) as u32);
+        self.emitted_pos = pos;
+        self.emitted_time_ms = time_ms;
+        Some((self.slot, pos, time_ms))
+    }
+
+    fn take_final_unemitted(
+        &mut self,
+        max_time_ms: Option<u32>,
+    ) -> Option<(TouchSlot, Point<f64, Logical>, u32)> {
+        if !self.has_pending() {
+            return None;
+        }
+        let latest = self.latest();
+        self.emitted_hw_us = latest.hw_us;
+        self.prune_consumed();
+        if !points_differ(latest.pos, self.emitted_pos) {
+            return None;
+        }
+        let mut time_ms = monotonic_time_ms(self.emitted_time_ms, (latest.hw_us / 1000) as u32);
+        if let Some(cap_ms) = max_time_ms
+            && cap_ms.wrapping_sub(self.emitted_time_ms) < (1u32 << 31)
+            && time_ms.wrapping_sub(cap_ms) < (1u32 << 31)
+            && time_ms != cap_ms
+        {
+            time_ms = cap_ms;
+        }
+        self.emitted_pos = latest.pos;
+        self.emitted_time_ms = time_ms;
+        Some((self.slot, latest.pos, time_ms))
+    }
+}
+
 /// 손가락 하나가 가는 곳
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
@@ -215,6 +526,12 @@ struct Finger {
     focus: Option<(WlSurface, Point<f64, Logical>)>,
     /// smithay에 누르기를 보냈다. 떼기도 보낸다 (거둔 손가락은 smithay가 표면을 비워 아무에게도 가지 않는다)
     forwarded: bool,
+    /// 누른 자리에서 문턱(SLOP) 이상 움직여 연속 끌기(스크롤)에 들어갔다
+    slop_passed: bool,
+    /// 이 손가락이 마지막으로 받아들인 하드웨어 시각(us). 50ms 이내의 늦은 과거 패킷을 걸러낸다
+    last_hw_us: Option<u64>,
+    /// 이 손가락이 현재 기준으로 삼는 화면 좌표계 스냅샷 (회전·배치·미러 전환 시 손가락별로 독립 재기준화)
+    mapping: Option<TouchMapping>,
     /// 손가락으로 꺼내 둔 막대를 눌렀다. 떼면 그 막대를 놓는다
     held_bar: Option<Bar>,
 }
@@ -240,9 +557,24 @@ pub struct Touch {
     dragged_out: bool,
     /// 빼내기를 잰 차례. 손가락이 다시 닿으면 늘어 앞서 잰 빼내기를 버린다
     leave_turn: u64,
+    /// 단일 손가락 연속 스크롤의 VBlank 정렬 리샘플러와 페이지 플립 휴지 시의 보조 타이머
+    resampler: Option<TouchResampler>,
+    resampler_timer: Option<RegistrationToken>,
+    /// 현재 진행 중인 터치 시퀀스에서 클라이언트에 보낸 마지막 wl_touch 시각(ms).
+    /// 시계 점프·리샘플 플러시·손가락 떼기·둘째 손가락 터치가 겹쳐도 시각이 뒤로 가지 않게 지킨다
+    last_client_time_ms: Option<u32>,
 }
 
 impl Touch {
+    /// 현재 터치 시퀀스의 클라이언트 시각이 이전 전송 시각보다 뒤로 가지 않게 맞춘다
+    fn next_client_time_ms(&mut self, candidate_ms: u32) -> u32 {
+        let time = match self.last_client_time_ms {
+            Some(prev) => monotonic_time_ms(prev, candidate_ms),
+            None => candidate_ms,
+        };
+        self.last_client_time_ms = Some(time);
+        time
+    }
     /// 손가락으로 꺼낸 막대를 붙들고 있는지 (state.rs의 update_bars). 앞의 창이 막대를 덮지 않게 되면(`covered`가
     /// 거짓) 놓는다: 막대는 그대로 보이고, 다시 덮일 때 붙든 채 남지 않는다
     pub fn keeps_bar(&mut self, bar: Bar, covered: bool) -> bool {
@@ -263,9 +595,30 @@ impl Touch {
         !self.fingers.is_empty()
     }
 
-    /// 먼저 닿은 손가락의 지금 자리 (전역 논리 좌표). 손가락으로 시작한 끌기의 아이콘을 여기에 그린다 (dnd.rs)
-    pub fn first_finger(&self) -> Option<Point<f64, Logical>> {
-        self.fingers.first().map(|finger| finger.position)
+    /// 단일 손가락 터치 리샘플러가 현재 활성화되어 있는지 (VBlank 핫패스 빠른 분기용)
+    pub fn has_resampler(&self) -> bool {
+        self.resampler.is_some()
+    }
+
+    /// 먼저 닿은 손가락의 슬롯
+    pub fn first_slot(&self) -> Option<TouchSlot> {
+        self.fingers.first().map(|finger| finger.slot)
+    }
+
+    /// 누른 serial에 해당하는 손가락 슬롯 (터치 DnD 시작 손가락 식별용)
+    pub fn slot_for_serial(&self, serial: Serial) -> Option<TouchSlot> {
+        self.fingers
+            .iter()
+            .find(|finger| finger.serial == serial)
+            .map(|finger| finger.slot)
+    }
+
+    /// 특정 슬롯 손가락의 지금 자리 (전역 논리 좌표). 손가락으로 시작한 끌기의 아이콘을 여기에 그린다 (dnd.rs)
+    pub fn finger_position(&self, slot: TouchSlot) -> Option<Point<f64, Logical>> {
+        self.fingers
+            .iter()
+            .find(|finger| finger.slot == slot)
+            .map(|finger| finger.position)
     }
 
     /// 사람이 포인터를 움직였다 (input.rs의 pointer_moved). 손가락으로 꺼낸 막대는 포인터의 규칙(막대를 떠나면 잠시 뒤
@@ -613,27 +966,33 @@ fn is_window_grab(touch: &TouchHandle<BuntState>) -> bool {
         .unwrap_or(false)
 }
 
+/// 앱이 연 터치 그랩(끌어 놓기)이 손가락을 받는 중이면 그 그랩의 시작 serial을 돌려준다
+pub(crate) fn touch_dnd_grab_serial(touch: &TouchHandle<BuntState>) -> Option<Serial> {
+    touch
+        .with_grab(|serial, grab| {
+            (!(grab.is::<ImplicitGrab<BuntState>>()
+                || grab.is::<TouchMoveSurfaceGrab>()
+                || grab.is::<TouchResizeSurfaceGrab>()))
+            .then_some(serial)
+        })
+        .flatten()
+}
+
 /// 앱이 연 터치 그랩(끌어 놓기)이 손가락을 받는 중이다. 그 그랩은 손가락 아래의 표면을 놓을 곳으로 쓴다
 fn is_foreign_grab(touch: &TouchHandle<BuntState>) -> bool {
-    touch
-        .with_grab(|_, grab| {
-            !(grab.is::<ImplicitGrab<BuntState>>()
-                || grab.is::<TouchMoveSurfaceGrab>()
-                || grab.is::<TouchResizeSurfaceGrab>())
-        })
-        .unwrap_or(false)
+    touch_dnd_grab_serial(touch).is_some()
 }
 
 impl BuntState {
     pub(crate) fn on_touch_down<I: InputBackend>(&mut self, event: I::TouchDownEvent) {
         if let Some(pos) = self.touch_location::<I, _>(&event) {
-            self.touch_down(event.slot(), pos, event.time_msec());
+            self.touch_down(event.slot(), pos, event.time(), event.time_msec());
         }
     }
 
     pub(crate) fn on_touch_motion<I: InputBackend>(&mut self, event: I::TouchMotionEvent) {
         if let Some(pos) = self.touch_location::<I, _>(&event) {
-            self.touch_motion(event.slot(), pos, event.time_msec());
+            self.touch_motion(event.slot(), pos, event.time(), event.time_msec());
         }
     }
 
@@ -784,14 +1143,19 @@ impl BuntState {
     ) -> Option<Point<f64, Logical>> {
         // 기기에 붙은 화면이 미러 복제본이면(mirror.rs) 그 화면은 Space 밖에 있다. 손가락이 닿은 곳을 복제본에
         // 보이는 원본 장면의 자리로 옮긴다. 전에는 첫 화면(원본)으로 가서, 비율이 다르면 닿은 곳과 다른 곳을 눌렀다
-        if let Some((replica, source)) = self.builtin_replica() {
-            return self.mirrored_touch_location::<I, E>(event, &replica, &source);
-        }
-        let output = self.touch_output()?;
-        let geo = self.space.output_geometry(&output)?;
-        let transform = output.current_transform();
-        let device = event.position_transformed(native_size(transform, geo.size));
-        Some(to_global(device, transform, geo))
+        let pos = if let Some((replica, source)) = self.builtin_replica() {
+            self.mirrored_touch_location::<I, E>(event, &replica, &source)?
+        } else {
+            let output = self.touch_output()?;
+            let geo = self.space.output_geometry(&output)?;
+            let transform = output.current_transform();
+            let device = event.position_transformed(native_size(transform, geo.size));
+            if !device.x.is_finite() || !device.y.is_finite() {
+                return None;
+            }
+            to_global(device, transform, geo)
+        };
+        (pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
     }
 
     /// 미러 복제본(`replica`)에 닿은 자리를 원본 화면(`source`)의 전역 논리 좌표로 바꾼다. 복제본은 원본을 비율을
@@ -809,6 +1173,9 @@ impl BuntState {
         let transform = replica.current_transform();
         let screen: Size<i32, Logical> = (replica_size.w, replica_size.h).into();
         let device = event.position_transformed(native_size(transform, screen));
+        if !device.x.is_finite() || !device.y.is_finite() {
+            return None;
+        }
         let local = to_global(device, transform, Rectangle::from_size(screen));
         let at: Point<f64, Physical> = (
             local.x / f64::from(screen.w.max(1)),
@@ -832,8 +1199,277 @@ impl BuntState {
             .cloned()
     }
 
-    /// 손가락 하나가 전역 좌표 `pos`에 닿았다 (`time`은 장치 시각 ms)
-    fn touch_down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: u32) {
+    /// 터치 입력을 받는 앱이 프레임 콜백을 받는 출력 (내장 패널이 미러 복제본이면 원본 화면)
+    pub(crate) fn touch_frame_output(&self) -> Option<Output> {
+        if let Some((_, source)) = self.builtin_replica() {
+            Some(source)
+        } else {
+            self.touch_output()
+        }
+    }
+
+    /// 현재 터치 좌표를 전역 논리 좌표로 바꾸는 화면 배치 스냅샷
+    fn touch_mapping(&self) -> Option<TouchMapping> {
+        if let Some((replica, source)) = self.builtin_replica() {
+            let replica_size = visible_pixels(&replica)?;
+            let source_size = visible_pixels(&source)?;
+            let source_geo = self.space.output_geometry(&source)?;
+            return Some(TouchMapping {
+                transform: replica.current_transform(),
+                output: replica,
+                geo: source_geo,
+                mirror_source: Some((source, source_size, replica_size)),
+            });
+        }
+        let output = self.touch_output()?;
+        let geo = self.space.output_geometry(&output)?;
+        Some(TouchMapping {
+            transform: output.current_transform(),
+            output,
+            geo,
+            mirror_source: None,
+        })
+    }
+
+    fn disarm_touch_resampler_timer(&mut self) {
+        if let Some(token) = self.touch.resampler_timer.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    pub(crate) fn clear_touch_resampler(&mut self) {
+        self.touch.resampler = None;
+        self.disarm_touch_resampler_timer();
+    }
+
+    /// 화면 회전·크기·배치·출력 분리·미러 전환 시 실제 터치 좌표계가 달라졌을 때만 리샘플 버퍼와
+    /// 진행 중이던 가장자리 스와이프·손가락 기준 매핑을 무효화한다 (무관한 외부 모니터 변경 시 진행 중인 터치 유지)
+    pub(crate) fn invalidate_touch_mapping(&mut self) {
+        let current = self.touch_mapping();
+        if self
+            .touch
+            .resampler
+            .as_ref()
+            .is_some_and(|resampler| !resampler.mapping_matches(current.as_ref()))
+        {
+            self.clear_touch_resampler();
+        }
+        let mut swipe_invalid = false;
+        for finger in &mut self.touch.fingers {
+            if finger.mapping != current {
+                finger.mapping = None;
+                if self
+                    .touch
+                    .swipe
+                    .as_ref()
+                    .is_some_and(|swipe| swipe.slot == finger.slot)
+                {
+                    swipe_invalid = true;
+                }
+            }
+        }
+        if swipe_invalid {
+            self.touch.swipe = None;
+        }
+    }
+
+    /// 버퍼에 남아 있던 최신 원시 터치 좌표를 즉시 내보내고 리샘플러를 비운다 (손가락 떼기, 둘째 손가락 터치, 창·끌기 그랩 전환 전)
+    pub(crate) fn flush_touch_resampler(&mut self, max_time_ms: Option<u32>) {
+        self.disarm_touch_resampler_timer();
+        let Some(mut resampler) = self.touch.resampler.take() else {
+            return;
+        };
+        let current_mapping = self.touch_mapping();
+        if !resampler.mapping_matches(current_mapping.as_ref()) {
+            return;
+        }
+        let Some((slot, pos, time)) = resampler.take_final_unemitted(max_time_ms) else {
+            return;
+        };
+        let valid_target = self.touch.fingers.iter().any(|finger| {
+            finger.slot == slot
+                && finger.route == Route::Client
+                && finger.forwarded
+                && finger
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(surface, _)| surface.alive())
+        });
+        if !valid_target {
+            return;
+        }
+        let Some(touch) = self.seat.get_touch() else {
+            return;
+        };
+        let focus = if is_foreign_grab(&touch) {
+            self.surface_under(pos)
+        } else {
+            None
+        };
+        let client_time = self.touch.next_client_time_ms(time);
+        touch.motion(
+            self,
+            focus,
+            &MotionEvent {
+                slot,
+                location: pos,
+                time: client_time,
+            },
+        );
+        touch.frame(self);
+    }
+
+    fn touch_resampler_eligible(&self, slot: TouchSlot) -> bool {
+        if self.touch.fingers.len() != 1 || self.touch.swipe.is_some() {
+            return false;
+        }
+        let finger = &self.touch.fingers[0];
+        if finger.slot != slot
+            || finger.route != Route::Client
+            || !finger.forwarded
+            || !finger.slop_passed
+            || !finger
+                .focus
+                .as_ref()
+                .is_some_and(|(surface, _)| surface.alive())
+        {
+            return false;
+        }
+        if self.dnd_icon.as_ref().is_some_and(|icon| icon.by_touch()) {
+            return false;
+        }
+        self.seat
+            .get_touch()
+            .is_some_and(|touch| !is_window_grab(&touch) && !is_foreign_grab(&touch))
+    }
+
+    /// 디스플레이 VBlank(또는 페이지 플립 휴지 시의 보조 타이머) 주기에 맞춰 보간된 wl_touch.motion + frame을 내보낸다
+    pub(crate) fn tick_touch_resampler(&mut self, now: Instant, interval: Duration) {
+        let Some(slot) = self.touch.resampler.as_ref().map(|r| r.slot) else {
+            self.disarm_touch_resampler_timer();
+            return;
+        };
+        let current_mapping = self.touch_mapping();
+        if self
+            .touch
+            .resampler
+            .as_ref()
+            .is_some_and(|resampler| !resampler.mapping_matches(current_mapping.as_ref()))
+        {
+            self.clear_touch_resampler();
+            return;
+        }
+        if !self.touch_resampler_eligible(slot) {
+            self.flush_touch_resampler(None);
+            return;
+        }
+        let emitted = self
+            .touch
+            .resampler
+            .as_mut()
+            .and_then(|resampler| resampler.sample_at_tick(now, interval));
+        if let Some((slot, pos, time)) = emitted
+            && let Some(touch) = self.seat.get_touch()
+        {
+            let client_time = self.touch.next_client_time_ms(time);
+            touch.motion(
+                self,
+                None,
+                &MotionEvent {
+                    slot,
+                    location: pos,
+                    time: client_time,
+                },
+            );
+            touch.frame(self);
+        }
+        if !self
+            .touch
+            .resampler
+            .as_ref()
+            .is_some_and(TouchResampler::has_pending)
+        {
+            self.disarm_touch_resampler_timer();
+        }
+    }
+
+    fn arm_touch_resampler_timer(&mut self, interval: Duration, vblank_active: bool) {
+        if self.touch.resampler_timer.is_some() {
+            return;
+        }
+        let initial = if vblank_active {
+            interval + interval / 4
+        } else {
+            interval
+        };
+        let result = self
+            .loop_handle
+            .insert_source(Timer::from_duration(initial), |_, _, state| {
+                let Some((interval, vblank_active)) = state.touch_vblank_cadence() else {
+                    state.touch.resampler_timer = None;
+                    state.flush_touch_resampler(None);
+                    return TimeoutAction::Drop;
+                };
+                let now = Instant::now();
+                let since_tick = state
+                    .touch
+                    .resampler
+                    .as_ref()
+                    .and_then(|r| r.last_tick_at)
+                    .map(|last| now.saturating_duration_since(last));
+                if let Some(since) = since_tick
+                    && since < interval
+                {
+                    if !state
+                        .touch
+                        .resampler
+                        .as_ref()
+                        .is_some_and(TouchResampler::has_pending)
+                    {
+                        state.touch.resampler_timer = None;
+                        return TimeoutAction::Drop;
+                    }
+                    let period = if vblank_active {
+                        interval + interval / 4
+                    } else {
+                        interval
+                    };
+                    return TimeoutAction::ToDuration(
+                        period.saturating_sub(since).max(Duration::from_millis(1)),
+                    );
+                }
+                state.tick_touch_resampler(now, interval);
+                if state
+                    .touch
+                    .resampler
+                    .as_ref()
+                    .is_some_and(TouchResampler::has_pending)
+                {
+                    let next = if vblank_active {
+                        interval + interval / 4
+                    } else {
+                        interval
+                    };
+                    TimeoutAction::ToDuration(next)
+                } else {
+                    state.touch.resampler_timer = None;
+                    TimeoutAction::Drop
+                }
+            });
+        match result {
+            Ok(token) => self.touch.resampler_timer = Some(token),
+            Err(err) => {
+                tracing::warn!("failed to arm touch resampler timer: {err}");
+                self.flush_touch_resampler(None);
+            }
+        }
+    }
+
+    /// 손가락 하나가 전역 좌표 `pos`에 닿았다 (`hw_us`는 장치 시각 us, `time`은 ms)
+    fn touch_down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, hw_us: u64, time: u32) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -841,6 +1477,8 @@ impl BuntState {
         if self.touch.position(slot).is_some() {
             self.touch_up(slot, time);
         }
+        // 둘째 손가락이 닿으면 다중 터치 제스처이므로 앞서 보류 중이던 단일 손가락 리샘플 좌표를 먼저 비운다
+        self.flush_touch_resampler(Some(time));
         self.touch.pointer_idle = true;
         // 다른 손가락이 닿으면 가장자리 스와이프가 아니다. 여러 손가락의 제스처는 앱의 것이다
         self.touch.swipe = None;
@@ -855,6 +1493,9 @@ impl BuntState {
             position: pos,
             focus: self.surface_under(pos),
             forwarded: false,
+            slop_passed: false,
+            last_hw_us: Some(hw_us),
+            mapping: self.touch_mapping(),
             held_bar: None,
         };
         if self.session_lock.is_locked() {
@@ -871,6 +1512,9 @@ impl BuntState {
                 self.finger_pressed(&mut finger, time);
             }
         }
+        if finger.route != Route::Ignored && self.touch.fingers.is_empty() {
+            self.frame_floor_touch_active();
+        }
         if finger.route == Route::Client {
             // 터치와 마우스 동기화: 첫 손가락이 닿은 자리로 포인터를 옮긴다 (pointer_follows_touch). 앞서 잰
             // 빼내기는 버린다
@@ -880,6 +1524,7 @@ impl BuntState {
                 self.touch.dragged_out = false;
                 self.pointer_follows_touch(pos, finger.focus.clone(), time);
             }
+            let client_time = self.touch.next_client_time_ms(time);
             touch.down(
                 self,
                 finger.focus.clone(),
@@ -887,7 +1532,7 @@ impl BuntState {
                     slot,
                     location: pos,
                     serial,
-                    time,
+                    time: client_time,
                 },
             );
             finger.forwarded = true;
@@ -928,16 +1573,47 @@ impl BuntState {
     }
 
     /// 손가락이 전역 좌표 `pos`로 움직였다
-    fn touch_motion(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: u32) {
+    fn touch_motion(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, hw_us: u64, time: u32) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
         let Some(index) = self.touch.position(slot) else {
             return;
         };
+        // 50ms 이내의 늦은 과거 패킷은 손가락 위치·스와이프·리샘플 상태를 덮어쓰지 않고 즉시 버린다
+        if self.touch.fingers[index]
+            .last_hw_us
+            .is_some_and(|prev| {
+                hw_us < prev && hw_us.saturating_add(BACKWARD_CLOCK_JITTER_MAX_US) >= prev
+            })
+        {
+            return;
+        }
+        self.touch.fingers[index].last_hw_us = Some(hw_us);
+        // 제스처 도중 화면 회전·배치·미러가 바뀌었으면 스와이프/리샘플러를 비우고 이 손가락의 기준점을 새 좌표계로 다시 잡는다
+        let current_mapping = self.touch_mapping();
+        if self.touch.fingers[index].mapping != current_mapping {
+            self.clear_touch_resampler();
+            self.touch.swipe = None;
+            let finger = &mut self.touch.fingers[index];
+            finger.mapping = current_mapping.clone();
+            finger.start = pos;
+            finger.position = pos;
+            finger.slop_passed = false;
+        }
         // 손가락으로 끄는 동안 아이콘이 손가락을 따라간다 (dnd.rs)
         if self.dnd_icon.as_ref().is_some_and(|icon| icon.by_touch()) {
             self.queue_redraw_all();
         }
         let finger = &mut self.touch.fingers[index];
         finger.position = pos;
+        if !finger.slop_passed
+            && pos.x.is_finite()
+            && pos.y.is_finite()
+            && (pos.x - finger.start.x).hypot(pos.y - finger.start.y) >= SLOP
+        {
+            finger.slop_passed = true;
+        }
         match finger.route {
             Route::Client => {}
             Route::Screenshot => {
@@ -962,6 +1638,59 @@ impl BuntState {
             Some((_, Swipe::Undecided)) | None => {}
         }
         self.pointer_leaves_on_drag(index, pos, time);
+        if self.touch_resampler_eligible(slot)
+            && pos.x.is_finite()
+            && pos.y.is_finite()
+            && let Some((interval, vblank_active)) = self.touch_vblank_cadence()
+        {
+            let now = Instant::now();
+            if self
+                .touch
+                .resampler
+                .as_ref()
+                .is_some_and(|resampler| !resampler.mapping_matches(current_mapping.as_ref()))
+            {
+                self.clear_touch_resampler();
+            }
+            if let Some(resampler) = self
+                .touch
+                .resampler
+                .as_mut()
+                .filter(|resampler| resampler.slot == slot)
+            {
+                resampler.push_sample(pos, hw_us, now);
+                if resampler.has_pending() {
+                    self.arm_touch_resampler_timer(interval, vblank_active);
+                }
+                return;
+            }
+            // SLOP을 막 넘긴 첫 움직임(또는 화면 회전·배치 전환 직후 첫 움직임)은 지체 없이 바로 내보내고,
+            // 그 뒤 연속 움직임부터 새 좌표계 기준으로 VBlank 주기에 맞춘다
+            let Some(touch) = self.seat.get_touch() else {
+                return;
+            };
+            let client_time = self.touch.next_client_time_ms(time);
+            self.touch.resampler = Some(TouchResampler::new(
+                slot,
+                pos,
+                hw_us,
+                client_time,
+                now,
+                current_mapping,
+            ));
+            touch.motion(
+                self,
+                None,
+                &MotionEvent {
+                    slot,
+                    location: pos,
+                    time: client_time,
+                },
+            );
+            return;
+        } else if self.touch.resampler.is_some() {
+            self.clear_touch_resampler();
+        }
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
@@ -971,21 +1700,35 @@ impl BuntState {
         } else {
             None
         };
+        let client_time = self.touch.next_client_time_ms(time);
         touch.motion(
             self,
             under,
             &MotionEvent {
                 slot,
                 location: pos,
-                time,
+                time: client_time,
             },
         );
-        // 손가락으로 옮기거나 크기를 바꾸는 창을 다시 그린다 (pointer_moved와 같다)
-        self.queue_redraw_all();
+        // 손가락으로 옮기거나 크기를 바꾸는 창을 다시 그린다
+        if is_window_grab(&touch) {
+            self.queue_redraw_all();
+        }
     }
 
     /// 손가락을 뗐다
     fn touch_up(&mut self, slot: TouchSlot, time: u32) {
+        if self.touch.position(slot).is_none() {
+            return;
+        }
+        if self
+            .touch
+            .resampler
+            .as_ref()
+            .is_some_and(|resampler| resampler.slot == slot)
+        {
+            self.flush_touch_resampler(Some(time));
+        }
         let Some(index) = self.touch.position(slot) else {
             return;
         };
@@ -1005,6 +1748,14 @@ impl BuntState {
 
     /// 장치가 손가락을 거뒀다(libinput의 터치 취소: 손바닥으로 알아봤거나 장치가 멈췄다). 떼기는 오지 않는다
     fn touch_cancelled(&mut self, slot: TouchSlot, time: u32) {
+        if self
+            .touch
+            .resampler
+            .as_ref()
+            .is_some_and(|resampler| resampler.slot == slot)
+        {
+            self.clear_touch_resampler();
+        }
         let Some(index) = self.touch.position(slot) else {
             return;
         };
@@ -1036,14 +1787,18 @@ impl BuntState {
         if finger.forwarded
             && let Some(touch) = self.seat.get_touch()
         {
+            let client_time = self.touch.next_client_time_ms(time);
             touch.up(
                 self,
                 &UpEvent {
                     slot: finger.slot,
                     serial: SERIAL_COUNTER.next_serial(),
-                    time,
+                    time: client_time,
                 },
             );
+        }
+        if self.touch.fingers.is_empty() {
+            self.touch.last_client_time_ms = None;
         }
         if let Some(bar) = finger.held_bar {
             self.touch.held[bar.index()] = false;
@@ -1085,10 +1840,21 @@ impl BuntState {
             if !which(surface) {
                 continue;
             }
+            if self
+                .touch
+                .resampler
+                .as_ref()
+                .is_some_and(|resampler| resampler.slot == finger.slot)
+            {
+                self.touch.resampler = None;
+            }
             finger.route = Route::Cancelled;
             if finger.forwarded {
                 cancelled.push((finger.slot, finger.position, surface.clone()));
             }
+        }
+        if self.touch.resampler.is_none() {
+            self.disarm_touch_resampler_timer();
         }
         let Some(touch) = self.seat.get_touch() else {
             return;
@@ -1104,6 +1870,7 @@ impl BuntState {
     /// 닿아 있는 손가락을 모두 거둔다: 화면을 잠글 때(session_lock.rs)와 터치 장치가 빠졌을 때. 손가락으로 창을 옮기거나
     /// 크기를 바꾸던 것도 그만둔다(크기 조절은 grabs.rs가 마무리한다). 거둔 손가락은 뗄 때까지 버린다
     pub(crate) fn cancel_touches(&mut self) {
+        self.clear_touch_resampler();
         if let Some(touch) = self.seat.get_touch()
             && touch.is_grabbed()
         {
@@ -1123,9 +1890,11 @@ impl BuntState {
                 finger.route = Route::Ignored;
             }
             finger.held_bar = None;
+            finger.mapping = None;
         }
         self.touch.swipe = None;
         self.touch.held = [false; 2];
+        self.touch.last_client_time_ms = None;
     }
 
     /// 터치 장치가 붙었다 (input.rs). 첫 장치면 seat에 터치를 연다. 손가락마다 누른 자리 아래의 표면에 보내는 기본
@@ -1278,6 +2047,7 @@ impl BuntState {
         };
         // 앱이 먼저 그 손가락으로 창을 잡았다. 가장자리 스와이프로 가로채면 끌던 창이 반쯤 옮겨진 채 남는다
         self.forget_swipe(start_data.slot);
+        self.flush_touch_resampler(None);
         let (Some(touch), Some(window)) = (
             self.seat.get_touch(),
             self.window_for_surface(surface.wl_surface()),
@@ -1312,6 +2082,7 @@ impl BuntState {
             return false;
         };
         self.forget_swipe(start_data.slot);
+        self.flush_touch_resampler(None);
         let (Some(touch), Some(window)) = (
             self.seat.get_touch(),
             self.window_for_surface(surface.wl_surface()),
@@ -1633,6 +2404,289 @@ mod tests {
         let mut swipe = begin(point(640.0, 798.0), u32::MAX - 10).unwrap();
         // 31ms 뒤에 20px
         assert_eq!(swipe.update(point(640.0, 778.0), 20), Swipe::Recognized);
+    }
+
+    #[test]
+    fn resampler_coalesces_two_packet_burst_and_interpolates_at_vblank() {
+        let interval = Duration::from_nanos(8_333_333); // 120Hz (latency = 6_249us)
+        let t0 = Instant::now();
+        let mut resampler = TouchResampler::new(slot(0), point(500.0, 600.0), 10_000, 10, t0, None);
+        assert!(!resampler.has_pending());
+
+        // 한 VBlank 안에 2개의 SPI 패킷이 몰려 들어온다 (14ms -> y=560, 18ms -> y=520)
+        resampler.push_sample(
+            point(500.0, 560.0),
+            14_000,
+            t0 + Duration::from_micros(4_000),
+        );
+        resampler.push_sample(
+            point(500.0, 520.0),
+            18_000,
+            t0 + Duration::from_micros(8_000),
+        );
+        assert!(resampler.has_pending());
+
+        // VBlank 1 (t0 + 8.333ms => target = 18_333 - 6_249 = 12_084us, [10_000..14_000] 구간 중간)
+        let (_, p1, ms1) = resampler
+            .sample_at_tick(t0 + interval, interval)
+            .expect("interpolated sample");
+        assert!((p1.y - 579.16).abs() < 0.1, "got y={}", p1.y);
+        assert_eq!(ms1, 12);
+        // 아직 18_000us 표본까지 남은 궤적이 있으므로 대기 상태 유지
+        assert!(resampler.has_pending());
+
+        // 반 프레임 미만의 중복 보조 타이머 호출은 무시한다
+        assert!(
+            resampler
+                .sample_at_tick(t0 + interval + Duration::from_millis(2), interval)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resampler_bridges_zero_packet_gap_without_stop_overshoot() {
+        let interval = Duration::from_nanos(8_333_333);
+        let t0 = Instant::now();
+        // 1px/ms 속도로 위로 스크롤 중이지만 패킷이 지터로 [0, 7.5ms], [빈 VBlank], [17.0ms, 24.5ms]로 도착
+        let mut resampler = TouchResampler::new(slot(0), point(200.0, 500.0), 0, 0, t0, None);
+        resampler.push_sample(
+            point(200.0, 492.5),
+            7_500,
+            t0 + Duration::from_micros(7_500),
+        );
+
+        // VBlank 1 (8.333ms): target = 2_084us -> y ≈ 497.92
+        let (_, p1, _) = resampler.sample_at_tick(t0 + interval, interval).unwrap();
+        assert!((p1.y - 497.916).abs() < 0.05);
+
+        // VBlank 2 (16.666ms): 새 패킷이 0개 도착했어도 남은 실제 궤적(497.92 -> 492.5)을 전진해 0px 멈춤을 막고,
+        // 실제 손가락 위치(492.5)를 절대 넘어가지 않는다(오버슈트 0)
+        let (_, p2, _) = resampler
+            .sample_at_tick(t0 + interval * 2, interval)
+            .unwrap();
+        assert_eq!(p2, point(200.0, 492.5));
+        assert!(!resampler.has_pending());
+
+        // 손가락이 그대로 멈춰 있으면 다음 VBlank에서는 아무 이벤트도 보내지 않는다
+        assert!(
+            resampler
+                .sample_at_tick(t0 + interval * 3, interval)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resampler_flushes_exact_final_position_before_touch_up_or_second_finger() {
+        let t0 = Instant::now();
+        let mut resampler = TouchResampler::new(slot(0), point(100.0, 300.0), 20_000, 20, t0, None);
+        resampler.push_sample(
+            point(100.0, 260.0),
+            26_000,
+            t0 + Duration::from_micros(6_000),
+        );
+
+        // VBlank 전에 손가락을 떼면(27ms) 마지막 원시 좌표(260.0)와 단조 증가 시각(26ms)을 정확히 비운다
+        let flushed = resampler.take_final_unemitted(Some(27));
+        assert_eq!(flushed, Some((slot(0), point(100.0, 260.0), 26)));
+        assert!(!resampler.has_pending());
+        assert!(resampler.take_final_unemitted(Some(27)).is_none());
+    }
+
+    #[test]
+    fn resampler_drops_out_of_order_stale_samples_and_handles_same_ts_wrap() {
+        let interval = Duration::from_millis(8);
+        let t0 = Instant::now();
+        let wrap_base_us = (u64::from(u32::MAX) - 4) * 1_000;
+        let wrap_base_ms = (wrap_base_us / 1_000) as u32;
+        let mut resampler = TouchResampler::new(
+            slot(0),
+            point(10.0, 100.0),
+            wrap_base_us,
+            wrap_base_ms,
+            t0,
+            None,
+        );
+
+        // 같은 타임스탬프로 3개 이상 연속 패킷이 와도 마지막 좌표를 잃지 않는다
+        resampler.push_sample(point(10.0, 90.0), wrap_base_us, t0);
+        resampler.push_sample(point(10.0, 85.0), wrap_base_us, t0);
+        assert!(resampler.has_pending());
+        assert_eq!(resampler.latest().pos, point(10.0, 85.0));
+
+        // 최신 표본(10ms, y=80) 뒤에 50ms 이내의 과거 표본(9.5ms, y=95)이 늦게 도착하면 버려 궤적 역전을 막는다
+        resampler.push_sample(
+            point(10.0, 80.0),
+            wrap_base_us + 10_000,
+            t0 + Duration::from_millis(10),
+        );
+        resampler.push_sample(
+            point(10.0, 95.0),
+            wrap_base_us + 9_500,
+            t0 + Duration::from_millis(10),
+        );
+        let (_, pos, time_ms) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(18), interval)
+            .unwrap();
+        assert_eq!(pos, point(10.0, 80.0));
+        // (u32::MAX - 4) + 10ms = 5 (u32 순환 뒤의 정상 시각)
+        assert_eq!(time_ms, 5);
+    }
+
+    #[test]
+    fn resampler_same_timestamp_replacement_after_partial_interpolation_never_reverses() {
+        let interval = Duration::from_millis(8);
+        let t0 = Instant::now();
+        let mut resampler = TouchResampler::new(slot(0), point(0.0, 0.0), 0, 0, t0, None);
+        resampler.push_sample(point(100.0, 0.0), 20_000, t0 + Duration::from_millis(20));
+
+        // target = 20ms - 6ms(lag) = 14ms -> 0..100의 70%인 x=70을 부분 보간 출력
+        let (_, pos1, ms1) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(20), interval)
+            .unwrap();
+        assert!((pos1.x - 70.0).abs() < 0.01, "pos1={pos1:?}");
+        assert_eq!(ms1, 14);
+
+        // 같은 시각(20ms) 보정 패킷(x=75)이 들어와도 이미 내보낸 기준점(14ms, x=70)을 보존해 뒤로 가지 않는다
+        resampler.push_sample(point(75.0, 0.0), 20_000, t0 + Duration::from_millis(20));
+        let (_, pos2, ms2) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(24), interval)
+            .unwrap();
+        assert!(
+            pos2.x >= pos1.x && pos2.x <= 75.0,
+            "same-timestamp replacement reversed trajectory: {pos1:?} -> {pos2:?}"
+        );
+        assert_eq!(ms2, 18);
+    }
+
+    #[test]
+    fn resampler_backward_clock_jump_never_regresses_client_timestamp() {
+        let interval = Duration::from_millis(8);
+        let t0 = Instant::now();
+        let mut resampler =
+            TouchResampler::new(slot(0), point(0.0, 100.0), 10_000_000, 10_000, t0, None);
+        resampler.push_sample(
+            point(0.0, 80.0),
+            10_010_000,
+            t0 + Duration::from_millis(10),
+        );
+        let (_, _, ms1) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(18), interval)
+            .unwrap();
+        assert_eq!(ms1, 10_010);
+
+        // 장치 시계가 100ms 뒤로 점프해도(>50ms) 클라이언트 시각은 10_010ms보다 뒤로 가지 않는다
+        resampler.push_sample(
+            point(0.0, 60.0),
+            9_900_000,
+            t0 + Duration::from_millis(20),
+        );
+        let (_, pos2, ms2) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(28), interval)
+            .unwrap();
+        assert_eq!(pos2, point(0.0, 60.0));
+        assert_eq!(ms2, 10_010);
+    }
+
+    #[test]
+    fn touch_sequence_client_timestamps_stay_monotonic_across_up_second_finger_and_fallback() {
+        let mut touch = Touch::default();
+        assert_eq!(touch.next_client_time_ms(10_000), 10_000);
+        // 리샘플된 motion이 10_012ms로 나간 뒤 더 이른 raw 시각의 up / 둘째 손가락 down / 직접 motion이 와도 단조 유지
+        assert_eq!(touch.next_client_time_ms(10_012), 10_012);
+        assert_eq!(touch.next_client_time_ms(10_005), 10_012);
+        assert_eq!(touch.next_client_time_ms(9_990), 10_012);
+        assert_eq!(touch.next_client_time_ms(10_020), 10_020);
+        // 시퀀스가 끝나면 다음 제스처에서 새 기준 시각을 받을 수 있다
+        touch.last_client_time_ms = None;
+        assert_eq!(touch.next_client_time_ms(500), 500);
+    }
+
+    #[test]
+    fn resampler_detects_mapping_change_on_rotation_or_resize() {
+        let output = Output::new(
+            "DSI-1".into(),
+            smithay::output::PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+            },
+        );
+        let mapping_normal = TouchMapping {
+            output: output.clone(),
+            geo: Rectangle::new((0, 0).into(), (1472, 920).into()),
+            transform: Transform::Normal,
+            mirror_source: None,
+        };
+        let mapping_rotated = TouchMapping {
+            output,
+            geo: Rectangle::new((0, 0).into(), (920, 1472).into()),
+            transform: Transform::_90,
+            mirror_source: None,
+        };
+        let t0 = Instant::now();
+        let resampler = TouchResampler::new(
+            slot(0),
+            point(100.0, 100.0),
+            1_000,
+            1,
+            t0,
+            Some(mapping_normal.clone()),
+        );
+        assert!(resampler.mapping_matches(Some(&mapping_normal)));
+        assert!(!resampler.mapping_matches(Some(&mapping_rotated)));
+        assert!(!resampler.mapping_matches(None));
+    }
+
+    #[test]
+    fn resampler_overflow_after_partial_interpolation_never_reverses() {
+        let interval = Duration::from_millis(8); // latency = 6ms
+        let t0 = Instant::now();
+        let mut resampler = TouchResampler::new(slot(0), point(0.0, 0.0), 0, 0, t0, None);
+        resampler.push_sample(point(0.0, 100.0), 5_000, t0 + Duration::from_millis(5));
+
+        // 10ms 틱 => target = 4ms => y = 80.0 (0ms..5ms 구간 중간까지 이미 내보냄)
+        let (_, p1, _) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(10), interval)
+            .unwrap();
+        assert!((p1.y - 80.0).abs() < 1e-6);
+
+        // 이후 7개 표본이 몰려 버퍼(CAP=8)가 넘쳐도 이미 내보낸(4ms, 80.0)을 기준점으로 고정하므로 역전(80 -> 75)이 없다
+        for step in 0..7u64 {
+            let hw_us = 16_000 + step * 300;
+            resampler.push_sample(
+                point(0.0, 100.0),
+                hw_us,
+                t0 + Duration::from_micros(hw_us),
+            );
+        }
+        let (_, p2, _) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(18), interval)
+            .unwrap();
+        assert!(p2.y >= p1.y && p2.y <= 100.0, "p1={} p2={}", p1.y, p2.y);
+    }
+
+    #[test]
+    fn resampler_preserves_anchor_under_burst_overflow_and_ignores_nan() {
+        let interval = Duration::from_millis(8);
+        let t0 = Instant::now();
+        let mut resampler = TouchResampler::new(slot(0), point(0.0, 0.0), 0, 0, t0, None);
+        resampler.push_sample(point(f64::NAN, 50.0), 1_000, t0 + Duration::from_millis(1));
+        assert!(!resampler.has_pending());
+
+        // 한 프레임 안에 RESAMPLE_HISTORY_CAP(8)보다 많은 12개 표본이 들어와도 시작 기준점(0us)을 잃지 않는다
+        for step in 1..=12u64 {
+            resampler.push_sample(
+                point(0.0, step as f64 * 10.0),
+                step * 500,
+                t0 + Duration::from_micros(step * 500),
+            );
+        }
+        assert_eq!(resampler.samples[0].hw_us, 0);
+        let (_, pos, _) = resampler
+            .sample_at_tick(t0 + Duration::from_millis(8), interval)
+            .unwrap();
+        assert!(pos.y > 0.0 && pos.y <= 120.0);
     }
 
     #[test]

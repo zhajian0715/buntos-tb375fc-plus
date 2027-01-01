@@ -114,6 +114,7 @@ impl Category {
 }
 
 /// 목록에 보이는 앱 하나
+#[derive(Clone)]
 struct App {
     info: gio::AppInfo,
     /// .desktop 파일 ID
@@ -121,10 +122,69 @@ struct App {
     category: Category,
     /// 검색에 쓰는 글자: 이름, 영문 이름, 키워드, 실행 파일 (소문자)
     key: String,
+    /// 현재 화면 배율로 미리 찾아 둔 아이콘 페인터블 (최근 앱 줄과 격자가 같은 텍스처를 공유한다)
+    icon: gtk::IconPaintable,
+}
+
+fn scale_to_icon_scale(scale: f64) -> i32 {
+    if scale.is_finite() && scale >= 1.0 {
+        (scale.ceil() as i32).max(1)
+    } else {
+        1
+    }
+}
+
+fn monitor_icon_scale(monitor: &gdk::Monitor) -> i32 {
+    if monitor.find_property("scale").is_some() {
+        scale_to_icon_scale(monitor.property::<f64>("scale"))
+    } else {
+        monitor.scale_factor().max(1)
+    }
+}
+
+fn window_icon_scale(window: &gtk::ApplicationWindow) -> i32 {
+    if let Some(surface) = window.surface() {
+        return scale_to_icon_scale(surface.scale());
+    }
+    WidgetExt::display(window)
+        .monitors()
+        .item(0)
+        .and_downcast::<gdk::Monitor>()
+        .map(|monitor| monitor_icon_scale(&monitor))
+        .unwrap_or_else(|| window.scale_factor().max(1))
+}
+
+fn resolve_app_icon(
+    theme: &gtk::IconTheme,
+    info: &gio::AppInfo,
+    scale: i32,
+    direction: gtk::TextDirection,
+) -> gtk::IconPaintable {
+    match info.icon() {
+        Some(icon) => theme.lookup_by_gicon(
+            &icon,
+            TILE_ICON_SIZE,
+            scale,
+            direction,
+            gtk::IconLookupFlags::empty(),
+        ),
+        None => theme.lookup_icon(
+            "application-x-executable",
+            &[],
+            TILE_ICON_SIZE,
+            scale,
+            direction,
+            gtk::IconLookupFlags::empty(),
+        ),
+    }
 }
 
 /// 설치된 앱을 이름순으로
-fn installed_apps() -> Vec<App> {
+fn installed_apps(
+    theme: &gtk::IconTheme,
+    scale: i32,
+    direction: gtk::TextDirection,
+) -> Vec<App> {
     let mut apps: Vec<App> = gio::AppInfo::all()
         .into_iter()
         .filter(|info| info.should_show())
@@ -137,11 +197,13 @@ fn installed_apps() -> Vec<App> {
                     .unwrap_or_default(),
             );
             let key = search_key(&info, desktop);
+            let icon = resolve_app_icon(theme, &info, scale, direction);
             Some(App {
                 info,
                 id,
                 category,
                 key,
+                icon,
             })
         })
         .collect();
@@ -205,11 +267,15 @@ struct Inner {
     search: RefCell<Option<gtk::SearchEntry>>,
     /// 만들어 둔 패널. 열 때마다 만들면 누른 뒤 한참 있다가 뜨고 첫 프레임이 무겁다(TB375FC에서 손을 뗀 뒤 약
     /// 0.3초). 그래서 한 번 만들어 두고, 열 때는 고르던 것만 처음으로 되돌린다
-    built: RefCell<Option<Built>>,
-    /// 설치된 앱이 바뀐 횟수. 패널을 만든 때와 다르면 다시 만든다
+    built: RefCell<Option<Rc<Built>>>,
+    /// 설치된 앱 목록이 바뀐 횟수. 패널을 만든 때와 다르면 다시 만든다
     apps_version: Rc<Cell<u64>>,
+    /// 아이콘 테마가 바뀐 횟수. 열린 상태에서도 아이콘 페인터블만 제자리에서 바꾼다
+    theme_version: Rc<Cell<u64>>,
     /// 앱이 설치·삭제되는 것을 알리는 감시. 쥐고 있어야 신호가 온다
     _monitor: gio::AppInfoMonitor,
+    /// 아이콘 테마 변경 감시용 참조
+    _icon_theme: gtk::IconTheme,
     /// 클립보드 기록 창
     clipboard: ClipboardPanel,
 }
@@ -219,7 +285,18 @@ struct Built {
     /// 만들 때의 것. 달라지면 다시 만든다: 설치된 앱, 입력 모드(검색 칸이 키를 받는 법이 다르다, `prepare_search`)
     apps_version: u64,
     touch: bool,
-    apps: Rc<Vec<App>>,
+    /// 마지막으로 툴팁에 반영한 터치 모드 상태 (`css-classes`의 다른 클래스 변경 시 불필요한 순회를 막는다)
+    tooltips_touch: Cell<bool>,
+    /// 아이콘을 찾아 둔 기준. 화면 배율·글 방향·아이콘 테마가 바뀌면 열린 채로 아이콘만 제자리에서 바꾼다
+    theme_version: Cell<u64>,
+    icon_scale: Cell<i32>,
+    direction: Cell<gtk::TextDirection>,
+    apps: Rc<RefCell<Vec<App>>>,
+    all_images: Vec<gtk::Image>,
+    recent_images: RefCell<Vec<(usize, gtk::Image)>>,
+    all_tiles: Vec<(gtk::FlowBoxChild, String)>,
+    recent_tiles: RefCell<Vec<(gtk::FlowBoxChild, String)>>,
+    mode_buttons: Vec<(gtk::Button, String)>,
     search: gtk::SearchEntry,
     query: Rc<RefCell<String>>,
     chips: Vec<gtk::ToggleButton>,
@@ -259,6 +336,7 @@ impl Launcher {
         window.set_child(Some(&panel));
 
         let monitor = gio::AppInfoMonitor::get();
+        let icon_theme = gtk::IconTheme::for_display(&WidgetExt::display(&window));
         let launcher = Self(Rc::new(Inner {
             window,
             panel,
@@ -267,12 +345,15 @@ impl Launcher {
             search: RefCell::new(None),
             built: RefCell::new(None),
             apps_version: Rc::default(),
+            theme_version: Rc::default(),
             _monitor: monitor.clone(),
+            _icon_theme: icon_theme.clone(),
             clipboard: ClipboardPanel::new(app, tr, history),
         }));
 
-        // 패널을 미리 만들어 둔다: 셸이 뜬 뒤 한 번, 그리고 앱이 설치·삭제될 때마다. 패널이 떠 있는 동안에는 고르던
-        // 것을 잃지 않게 그대로 두고 다음에 열 때 만든다 (`prepare`)
+        // 패널을 미리 만들어 둔다: 셸이 뜬 뒤 한 번, 그리고 앱이 설치·삭제될 때마다.
+        // 패널이 떠 있는 동안에는 고르던 것을 잃지 않게 그대로 두고 다음에 열 때 만들며(`prepare`),
+        // 아이콘 테마·화면 배율·입력 모드 변경은 열린 상태에서도 제자리에서 반영한다
         let weak = Rc::downgrade(&launcher.0);
         let prebuild = move || {
             if let Some(inner) = weak.upgrade() {
@@ -282,20 +363,89 @@ impl Launcher {
         glib::timeout_add_local_once(PREBUILD_AFTER, prebuild.clone());
         let version = launcher.0.apps_version.clone();
         let pending: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
-        monitor.connect_changed(move |_| {
-            version.set(version.get() + 1);
-            if let Some(source) = pending.take() {
-                source.remove();
+        let on_apps_changed = {
+            let (version, pending, prebuild) = (version.clone(), pending.clone(), prebuild.clone());
+            move || {
+                version.set(version.get() + 1);
+                if let Some(source) = pending.take() {
+                    source.remove();
+                }
+                let (pending_done, prebuild) = (pending.clone(), prebuild.clone());
+                pending.set(Some(glib::timeout_add_local_once(
+                    REBUILD_AFTER,
+                    move || {
+                        pending_done.set(None);
+                        prebuild();
+                    },
+                )));
             }
-            let (pending_done, prebuild) = (pending.clone(), prebuild.clone());
-            pending.set(Some(glib::timeout_add_local_once(
-                REBUILD_AFTER,
-                move || {
-                    pending_done.set(None);
-                    prebuild();
-                },
-            )));
+        };
+        monitor.connect_changed(move |_| on_apps_changed());
+
+        let weak = Rc::downgrade(&launcher.0);
+        let on_visual_change = Rc::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                let launcher = Launcher(inner);
+                if launcher.0.window.is_visible() {
+                    launcher.refresh_icons();
+                } else {
+                    launcher.prebuild();
+                }
+            }
         });
+        let theme_version = launcher.0.theme_version.clone();
+        let on_theme_changed = on_visual_change.clone();
+        icon_theme.connect_changed(move |_| {
+            theme_version.set(theme_version.get() + 1);
+            on_theme_changed();
+        });
+        let on_scale_factor = on_visual_change.clone();
+        launcher
+            .0
+            .window
+            .connect_scale_factor_notify(move |_| on_scale_factor());
+        let on_realize = on_visual_change;
+        let surface_scale_handler: Rc<
+            RefCell<Option<(glib::WeakRef<gdk::Surface>, glib::SignalHandlerId)>>,
+        > = Rc::default();
+        let tracked_for_realize = surface_scale_handler.clone();
+        launcher.0.window.connect_realize(move |window| {
+            on_realize();
+            let Some(surface) = window.surface() else {
+                return;
+            };
+            let mut slot = tracked_for_realize.borrow_mut();
+            if let Some((prev_ref, _)) = slot.as_ref()
+                && prev_ref.upgrade().as_ref() == Some(&surface)
+            {
+                return;
+            }
+            if let Some((prev_ref, prev_id)) = slot.take()
+                && let Some(prev_surface) = prev_ref.upgrade()
+            {
+                prev_surface.disconnect(prev_id);
+            }
+            let on_surface_scale = on_realize.clone();
+            let handler_id =
+                surface.connect_notify_local(Some("scale"), move |_, _| on_surface_scale());
+            *slot = Some((surface.downgrade(), handler_id));
+        });
+        launcher.0.window.connect_unrealize(move |_| {
+            if let Some((prev_ref, prev_id)) = surface_scale_handler.borrow_mut().take()
+                && let Some(prev_surface) = prev_ref.upgrade()
+            {
+                prev_surface.disconnect(prev_id);
+            }
+        });
+        let weak = Rc::downgrade(&launcher.0);
+        launcher
+            .0
+            .window
+            .connect_notify_local(Some("css-classes"), move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    Launcher(inner).sync_tooltips();
+                }
+            });
 
         let weak = Rc::downgrade(&launcher.0);
         launcher.0.clipboard.set_back(move || {
@@ -422,9 +572,82 @@ impl Launcher {
             .is_some_and(|built| built.apps_version == version && built.touch == touch)
     }
 
+    /// 아이콘 테마·화면 배율·글 방향이 바뀌었을 때 검색어와 스크롤 자리를 잃지 않고 아이콘만 제자리에서 바꾼다
+    fn refresh_icons(&self) {
+        let theme_version = self.0.theme_version.get();
+        let icon_scale = window_icon_scale(&self.0.window);
+        let direction = self.0.window.direction();
+        let snapshot = {
+            let built = self.0.built.borrow();
+            let Some(built) = built.as_ref() else {
+                return;
+            };
+            if built.theme_version.get() == theme_version
+                && built.icon_scale.get() == icon_scale
+                && built.direction.get() == direction
+            {
+                return;
+            }
+            let infos: Vec<gio::AppInfo> = built
+                .apps
+                .borrow()
+                .iter()
+                .map(|app| app.info.clone())
+                .collect();
+            let all_images = built.all_images.clone();
+            let recent_images = built.recent_images.borrow().clone();
+            let apps = built.apps.clone();
+            built.theme_version.set(theme_version);
+            built.icon_scale.set(icon_scale);
+            built.direction.set(direction);
+            (apps, infos, all_images, recent_images)
+        };
+        let (apps, infos, all_images, recent_images) = snapshot;
+        let icons: Vec<gtk::IconPaintable> = infos
+            .iter()
+            .map(|info| resolve_app_icon(&self.0._icon_theme, info, icon_scale, direction))
+            .collect();
+        {
+            let mut apps_mut = apps.borrow_mut();
+            for (app, icon) in apps_mut.iter_mut().zip(&icons) {
+                app.icon = icon.clone();
+            }
+        }
+        for (image, icon) in all_images.iter().zip(&icons) {
+            image.set_paintable(Some(icon));
+        }
+        for (index, image) in recent_images {
+            if let Some(icon) = icons.get(index) {
+                image.set_paintable(Some(icon));
+            }
+        }
+    }
+
+    /// 터치 모드와 포인터 모드가 바뀔 때 이미 만든 타일·머리 단추의 툴팁을 바로 맞춘다 (접근성 라벨은 건드리지 않는다)
+    fn sync_tooltips(&self) {
+        let Some(built) = self.0.built.borrow().clone() else {
+            return;
+        };
+        let touch = self.0.window.has_css_class(TOUCH_CLASS);
+        if built.tooltips_touch.replace(touch) == touch {
+            return;
+        }
+        let recent_tiles = built.recent_tiles.borrow().clone();
+        for (button, label) in &built.mode_buttons {
+            button.set_tooltip_text((!touch).then_some(label.as_str()));
+        }
+        for (tile, label) in &built.all_tiles {
+            tile.set_tooltip_text((!touch).then_some(label.as_str()));
+        }
+        for (tile, label) in &recent_tiles {
+            tile.set_tooltip_text((!touch).then_some(label.as_str()));
+        }
+    }
+
     /// 패널을 띄우기 전에 부른다. 만들어 둔 패널이 맞으면 고르던 것만 처음으로 되돌리고, 아니면 다시 만든다
     fn prepare(&self) {
         if self.is_fresh() {
+            self.refresh_icons();
             self.reset();
         } else {
             self.fill();
@@ -433,7 +656,12 @@ impl Launcher {
 
     /// 패널이 떠 있지 않은 동안 미리 만들어 둔다
     fn prebuild(&self) {
-        if !self.0.window.is_visible() && !self.is_fresh() {
+        if self.0.window.is_visible() {
+            return;
+        }
+        if self.is_fresh() {
+            self.refresh_icons();
+        } else {
             self.fill();
         }
     }
@@ -441,18 +669,35 @@ impl Launcher {
     /// 만들어 둔 패널을 막 만든 것처럼 되돌린다: 검색어와 고른 분류를 지우고, 맨 위로 올리고, 최근에 쓴 앱 줄을
     /// 고친다
     fn reset(&self) {
-        let built = self.0.built.borrow();
-        let Some(built) = built.as_ref() else {
+        let Some(built) = self.0.built.borrow().clone() else {
             return;
         };
-        let recent = recent_apps(&built.apps);
+        let touch = self.0.window.has_css_class(TOUCH_CLASS);
+        let recent = {
+            let apps = built.apps.borrow();
+            recent_apps(&apps)
+        };
         if *built.recent.borrow() != recent {
+            let snapshots: Vec<(usize, App)> = {
+                let apps = built.apps.borrow();
+                recent
+                    .iter()
+                    .map(|&index| (index, apps[index].clone()))
+                    .collect()
+            };
             while let Some(child) = built.recent_grid.first_child() {
                 built.recent_grid.remove(&child);
             }
-            for &index in &recent {
-                built.recent_grid.append(&tile(&built.apps[index]));
+            let mut new_recent_images = Vec::with_capacity(snapshots.len());
+            let mut new_recent_tiles = Vec::with_capacity(snapshots.len());
+            for (index, app) in &snapshots {
+                let (child, image, name) = tile(app, touch);
+                built.recent_grid.append(&child);
+                new_recent_images.push((*index, image));
+                new_recent_tiles.push((child, name));
             }
+            built.recent_images.replace(new_recent_images);
+            built.recent_tiles.replace(new_recent_tiles);
             built.recent.replace(recent);
         }
         for chip in &built.chips {
@@ -484,8 +729,8 @@ impl Launcher {
     }
 
     /// 앱을 연다: 실행 중이면 창을 앞으로, 아니면 실행
-    fn open(&self, app: &App) {
-        activate_or_launch(&app.info, self.0.toplevels.as_ref(), &self.0.window);
+    fn open(&self, info: &gio::AppInfo) {
+        activate_or_launch(info, self.0.toplevels.as_ref(), &self.0.window);
         self.hide();
     }
 
@@ -494,8 +739,15 @@ impl Launcher {
         let tr = &inner.tr;
         clear(&inner.panel);
         let apps_version = inner.apps_version.get();
+        let theme_version = inner.theme_version.get();
         let touch = inner.window.has_css_class(TOUCH_CLASS);
-        let apps = Rc::new(installed_apps());
+        let icon_scale = window_icon_scale(&inner.window);
+        let direction = inner.window.direction();
+        let apps = Rc::new(RefCell::new(installed_apps(
+            &inner._icon_theme,
+            icon_scale,
+            direction,
+        )));
 
         // 검색 칸: 앱 아이콘과 큰 글씨 (macOS 응용 프로그램 창의 머리)
         let search = gtk::SearchEntry::builder()
@@ -512,12 +764,15 @@ impl Launcher {
         icon.set_pixel_size(24);
         header.append(&icon);
         header.append(&search);
-        let this = self.clone();
-        header.append(&mode_buttons(tr, Mode::Apps, move |mode| {
-            if mode == Mode::Clipboard {
-                this.show_clipboard();
+        let weak = Rc::downgrade(&self.0);
+        let (mode_box, mode_buttons) = mode_buttons(tr, Mode::Apps, touch, move |mode| {
+            if mode == Mode::Clipboard
+                && let Some(inner) = weak.upgrade()
+            {
+                Launcher(inner).show_clipboard();
             }
-        }));
+        });
+        header.append(&mode_box);
         inner.panel.append(&header);
         inner.panel.append(&separator());
 
@@ -528,16 +783,19 @@ impl Launcher {
             .css_classes(["launcher-chips"])
             .build();
         let mut chip_buttons = Vec::new();
-        for kind in Category::ALL {
-            if !apps.iter().any(|app| app.category == kind) {
-                continue;
+        {
+            let apps = apps.borrow();
+            for kind in Category::ALL {
+                if !apps.iter().any(|app| app.category == kind) {
+                    continue;
+                }
+                let chip = gtk::ToggleButton::builder()
+                    .label(tr.get(kind.label_id()))
+                    .css_classes(["launcher-chip"])
+                    .build();
+                chips.append(&chip);
+                chip_buttons.push((kind, chip));
             }
-            let chip = gtk::ToggleButton::builder()
-                .label(tr.get(kind.label_id()))
-                .css_classes(["launcher-chip"])
-                .build();
-            chips.append(&chip);
-            chip_buttons.push((kind, chip));
         }
         let chip_scroller = gtk::ScrolledWindow::builder()
             .child(&chips)
@@ -548,15 +806,28 @@ impl Launcher {
         inner.panel.append(&separator());
 
         // 최근에 쓴 앱 한 줄과 모든 앱
-        let recent = Rc::new(RefCell::new(recent_apps(&apps)));
+        let recent = Rc::new(RefCell::new(recent_apps(&apps.borrow())));
         let recent_grid = grid();
-        for &index in recent.borrow().iter() {
-            recent_grid.append(&tile(&apps[index]));
+        let mut recent_images = Vec::new();
+        let mut recent_tiles = Vec::new();
+        {
+            let apps = apps.borrow();
+            for &index in recent.borrow().iter() {
+                let (child, image, name) = tile(&apps[index], touch);
+                recent_grid.append(&child);
+                recent_images.push((index, image));
+                recent_tiles.push((child, name));
+            }
         }
         let recent_line = separator();
         let all_grid = grid();
-        for app in apps.iter() {
-            all_grid.append(&tile(app));
+        let mut all_images = Vec::new();
+        let mut all_tiles = Vec::new();
+        for app in apps.borrow().iter() {
+            let (child, image, name) = tile(app, touch);
+            all_grid.append(&child);
+            all_images.push(image);
+            all_tiles.push((child, name));
         }
         let empty = gtk::Label::builder()
             .label(tr.get("launcher-empty"))
@@ -584,6 +855,7 @@ impl Launcher {
         let matches = {
             let (apps, query, category) = (apps.clone(), query.clone(), category.clone());
             Rc::new(move |index: usize| {
+                let apps = apps.borrow();
                 let Some(app) = apps.get(index) else {
                     return false;
                 };
@@ -617,7 +889,8 @@ impl Launcher {
                 let has_recent = !recent.borrow().is_empty();
                 recent_grid.set_visible(browsing && has_recent);
                 recent_line.set_visible(browsing && has_recent);
-                let any = (0..apps.len()).any(|index| matches(index));
+                let len = apps.borrow().len();
+                let any = (0..len).any(|index| matches(index));
                 all_grid.set_visible(any);
                 empty.set_visible(!any);
             })
@@ -657,44 +930,54 @@ impl Launcher {
         }
 
         // 누르기와 Enter: 격자 칸의 순서가 apps의 순서다
-        let this = self.clone();
+        let weak = Rc::downgrade(&self.0);
         let opened = apps.clone();
         all_grid.connect_child_activated(move |_, child| {
-            if let Some(app) = usize::try_from(child.index())
+            let info = usize::try_from(child.index())
                 .ok()
-                .and_then(|index| opened.get(index))
-            {
-                this.open(app);
+                .and_then(|index| opened.borrow().get(index).map(|app| app.info.clone()));
+            if let (Some(info), Some(inner)) = (info, weak.upgrade()) {
+                Launcher(inner).open(&info);
             }
         });
-        let this = self.clone();
+        let weak = Rc::downgrade(&self.0);
         let opened = apps.clone();
         let placed = recent.clone();
         recent_grid.connect_child_activated(move |_, child| {
             let index = usize::try_from(child.index())
                 .ok()
                 .and_then(|position| placed.borrow().get(position).copied());
-            if let Some(app) = index.and_then(|index| opened.get(index)) {
-                this.open(app);
+            let info = index.and_then(|index| opened.borrow().get(index).map(|app| app.info.clone()));
+            if let (Some(info), Some(inner)) = (info, weak.upgrade()) {
+                Launcher(inner).open(&info);
             }
         });
         // 검색 칸의 Enter는 보이는 첫 앱을 연다
-        let this = self.clone();
+        let weak = Rc::downgrade(&self.0);
         let listed = apps.clone();
         search.connect_activate(move |_| {
-            if let Some(app) = (0..listed.len())
-                .find(|&index| matches(index))
-                .and_then(|index| listed.get(index))
-            {
-                this.open(app);
+            let len = listed.borrow().len();
+            let first = (0..len).find(|&index| matches(index));
+            let info = first.and_then(|index| listed.borrow().get(index).map(|app| app.info.clone()));
+            if let (Some(info), Some(inner)) = (info, weak.upgrade()) {
+                Launcher(inner).open(&info);
             }
         });
         inner.search.replace(Some(search.clone()));
         let refresh: Rc<dyn Fn()> = refresh;
-        inner.built.replace(Some(Built {
+        inner.built.replace(Some(Rc::new(Built {
             apps_version,
             touch,
+            tooltips_touch: Cell::new(touch),
+            theme_version: Cell::new(theme_version),
+            icon_scale: Cell::new(icon_scale),
+            direction: Cell::new(direction),
             apps,
+            all_images,
+            recent_images: RefCell::new(recent_images),
+            all_tiles,
+            recent_tiles: RefCell::new(recent_tiles),
+            mode_buttons,
             search,
             query,
             chips: chip_widgets,
@@ -702,7 +985,7 @@ impl Launcher {
             recent_grid,
             recent,
             refresh,
-        }));
+        })));
     }
 }
 
@@ -724,6 +1007,7 @@ pub fn overlay_window(app: &gtk::Application, name: &str) -> gtk::ApplicationWin
     window.set_exclusive_zone(-1);
     window.set_keyboard_mode(KeyboardMode::Exclusive);
     crate::osk::avoid_keyboard(&window, crate::osk::Avoid::Fill);
+    crate::blur_region::clip_blur_to_child(&window);
     window
 }
 
@@ -785,9 +1069,15 @@ pub enum Mode {
 }
 
 /// 패널 머리의 단추 둘. 지금 보이는 쪽은 강조색이고 누르면 다른 쪽으로 간다
-pub fn mode_buttons(tr: &Translations, active: Mode, open: impl Fn(Mode) + 'static) -> gtk::Box {
+pub fn mode_buttons(
+    tr: &Translations,
+    active: Mode,
+    touch: bool,
+    open: impl Fn(Mode) + 'static,
+) -> (gtk::Box, Vec<(gtk::Button, String)>) {
     let open = Rc::new(open);
     let buttons = gtk::Box::builder().spacing(6).build();
+    let mut tracked = Vec::with_capacity(2);
     for (mode, icon, label) in [
         (Mode::Apps, APPS_MODE_ICON, "launcher-apps"),
         (Mode::Clipboard, CLIPBOARD_ICON, "launcher-clipboard"),
@@ -795,10 +1085,12 @@ pub fn mode_buttons(tr: &Translations, active: Mode, open: impl Fn(Mode) + 'stat
         let label = tr.get(label);
         let button = gtk::Button::builder()
             .icon_name(icon)
-            .tooltip_text(&label)
             .valign(gtk::Align::Center)
             .css_classes(["launcher-mode"])
             .build();
+        if !touch {
+            button.set_tooltip_text(Some(&label));
+        }
         button.update_property(&[gtk::accessible::Property::Label(&label)]);
         if mode == active {
             button.add_css_class("active");
@@ -806,8 +1098,9 @@ pub fn mode_buttons(tr: &Translations, active: Mode, open: impl Fn(Mode) + 'stat
         let open = open.clone();
         button.connect_clicked(move |_| open(mode));
         buttons.append(&button);
+        tracked.push((button, label));
     }
-    buttons
+    (buttons, tracked)
 }
 
 /// 패널을 띄운 바로 뒤의 포커스. 포인터 모드는 검색 칸이다. 터치 모드는 칸이 포커스를 받지 못하므로(`prepare_search`) GTK가 정한
@@ -862,15 +1155,14 @@ fn grid() -> gtk::FlowBox {
         .build()
 }
 
-/// 앱 칸: 아이콘과 두 줄까지의 이름
-fn tile(app: &App) -> gtk::FlowBoxChild {
-    let icon = match app.info.icon() {
-        Some(icon) => gtk::Image::from_gicon(&icon),
-        None => gtk::Image::from_icon_name("application-x-executable"),
-    };
+/// 앱 칸: 미리 찾아 둔 아이콘 페인터블과 두 줄까지의 이름. 터치 모드에서는 타일마다 툴팁 컨트롤러를 달지 않아
+/// 스크롤 중 호버·길게 누르기 툴팁 검사를 없애고, 접근성 라벨은 그대로 둔다
+fn tile(app: &App, touch: bool) -> (gtk::FlowBoxChild, gtk::Image, String) {
+    let name = app.info.display_name().to_string();
+    let icon = gtk::Image::from_paintable(Some(&app.icon));
     icon.set_pixel_size(TILE_ICON_SIZE);
     let label = gtk::Label::builder()
-        .label(app.info.display_name())
+        .label(name.as_str())
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .lines(2)
@@ -884,11 +1176,15 @@ fn tile(app: &App) -> gtk::FlowBoxChild {
         .build();
     content.append(&icon);
     content.append(&label);
-    gtk::FlowBoxChild::builder()
+    let child = gtk::FlowBoxChild::builder()
         .child(&content)
-        .tooltip_text(app.info.display_name())
         .css_classes(["launcher-tile"])
-        .build()
+        .build();
+    if !touch {
+        child.set_tooltip_text(Some(name.as_str()));
+    }
+    child.update_property(&[gtk::accessible::Property::Label(name.as_str())]);
+    (child, icon, name)
 }
 
 /// Dock의 앱 단추. 누르면 모든 앱 패널을 열고 닫는다
@@ -932,5 +1228,17 @@ mod tests {
         assert_eq!(Category::of("Development;IDE;"), Category::Developer);
         assert_eq!(Category::of("Game;Utility;"), Category::Games);
         assert_eq!(Category::of(""), Category::Other);
+    }
+
+    #[test]
+    fn icon_scale_rounds_fractional_scales_up_and_guards_invalid_values() {
+        assert_eq!(scale_to_icon_scale(1.0), 1);
+        assert_eq!(scale_to_icon_scale(1.25), 2);
+        assert_eq!(scale_to_icon_scale(1.5), 2);
+        assert_eq!(scale_to_icon_scale(2.0), 2);
+        assert_eq!(scale_to_icon_scale(2.25), 3);
+        assert_eq!(scale_to_icon_scale(0.0), 1);
+        assert_eq!(scale_to_icon_scale(-2.0), 1);
+        assert_eq!(scale_to_icon_scale(f64::NAN), 1);
     }
 }

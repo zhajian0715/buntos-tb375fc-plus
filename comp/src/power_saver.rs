@@ -12,8 +12,10 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
+    time::Duration,
 };
 
 use zbus::{MatchRule, blocking, message::Type as MessageType, zvariant::OwnedValue};
@@ -42,15 +44,20 @@ fn is_saver(profile: &str) -> bool {
 pub struct PowerSaver(Arc<AtomicBool>);
 
 impl PowerSaver {
-    /// 시스템 버스에 붙어 따라가기 시작한다
+    /// 시스템 버스에 붙어 따라가기 시작한다. 이미 저전력 모드로 켜진 채 시작했을 때 첫 터치·첫 프레임부터 놓치지 않도록
+    /// 초기 프로필 읽기를 짧게(80 ms 상한) 기다린다
     pub fn start() -> Self {
         let on = Arc::new(AtomicBool::new(false));
         let flag = on.clone();
-        if let Err(err) = thread::Builder::new()
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        match thread::Builder::new()
             .name("bunt-comp-power-saver".into())
-            .spawn(move || run(flag))
+            .spawn(move || run(flag, ready_tx))
         {
-            tracing::warn!("failed to follow the power profile: {err}");
+            Ok(_) => {
+                let _ = ready_rx.recv_timeout(Duration::from_millis(80));
+            }
+            Err(err) => tracing::warn!("failed to follow the power profile: {err}"),
         }
         Self(on)
     }
@@ -91,10 +98,11 @@ fn active_profile(
     String::try_from(value).ok()
 }
 
-fn run(on: Arc<AtomicBool>) {
+fn run(on: Arc<AtomicBool>, ready: mpsc::SyncSender<()>) {
     let connection = match blocking::Connection::system() {
         Ok(connection) => connection,
         Err(err) => {
+            let _ = ready.try_send(());
             tracing::warn!("no system bus; the power profile is not followed: {err}");
             return;
         }
@@ -134,6 +142,7 @@ fn run(on: Arc<AtomicBool>) {
         .map(|b| b.build())
         .and_then(|rule| blocking::MessageIterator::for_match_rule(rule, &connection, None));
     refresh();
+    let _ = ready.try_send(());
 
     match owner {
         Ok(messages) => {

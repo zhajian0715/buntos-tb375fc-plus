@@ -10,6 +10,7 @@
 //! 옮긴다
 
 use smithay::{
+    backend::input::TouchSlot,
     input::Seat,
     reexports::wayland_server::protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
     utils::{IsAlive, Logical, Point},
@@ -26,16 +27,16 @@ pub struct DndIcon {
     pub surface: WlSurface,
     /// 표면의 왼쪽 위가 끄는 자리에서 떨어진 거리
     offset: Point<i32, Logical>,
-    /// 손가락으로 시작한 끌기. 아이콘은 그 손가락 자리에 그린다(아니면 포인터 자리)
-    by_touch: bool,
+    /// 손가락으로 시작한 끌기라면 그 손가락 슬롯. 아이콘은 그 손가락 자리에 그린다(아니면 포인터 자리)
+    touch_slot: Option<TouchSlot>,
 }
 
 impl DndIcon {
-    fn new(surface: WlSurface, by_touch: bool) -> Self {
+    fn new(surface: WlSurface, touch_slot: Option<TouchSlot>) -> Self {
         Self {
             surface,
             offset: Point::default(),
-            by_touch,
+            touch_slot,
         }
     }
 
@@ -55,7 +56,7 @@ impl DndIcon {
     }
 
     pub fn by_touch(&self) -> bool {
-        self.by_touch
+        self.touch_slot.is_some()
     }
 }
 
@@ -64,10 +65,20 @@ impl ClientDndGrabHandler for BuntState {
         &mut self,
         _source: Option<WlDataSource>,
         icon: Option<WlSurface>,
-        _seat: Seat<Self>,
+        seat: Seat<Self>,
     ) {
-        let by_touch = self.touch.fingers_down();
-        self.dnd_icon = icon.map(|surface| DndIcon::new(surface, by_touch));
+        let touch_slot = seat
+            .get_touch()
+            .and_then(|touch| crate::touch::touch_dnd_grab_serial(&touch))
+            .and_then(|serial| {
+                self.touch
+                    .slot_for_serial(serial)
+                    .or_else(|| self.touch.first_slot())
+            });
+        if touch_slot.is_some() {
+            self.flush_touch_resampler(None);
+        }
+        self.dnd_icon = icon.map(|surface| DndIcon::new(surface, touch_slot));
         self.queue_redraw_all();
     }
 
@@ -90,9 +101,9 @@ impl BuntState {
     /// 끌기 아이콘을 그릴 곳. 끌기가 없거나 아이콘 표면이 사라졌으면 None
     pub fn dnd_icon_place(&self) -> Option<IconPlace> {
         let icon = self.dnd_icon.as_ref().filter(|icon| icon.surface.alive())?;
-        let point = match icon.by_touch {
-            true => self.touch.first_finger()?,
-            false => self.seat.get_pointer()?.current_location(),
+        let point = match icon.touch_slot {
+            Some(slot) => self.touch.finger_position(slot)?,
+            None => self.seat.get_pointer()?.current_location(),
         };
         Some(IconPlace {
             surface: icon.surface.clone(),

@@ -199,6 +199,10 @@ pub fn open(app: &gtk::Application, tr: &Rc<Translations>, services: &Services, 
     let root = gtk::Overlay::builder().child(&content).build();
     root.add_overlay(&editor.float);
     window.set_child(Some(&root));
+    crate::blur_region::set_blur_widgets(
+        &window,
+        [gallery.clone().upcast(), board.clone().upcast()],
+    );
     editor.redraw();
     editor.filter();
 

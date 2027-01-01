@@ -133,9 +133,13 @@ struct Inner {
     /// 모든 앱으로 돌아가는 길 (⌘1, 모든 앱 단추). 모든 앱 패널이 단다
     back: RefCell<Option<Back>>,
     /// 지금 패널의 위젯 (열 때마다 새로 만든다). 허용을 묻는 화면에서는 없다
-    view: RefCell<Option<View>>,
+    view: RefCell<Option<Rc<View>>>,
     /// 허용을 묻는 화면의 단추
     allow: RefCell<Option<gtk::Button>>,
+    /// 머리 모드 전환 단추 (입력 모드가 실시간으로 바뀔 때 툴팁을 동기화한다)
+    mode_buttons: RefCell<Vec<(gtk::Button, String)>>,
+    /// 마지막으로 툴팁에 반영한 터치 모드 상태
+    tooltips_touch: Cell<bool>,
     /// 사라지는 전환 중이다. 그동안에는 줄을 다시 그리지 않는다: 고른 항목이 맨 위로 올라가는 것이 보인다
     closing: Cell<bool>,
 }
@@ -146,6 +150,8 @@ struct View {
     scroller: gtk::ScrolledWindow,
     empty: gtk::Label,
     more: gtk::Popover,
+    more_button: (gtk::MenuButton, String),
+    copy_buttons: RefCell<Vec<(gtk::Button, String)>>,
     /// 목록의 줄 차례와 같다
     items: Rc<RefCell<Vec<Rc<Item>>>>,
     /// 소문자 검색어
@@ -162,6 +168,7 @@ impl ClipboardPanel {
             .css_classes(["launcher-panel"])
             .build();
         window.set_child(Some(&panel));
+        let tooltips_touch = window.has_css_class(crate::input_mode::TOUCH_CLASS);
         let clipboard = Self(Rc::new(Inner {
             window,
             panel,
@@ -170,8 +177,20 @@ impl ClipboardPanel {
             back: RefCell::new(None),
             view: RefCell::new(None),
             allow: RefCell::new(None),
+            mode_buttons: RefCell::new(Vec::new()),
+            tooltips_touch: Cell::new(tooltips_touch),
             closing: Cell::new(false),
         }));
+
+        let weak = Rc::downgrade(&clipboard.0);
+        clipboard
+            .0
+            .window
+            .connect_notify_local(Some("css-classes"), move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    ClipboardPanel(inner).sync_tooltips();
+                }
+            });
 
         let weak = Rc::downgrade(&clipboard.0);
         launcher::close_on_outside_press(&clipboard.0.window, &clipboard.0.panel, move || {
@@ -271,14 +290,40 @@ impl ClipboardPanel {
         inner.window.set_visible(false);
         inner.view.replace(None);
         inner.allow.replace(None);
+        inner.mode_buttons.borrow_mut().clear();
         launcher::clear(&inner.panel);
+    }
+
+    /// 터치 모드와 포인터 모드가 바뀔 때 열린 클립보드 패널 단추의 툴팁을 바로 맞춘다 (접근성 라벨 유지)
+    fn sync_tooltips(&self) {
+        let touch = self.0.window.has_css_class(crate::input_mode::TOUCH_CLASS);
+        if self.0.tooltips_touch.replace(touch) == touch {
+            return;
+        }
+        let mode_buttons = self.0.mode_buttons.borrow().clone();
+        let view = self.0.view.borrow().clone();
+        let copy_buttons = view.as_ref().map(|view| view.copy_buttons.borrow().clone());
+        for (button, label) in &mode_buttons {
+            button.set_tooltip_text((!touch).then_some(label.as_str()));
+        }
+        if let Some(view) = view {
+            let (more_button, more_label) = &view.more_button;
+            more_button.set_tooltip_text((!touch).then_some(more_label.as_str()));
+        }
+        if let Some(copy_buttons) = copy_buttons {
+            for (button, label) in &copy_buttons {
+                button.set_tooltip_text((!touch).then_some(label.as_str()));
+            }
+        }
     }
 
     /// 처음 포커스. 창을 띄운 바로 뒤에 부른다: 띄울 때 GTK가 첫 칸에 준 포커스를 창이 키보드를 받기 전에 옮긴다
     fn focus_first(&self) {
-        if let Some(view) = self.0.view.borrow().as_ref() {
+        let view = self.0.view.borrow().clone();
+        let allow = self.0.allow.borrow().clone();
+        if let Some(view) = view {
             launcher::focus_search(&self.0.window, &view.search);
-        } else if let Some(allow) = self.0.allow.borrow().as_ref() {
+        } else if let Some(allow) = allow {
             allow.grab_focus();
         }
     }
@@ -315,6 +360,10 @@ impl ClipboardPanel {
         launcher::clear(&inner.panel);
         inner.view.replace(None);
         inner.allow.replace(None);
+        inner.mode_buttons.borrow_mut().clear();
+        inner
+            .tooltips_touch
+            .set(inner.window.has_css_class(crate::input_mode::TOUCH_CLASS));
         if self.can_list() {
             self.build_list();
         } else {
@@ -323,12 +372,18 @@ impl ClipboardPanel {
     }
 
     fn mode_buttons(&self) -> gtk::Box {
-        let this = self.clone();
-        launcher::mode_buttons(&self.0.tr, Mode::Clipboard, move |mode| {
-            if mode == Mode::Apps {
-                this.go_back();
-            }
-        })
+        let touch = self.0.window.has_css_class(crate::input_mode::TOUCH_CLASS);
+        let weak = Rc::downgrade(&self.0);
+        let (box_, tracked) =
+            launcher::mode_buttons(&self.0.tr, Mode::Clipboard, touch, move |mode| {
+                if mode == Mode::Apps
+                    && let Some(inner) = weak.upgrade()
+                {
+                    ClipboardPanel(inner).go_back();
+                }
+            });
+        self.0.mode_buttons.replace(tracked);
+        box_
     }
 
     fn go_back(&self) {
@@ -432,18 +487,23 @@ impl ClipboardPanel {
             .has_arrow(false)
             .css_classes(["extra-popover"])
             .build();
+        let more_label = tr.get("clipboard-more");
         let more_button = gtk::MenuButton::builder()
             .icon_name(MORE_ICON)
             .popover(&more)
-            .tooltip_text(tr.get("clipboard-more"))
             .valign(gtk::Align::Center)
             .css_classes(["launcher-mode"])
             .build();
-        more_button.update_property(&[gtk::accessible::Property::Label(&tr.get("clipboard-more"))]);
+        if !inner.window.has_css_class(crate::input_mode::TOUCH_CLASS) {
+            more_button.set_tooltip_text(Some(&more_label));
+        }
+        more_button.update_property(&[gtk::accessible::Property::Label(&more_label)]);
         crate::popups::guard(&more_button);
-        let (history, popover) = (inner.history.clone(), more.clone());
+        let (history, popover) = (inner.history.clone(), more.downgrade());
         clear.connect_clicked(move |_| {
-            popover.popdown();
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
             history.clear();
         });
 
@@ -491,91 +551,107 @@ impl ClipboardPanel {
                     .is_some_and(|item| item.matches(&typed.borrow()))
             })
         });
-        let this = self.clone();
-        list.connect_row_activated(move |_, row| this.pick_row(row.index()));
-        let this = self.clone();
+        let weak = Rc::downgrade(&self.0);
+        list.connect_row_activated(move |_, row| {
+            if let Some(inner) = weak.upgrade() {
+                ClipboardPanel(inner).pick_row(row.index());
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
         let typed = query.clone();
         search.connect_search_changed(move |search| {
             typed.replace(search.text().trim().to_lowercase());
-            this.filter_changed();
+            if let Some(inner) = weak.upgrade() {
+                ClipboardPanel(inner).filter_changed();
+            }
         });
         // 검색 칸의 Enter는 고른 항목을 복사한다. 눌린 키는 key_pressed가 먼저 받지만 입력기를 거친 Enter는 여기로 온다
-        let this = self.clone();
-        search.connect_activate(move |_| this.pick_selected());
+        let weak = Rc::downgrade(&self.0);
+        search.connect_activate(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                ClipboardPanel(inner).pick_selected();
+            }
+        });
 
-        inner.view.replace(Some(View {
+        inner.view.replace(Some(Rc::new(View {
             search,
             list,
             scroller,
             empty,
             more,
+            more_button: (more_button, more_label),
+            copy_buttons: RefCell::new(Vec::new()),
             items,
             query,
-        }));
+        })));
         self.refresh();
     }
 
     /// 기록을 다시 읽어 줄을 만든다. 고른 항목과 검색어는 그대로 둔다
     fn refresh(&self) {
         let inner = &self.0;
-        let view = inner.view.borrow();
-        let Some(view) = view.as_ref() else {
+        let Some(view) = inner.view.borrow().clone() else {
             return;
         };
-        let selected = view
-            .list
-            .selected_row()
-            .and_then(|row| view.items.borrow().get(row.index() as usize).map(|i| i.id));
+        let selected = view.list.selected_row().and_then(|row| {
+            view.items
+                .borrow()
+                .get(row.index() as usize)
+                .map(|i| i.id)
+        });
         let items = inner.history.items();
         view.list.remove_all();
+        let mut new_copy_buttons = Vec::with_capacity(items.len());
         for (position, item) in items.iter().enumerate() {
-            view.list.append(&self.row(item, position));
+            let (row, copy_button) = self.row(item, position);
+            view.list.append(&row);
+            new_copy_buttons.push(copy_button);
         }
+        view.copy_buttons.replace(new_copy_buttons);
         view.items.replace(items);
         view.list.invalidate_filter();
         self.reselect(selected);
     }
 
     fn filter_changed(&self) {
-        {
-            let view = self.0.view.borrow();
-            let Some(view) = view.as_ref() else {
-                return;
-            };
-            view.list.invalidate_filter();
-        }
+        let Some(view) = self.0.view.borrow().clone() else {
+            return;
+        };
+        view.list.invalidate_filter();
         self.reselect(None);
     }
 
     /// 빈 화면 문구를 맞추고 항목을 고른다: 그 항목이 보이면 그것을, 아니면 보이는 첫 항목을
     fn reselect(&self, wanted: Option<u64>) {
-        let view = self.0.view.borrow();
-        let Some(view) = view.as_ref() else {
+        let Some(view) = self.0.view.borrow().clone() else {
             return;
         };
-        let items = view.items.borrow();
-        let query = view.query.borrow();
-        let visible: Vec<usize> = (0..items.len())
-            .filter(|&index| items[index].matches(&query))
-            .collect();
-        let target = wanted
-            .and_then(|id| visible.iter().copied().find(|&index| items[index].id == id))
-            .or_else(|| visible.first().copied());
+        let (target, visible_empty, items_empty) = {
+            let items = view.items.borrow();
+            let query = view.query.borrow();
+            let visible: Vec<usize> = (0..items.len())
+                .filter(|&index| items[index].matches(&query))
+                .collect();
+            let target = wanted
+                .and_then(|id| visible.iter().copied().find(|&index| items[index].id == id))
+                .or_else(|| visible.first().copied());
+            (target, visible.is_empty(), items.is_empty())
+        };
         view.list.select_row(
             target
                 .and_then(|index| view.list.row_at_index(index as i32))
                 .as_ref(),
         );
-        view.list.set_visible(!visible.is_empty());
-        view.empty.set_visible(visible.is_empty());
-        view.empty.set_label(&self.0.tr.get(if items.is_empty() {
+        view.list.set_visible(!visible_empty);
+        view.empty.set_visible(visible_empty);
+        view.empty.set_label(&self.0.tr.get(if items_empty {
             "clipboard-empty"
         } else {
             "clipboard-no-match"
         }));
     }
 
-    fn row(&self, item: &Rc<Item>, position: usize) -> gtk::ListBoxRow {
+    fn row(&self, item: &Rc<Item>, position: usize) -> (gtk::ListBoxRow, (gtk::Button, String)) {
         let tr = &self.0.tr;
         let line = gtk::Box::builder()
             .spacing(10)
@@ -594,15 +670,22 @@ impl ClipboardPanel {
                 .build(),
         );
         // 항목 오른쪽의 복사 아이콘 (macOS와 같다). 줄을 눌러도 같다
+        let copy_label = tr.get("clipboard-copy");
         let copy = gtk::Button::builder()
             .icon_name(COPY_ICON)
-            .tooltip_text(tr.get("clipboard-copy"))
             .valign(gtk::Align::Center)
             .css_classes(["clipboard-copy"])
             .build();
-        copy.update_property(&[gtk::accessible::Property::Label(&tr.get("clipboard-copy"))]);
-        let (this, id) = (self.clone(), item.id);
-        copy.connect_clicked(move |_| this.pick(id));
+        if !self.0.window.has_css_class(crate::input_mode::TOUCH_CLASS) {
+            copy.set_tooltip_text(Some(&copy_label));
+        }
+        copy.update_property(&[gtk::accessible::Property::Label(&copy_label)]);
+        let (weak, id) = (Rc::downgrade(&self.0), item.id);
+        copy.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                ClipboardPanel(inner).pick(id);
+            }
+        });
         line.append(&copy);
 
         let row = gtk::ListBoxRow::builder()
@@ -614,7 +697,7 @@ impl ClipboardPanel {
         row.update_property(&[gtk::accessible::Property::Label(
             &tr.get_with("clipboard-item", &args),
         )]);
-        row
+        (row, (copy, copy_label))
     }
 
     fn pick_row(&self, index: i32) {
@@ -651,19 +734,20 @@ impl ClipboardPanel {
 
     /// 고른 항목을 위나 아래의 보이는 항목으로 옮긴다
     fn move_selection(&self, down: bool) {
-        let view = self.0.view.borrow();
-        let Some(view) = view.as_ref() else {
+        let Some(view) = self.0.view.borrow().clone() else {
             return;
         };
-        let items = view.items.borrow();
-        let query = view.query.borrow();
         let current = view.list.selected_row().map_or(-1, |row| row.index());
-        let mut visible =
-            (0..items.len() as i32).filter(|&index| items[index as usize].matches(&query));
-        let next = if down {
-            visible.find(|&index| index > current)
-        } else {
-            visible.rfind(|&index| index < current)
+        let next = {
+            let items = view.items.borrow();
+            let query = view.query.borrow();
+            let mut visible =
+                (0..items.len() as i32).filter(|&index| items[index as usize].matches(&query));
+            if down {
+                visible.find(|&index| index > current)
+            } else {
+                visible.rfind(|&index| index < current)
+            }
         };
         let Some(row) = next.and_then(|index| view.list.row_at_index(index)) else {
             return;

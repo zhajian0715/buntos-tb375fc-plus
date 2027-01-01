@@ -442,6 +442,12 @@ struct OutputSurface {
     rendered_at: Option<Instant>,
     /// 마지막으로 그려 본 때(바뀐 것이 없어 내보내지 않은 프레임 포함). 다시 그리기를 한 프레임 간격 넘게 띄운다
     tried_at: Option<Instant>,
+    /// 빈 그리기 시도 뒤에 손상이 있는 새 클라이언트 버퍼가 도착했다
+    buffer_commit_pending: bool,
+    /// 이번 예약이 실제로 tried_at 간격을 건너뛴 빠른 재시도인지
+    fast_retry_scheduled: bool,
+    /// 빠른 재시도로 바로 다시 그려 보았는데도 보낼 프레임이 없었던 때 (한 프레임 주기에 한 번만 허용)
+    empty_buffer_retry_at: Option<Instant>,
     /// 바뀐 것 없이 이어진 프레임 수 (IDLE_AFTER)
     idle_frames: u32,
     /// 잡아 둔 다시 그리기와 그 시각
@@ -581,13 +587,15 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
             node.minor(),
             config.gpu.min_fps,
             config.gpu.min_fps_max_mhz,
+            config.gpu.touch_boost_mhz,
         )
     });
     if let Some(floor) = &frame_floor {
         tracing::info!(
-            "frame floor: {} frames a second while the person moves the screen, GPU up to {} MHz",
+            "frame floor: {} frames a second while the person moves the screen, GPU up to {} MHz (touch boost {} MHz)",
             config.gpu.min_fps,
-            floor.top_mhz()
+            floor.top_mhz(),
+            floor.touch_boost_mhz().unwrap_or(0)
         );
     }
 
@@ -735,9 +743,18 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
                 state.idle_swallowed_human(&event);
                 return;
             }
+            let needs_compositor_redraw = !matches!(
+                event,
+                InputEvent::TouchMotion { .. }
+                    | InputEvent::TouchFrame { .. }
+                    | InputEvent::PointerAxis { .. }
+            );
             state.process_input_event(event);
-            // 키와 단추는 컴포지터가 그리는 것(스크린샷 영역, 막대, 창 자리)도 바꾼다
-            state.queue_redraw_all();
+            // 키와 단추는 컴포지터가 그리는 것(스크린샷 영역, 막대, 창 자리)도 바꾼다. 앱으로만 가는 연속 스크롤·터치
+            // 움직임은 앱의 커밋이 프레임을 내므로 빈 다시 그리기로 tried_at을 미리 잠그지 않는다
+            if needs_compositor_redraw {
+                state.queue_redraw_all();
+            }
         })
         .map_err(|err| err.error)?;
 
@@ -759,6 +776,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
                     card.drm.pause();
                 }
                 // 다른 가상 터미널로 가면 누르고 있던 키와 단추를 떼는 이벤트가 오지 않는다 (agent_guard.rs)
+                state.clear_touch_resampler();
                 state.agent_guard.human.release_all();
                 state.caps_key.forget();
                 if let Some(floor) = &mut state.backend.frame_floor {
@@ -780,6 +798,9 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
                         tracing::warn!("failed to reset DRM surface state: {err}");
                     }
                     surface.frame_pending = false;
+                    surface.buffer_commit_pending = false;
+                    surface.fast_retry_scheduled = false;
+                    surface.empty_buffer_retry_at = None;
                 }
                 state.render_all();
             }
@@ -797,6 +818,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
         state.spawn(&command);
     }
     state.render_all();
+    crate::priority::raise_main_thread_for_session(&state.config.session);
 
     event_loop.run(None, &mut state, |state| {
         state.space.refresh();
@@ -1097,6 +1119,9 @@ impl BuntState {
                 frame_pending: false,
                 rendered_at: None,
                 tried_at: None,
+                buffer_commit_pending: false,
+                fast_retry_scheduled: false,
+                empty_buffer_retry_at: None,
                 idle_frames: 0,
                 redraw_timer: None,
                 first_frame_deadline: Some(Instant::now() + FIRST_FRAME_WAIT),
@@ -1261,6 +1286,7 @@ impl BuntState {
     }
 
     fn remove_output(&mut self, crtc: CrtcId) {
+        self.invalidate_touch_mapping();
         let Some(surface) = self.backend.outputs.remove(&crtc) else {
             return;
         };
@@ -1358,6 +1384,7 @@ impl BuntState {
 
     /// 출력의 모드나 배율이 바뀐 뒤 배경화면, 레이어(메뉴바, Dock), 창을 새 크기에 맞춘다
     fn output_resized(&mut self, crtc: CrtcId) {
+        self.invalidate_touch_mapping();
         let Some(surface) = self.backend.outputs.get_mut(&crtc) else {
             return;
         };
@@ -1471,6 +1498,7 @@ impl BuntState {
     /// 화면들을 맞춘 자리에 놓는다 (layout.rs). 주 디스플레이를 Space의 첫 출력으로 놓는다: 메뉴 막대,
     /// Dock, 쓸 수 있는 영역, 새 창은 첫 출력을 쓴다. 주 디스플레이를 따르는 레이어도 그리로 옮긴다
     pub fn arrange_outputs(&mut self) {
+        self.invalidate_touch_mapping();
         let Some(primary) = self.primary_output_name() else {
             return;
         };
@@ -1818,6 +1846,7 @@ impl BuntState {
         });
         let mut stop = Vec::new();
         let mut start = Vec::new();
+        let mut retargeted = false;
         for (crtc, surface) in &mut self.backend.outputs {
             if surface.off {
                 continue;
@@ -1833,10 +1862,14 @@ impl BuntState {
                     tracing::info!("output {} mirrors {source}", surface.output.name());
                     surface.mirror_of = Some(source);
                     surface.idle_frames = 0;
+                    retargeted = true;
                 }
             }
         }
         let changed = !stop.is_empty() || !start.is_empty();
+        if changed || retargeted {
+            self.invalidate_touch_mapping();
+        }
         for crtc in stop {
             self.stop_mirror(crtc);
         }
@@ -2702,12 +2735,19 @@ impl BuntState {
                 false
             }
         };
+        surface.buffer_commit_pending = false;
+        let was_fast_retry = std::mem::take(&mut surface.fast_retry_scheduled);
+        let now = Instant::now();
         surface.frame_pending = queued;
-        surface.tried_at = Some(Instant::now());
+        surface.tried_at = Some(now);
         if queued {
-            surface.rendered_at = surface.tried_at;
+            surface.rendered_at = Some(now);
+            surface.empty_buffer_retry_at = None;
             surface.idle_frames = 0;
         } else {
+            if was_fast_retry {
+                surface.empty_buffer_retry_at = Some(now);
+            }
             surface.idle_frames = surface.idle_frames.saturating_add(1);
         }
         let idle_frames = surface.idle_frames;
@@ -2734,10 +2774,15 @@ impl BuntState {
             tracing::warn!("frame submission failed: {err:?}");
         }
         surface.frame_pending = false;
+        let since = surface.rendered_at.map(|at| at.elapsed());
+        if self.touch.has_resampler()
+            && let Some(interval) = self.touch_vblank_interval_for_crtc(crtc)
+        {
+            self.tick_touch_resampler(Instant::now(), interval);
+        }
         // 소프트웨어 렌더러는 화면 주사율(QEMU 창은 Mac 화면을 따라 120~144Hz)과 상관없이 60Hz로
         // 그린다. 프레임마다 CPU로 합성하므로 그보다 자주 그리면 CPU만 쓴다. 앱도 프레임 알림을
         // 그만큼 받으므로 애니메이션을 60Hz로 그린다
-        let since = surface.rendered_at.map(|at| at.elapsed());
         if self.backend.rendering.cpu_composited
             && let Some(since) = since.filter(|since| *since < SOFTWARE_FRAME)
         {
@@ -2768,7 +2813,23 @@ impl BuntState {
             return;
         };
         let held = floor.frame(crtc.key(), refresh, now, interactive);
-        if !held || self.backend.frame_floor_timer.is_some() {
+        if held {
+            self.arm_frame_floor_timer();
+        }
+    }
+
+    /// 첫 손가락이 화면에 닿아 터치 동작이 시작될 때 쉬던 GPU(265 MHz)를 무소음 상한(542 MHz)으로 즉시 깨운다
+    pub(crate) fn frame_floor_touch_active(&mut self) {
+        let Some(floor) = &mut self.backend.frame_floor else {
+            return;
+        };
+        if floor.touch_active(Instant::now()) {
+            self.arm_frame_floor_timer();
+        }
+    }
+
+    fn arm_frame_floor_timer(&mut self) {
+        if self.backend.frame_floor_timer.is_some() {
             return;
         }
         // 최소 클럭을 건 채 움직임이 멈추면 프레임이 더 오지 않는다. 타이머로 보고 푼다
@@ -2790,7 +2851,12 @@ impl BuntState {
                 });
         match token {
             Ok(token) => self.backend.frame_floor_timer = Some(token),
-            Err(err) => tracing::warn!("failed to watch the frame floor: {}", err.error),
+            Err(err) => {
+                tracing::warn!("failed to watch the frame floor: {}; releasing floor", err.error);
+                if let Some(floor) = &mut self.backend.frame_floor {
+                    floor.release(Instant::now());
+                }
+            }
         }
     }
 
@@ -3419,12 +3485,19 @@ impl BuntState {
                 (false, None)
             }
         };
+        surface.buffer_commit_pending = false;
+        let was_fast_retry = std::mem::take(&mut surface.fast_retry_scheduled);
+        let now = Instant::now();
         surface.frame_pending = queued;
-        surface.tried_at = Some(Instant::now());
+        surface.tried_at = Some(now);
         if queued {
-            surface.rendered_at = surface.tried_at;
+            surface.rendered_at = Some(now);
+            surface.empty_buffer_retry_at = None;
             surface.idle_frames = 0;
         } else {
+            if was_fast_retry {
+                surface.empty_buffer_retry_at = Some(now);
+            }
             surface.idle_frames = surface.idle_frames.saturating_add(1);
         }
         let idle_frames = surface.idle_frames;
@@ -3876,6 +3949,34 @@ impl BuntState {
         }
     }
 
+    /// 손상이 있는 새 클라이언트 버퍼가 커밋됐다. 직전 그리기 시도가 비어 있어서(queued == false) 페이지 플립이 걸려 있지
+    /// 않으면 tried_at 간격을 기다리지 않고 바로 다음 VBlank에 실을 수 있게 한다. 미러 복제본은 원본 캡처가 바뀔 때만
+    /// 다시 그리므로 건너뛴다
+    /// 빠른 재시도를 열어 줄 수 있는 유휴 비미러 출력이 하나라도 있는지 (커밋 핫패스 표면 트리 순회 단축용)
+    pub fn has_idle_non_mirror_output(&self) -> bool {
+        self.backend
+            .outputs
+            .values()
+            .any(|surface| surface.mirror_of.is_none() && !surface.frame_pending)
+    }
+
+    pub fn queue_redraw_for_buffer_commit(&mut self) {
+        let crtcs: Vec<_> = self
+            .backend
+            .outputs
+            .iter()
+            .filter_map(|(&crtc, surface)| surface.mirror_of.is_none().then_some(crtc))
+            .collect();
+        for crtc in crtcs {
+            if let Some(surface) = self.backend.outputs.get_mut(&crtc)
+                && !surface.frame_pending
+            {
+                surface.buffer_commit_pending = true;
+            }
+            self.queue_redraw(crtc);
+        }
+    }
+
     fn queue_redraw(&mut self, crtc: CrtcId) {
         let cpu_composited = self.backend.rendering.cpu_composited;
         let Some(surface) = self.backend.outputs.get_mut(&crtc) else {
@@ -3885,14 +3986,54 @@ impl BuntState {
         if surface.frame_pending {
             return;
         }
-        // 바로 앞에 그려 본 때부터 한 프레임 간격을 띄운다. 그리는 것 없이 프레임 알림만 바라는 앱이 빈
-        // 프레임을 쉬지 않고 그리게 하지 않는다
-        let delay = surface.tried_at.map_or(Duration::ZERO, |at| {
-            surface
-                .frame_interval(cpu_composited)
-                .saturating_sub(at.elapsed())
-        });
+        let now = Instant::now();
+        let interval = surface.frame_interval(cpu_composited);
+        let (delay, used_fast_retry) = redraw_delay(
+            now,
+            interval,
+            cpu_composited,
+            surface.rendered_at,
+            surface.tried_at,
+            surface.buffer_commit_pending,
+            surface.empty_buffer_retry_at,
+        );
+        if used_fast_retry {
+            surface.fast_retry_scheduled = true;
+        }
         self.schedule_redraw_after(crtc, delay);
+    }
+
+    /// 터치 리샘플러가 따를 디스플레이 VBlank 간격과 현재 하드웨어 페이지 플립 대기 여부 (50~500Hz 하드웨어 합성 전용)
+    pub(crate) fn touch_vblank_cadence(&self) -> Option<(Duration, bool)> {
+        if self.backend.rendering.cpu_composited {
+            return None;
+        }
+        let target = self.touch_frame_output()?;
+        let surface = self
+            .backend
+            .outputs
+            .values()
+            .find(|surface| !surface.off && surface.output == target)?;
+        let interval = surface.frame_interval(false);
+        if !(Duration::from_micros(2_000)..=Duration::from_millis(20)).contains(&interval) {
+            return None;
+        }
+        Some((interval, surface.frame_pending))
+    }
+
+    fn touch_vblank_interval_for_crtc(&self, crtc: CrtcId) -> Option<Duration> {
+        if self.backend.rendering.cpu_composited {
+            return None;
+        }
+        let surface = self.backend.outputs.get(&crtc).filter(|s| !s.off)?;
+        let target = self.touch_frame_output()?;
+        if surface.output != target {
+            return None;
+        }
+        let interval = surface.frame_interval(false);
+        (Duration::from_micros(2_000)..=Duration::from_millis(20))
+            .contains(&interval)
+            .then_some(interval)
     }
 
     /// 컴포지터가 그리는 애니메이션(막대 미끄러짐, 최소화 효과)이 도는 중이거나, 화면 기록이 건너뛴 프레임을
@@ -3935,6 +4076,38 @@ fn hold_for(
         None if exit_with_shell => Hold::Stay,
         None => Hold::Draw,
     }
+}
+
+/// 다음 다시 그리기까지 기다릴 시간과, 실제로 tried_at 간격을 건너뛴 빠른 재시도인지 여부
+fn redraw_delay(
+    now: Instant,
+    interval: Duration,
+    cpu_composited: bool,
+    rendered_at: Option<Instant>,
+    tried_at: Option<Instant>,
+    buffer_commit_pending: bool,
+    empty_buffer_retry_at: Option<Instant>,
+) -> (Duration, bool) {
+    let normal = tried_at.map_or(Duration::ZERO, |at| {
+        interval.saturating_sub(now.saturating_duration_since(at))
+    });
+    let fast_buffer_retry = buffer_commit_pending
+        && !normal.is_zero()
+        && rendered_at != tried_at
+        && empty_buffer_retry_at.is_none_or(|at| now.saturating_duration_since(at) >= interval);
+    if fast_buffer_retry {
+        let delay = if cpu_composited {
+            rendered_at.map_or(Duration::ZERO, |at| {
+                interval.saturating_sub(now.saturating_duration_since(at))
+            })
+        } else {
+            Duration::ZERO
+        };
+        if delay < normal {
+            return (delay, true);
+        }
+    }
+    (normal, false)
 }
 
 #[cfg(test)]
@@ -4142,5 +4315,81 @@ mod tests {
         // 크기를 모르거나 믿을 수 없는 화면
         assert_eq!(recommended_scale((2560, 1600).into(), (0, 0), true), 1.0);
         assert_eq!(recommended_scale((1920, 1080).into(), (16, 9), false), 1.0);
+    }
+
+    #[test]
+    fn buffer_commits_after_an_empty_render_try_do_not_miss_the_next_vblank() {
+        let t0 = Instant::now();
+        let interval = Duration::from_micros(8_333);
+        let t_prev_flip = t0;
+        let t_empty_try = t0 + interval;
+        let t_commit = t_empty_try + Duration::from_micros(900);
+
+        assert_eq!(
+            redraw_delay(
+                t_commit,
+                interval,
+                false,
+                Some(t_prev_flip),
+                Some(t_empty_try),
+                false,
+                None,
+            ),
+            (interval - Duration::from_micros(900), false)
+        );
+        assert_eq!(
+            redraw_delay(
+                t_commit,
+                interval,
+                false,
+                Some(t_prev_flip),
+                Some(t_empty_try),
+                true,
+                None,
+            ),
+            (Duration::ZERO, true)
+        );
+        // 페이지 플립 중에 가려진 앱이 버퍼를 커밋했고, 일반 VBlank 콜백(frame_finish)이 빈 프레임을 그렸을 때는
+        // 빠른 재시도를 쓴 적이 없으므로(empty_buffer_retry_at == None) 900µs 뒤 보이는 스크롤 커밋이 즉시 나간다
+        let t_vblank_empty = t0 + interval;
+        let t_visible_scroll = t_vblank_empty + Duration::from_micros(900);
+        assert_eq!(
+            redraw_delay(
+                t_visible_scroll,
+                interval,
+                false,
+                Some(t_prev_flip),
+                Some(t_vblank_empty),
+                true,
+                None,
+            ),
+            (Duration::ZERO, true)
+        );
+        assert_eq!(
+            redraw_delay(
+                t_commit + Duration::from_micros(200),
+                interval,
+                false,
+                Some(t_prev_flip),
+                Some(t_commit),
+                true,
+                Some(t_commit),
+            ),
+            (interval - Duration::from_micros(200), false)
+        );
+        let sw_interval = SOFTWARE_FRAME;
+        let sw_early = t_prev_flip + Duration::from_millis(4);
+        assert_eq!(
+            redraw_delay(
+                sw_early + Duration::from_millis(1),
+                sw_interval,
+                true,
+                Some(t_prev_flip),
+                Some(sw_early),
+                true,
+                None,
+            ),
+            (sw_interval - Duration::from_millis(5), true)
+        );
     }
 }

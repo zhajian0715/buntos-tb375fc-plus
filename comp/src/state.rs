@@ -457,11 +457,13 @@ impl BuntState {
         };
         // 앱의 그리기 방식(gpu.rs)도 준다. prepare의 dbus-update-activation-environment가 이 값을
         // D-Bus 활성화 환경에 옮긴다
-        match std::process::Command::new(program)
+        let mut process = std::process::Command::new(program);
+        process
             .args(args)
             .env("WAYLAND_DISPLAY", &self.socket_name)
-            .envs(self.backend.client_env().iter().copied())
-            .status()
+            .envs(self.backend.client_env().iter().copied());
+        crate::priority::configure_child(&mut process);
+        match process.status()
         {
             Ok(status) if !status.success() => tracing::warn!("{program} failed: {status}"),
             Ok(_) => {}
@@ -515,6 +517,7 @@ impl BuntState {
         if system_path {
             process.env("PATH", session::TRUSTED_PATH);
         }
+        crate::priority::configure_child(&mut process);
         match process.spawn() {
             Ok(child) => {
                 if let Some(data) = connection.get_data::<ClientState>() {
@@ -535,11 +538,13 @@ impl BuntState {
             return;
         };
         // 앱의 그리기 방식(gpu.rs)도 준다
-        match std::process::Command::new(program)
+        let mut process = std::process::Command::new(program);
+        process
             .args(args)
             .env("WAYLAND_DISPLAY", &self.socket_name)
-            .envs(self.backend.client_env().iter().copied())
-            .spawn()
+            .envs(self.backend.client_env().iter().copied());
+        crate::priority::configure_child(&mut process);
+        match process.spawn()
         {
             Ok(mut child) => {
                 // 끝난 자식 프로세스를 거둔다
@@ -1890,6 +1895,8 @@ impl CompositorHandler for BuntState {
     fn commit(&mut self, surface: &WlSurface) {
         // 버퍼 전체를 손상으로 알리는 앱(GTK의 cairo 렌더러)은 실제로 바뀐 곳만 다시 그린다
         shmdiff::narrow_damage(surface);
+        let has_damaged_buffer =
+            self.has_idle_non_mirror_output() && surface_tree_has_damaged_new_buffer(surface);
         on_commit_buffer_handler::<Self>(surface);
         // 끌기 아이콘: 앱이 옮긴 만큼 자리를 고치고 다시 그린다 (space 밖의 표면이라 따로 본다)
         if let Some(icon) = self
@@ -1928,8 +1935,42 @@ impl CompositorHandler for BuntState {
             self.watch_window_areas();
         }
         // dmabuf를 기다렸다 받은 커밋도 여기로 온다 (new_surface)
-        self.queue_redraw_all();
+        if has_damaged_buffer {
+            self.queue_redraw_for_buffer_commit();
+        } else {
+            self.queue_redraw_all();
+        }
     }
+}
+
+/// 이번 커밋으로 트리에 실제로 손상이 있는 새 버퍼가 붙었는지 (동기 하위 표면 커밋은 부모 커밋에서 함께 본다)
+fn surface_tree_has_damaged_new_buffer(surface: &WlSurface) -> bool {
+    if is_sync_subsurface(surface) {
+        return false;
+    }
+    let found = Cell::new(false);
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| {
+            if found.get() {
+                TraversalAction::Break
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_, states, _| {
+            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            if matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)))
+                && !attrs.damage.is_empty()
+            {
+                found.set(true);
+            }
+        },
+        |_, _, _| !found.get(),
+    );
+    found.get()
 }
 
 impl BufferHandler for BuntState {

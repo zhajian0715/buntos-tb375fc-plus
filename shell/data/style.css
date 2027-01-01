@@ -549,11 +549,11 @@ button.launcher-chip {
 }
 
 button.launcher-chip:hover {
-  background: var(--hover);
+  background-color: var(--hover);
 }
 
 button.launcher-chip:checked {
-  background: var(--accent);
+  background-color: var(--accent);
   color: var(--accent-fg);
 }
 
@@ -605,18 +605,18 @@ menubutton.launcher-mode > button {
 
 button.launcher-mode:hover,
 menubutton.launcher-mode > button:hover {
-  background: var(--hover);
+  background-color: var(--hover);
 }
 
 button.launcher-mode:active,
 menubutton.launcher-mode > button:active {
-  background: var(--pressed);
+  background-color: var(--pressed);
 }
 
 button.launcher-mode.active,
 button.launcher-mode.active:hover,
 button.launcher-mode.active:active {
-  background: var(--accent);
+  background-color: var(--accent);
   color: var(--accent-fg);
 }
 
@@ -706,11 +706,11 @@ button.clipboard-copy {
 }
 
 button.clipboard-copy:hover {
-  background: var(--hover);
+  background-color: var(--hover);
 }
 
 button.clipboard-copy:active {
-  background: var(--pressed);
+  background-color: var(--pressed);
 }
 
 button.clipboard-clear:hover {
@@ -2057,6 +2057,21 @@ window.touch button.clipboard-allow {
   min-height: 44px;
   padding-top: 0;
   padding-bottom: 0;
+}
+
+/* 터치 모드에서는 스크롤을 시작할 때 포인터가 들어왔다 빠지며(:hover) 타일과 줄이 깜빡이고 다시 그려지지 않게 한다.
+ * 실제로 누른 상태(:active)와 고른 상태(:checked, :selected, .active)는 그대로 둔다.
+ * 단축 속성(background)은 위에서 정한 background-clip: padding-box를 border-box로 되돌리므로 background-color만 바꾼다 */
+window.touch flowboxchild.launcher-tile:hover:not(:active),
+window.touch row.clipboard-item:hover:not(:selected):not(:active),
+window.touch button.clipboard-copy:hover:not(:active) {
+  background-color: transparent;
+}
+
+window.touch button.launcher-chip:hover:not(:checked):not(:active),
+window.touch button.launcher-mode:not(.active):hover:not(:active),
+window.touch menubutton.launcher-mode > button:hover:not(:active):not(:checked) {
+  background-color: var(--glass-fill);
 }
 
 /* Dock: 아이콘은 고른 크기 그대로, 단추는 44×44 이상(아이콘 32px에서 40×44였다). 내용 36×38에 안쪽 여백(좌우

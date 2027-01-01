@@ -51,6 +51,12 @@ pub struct BlurRegionState {
     rects: Option<Arc<[Rectangle<i32, Logical>]>>,
 }
 
+impl BlurRegionState {
+    pub fn rects(&self) -> Option<&Arc<[Rectangle<i32, Logical>]>> {
+        self.rects.as_ref().filter(|rects| !rects.is_empty())
+    }
+}
+
 impl Cacheable for BlurRegionState {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         self.clone()

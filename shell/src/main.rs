@@ -9,6 +9,7 @@ mod agent_control;
 mod appmenu;
 // 창의 앱 ID로 설치된 앱(.desktop)을 찾는다
 mod apps;
+mod blur_region;
 mod bluetooth;
 // 클립보드 기록: 복사를 받아 메모리에 남기고(clipboard, clipboard_history) 모든 앱 패널에서 다시 고른다(clipboard_panel)
 mod clipboard;
@@ -114,10 +115,12 @@ fn app_launch_context(display: &gtk::gdk::Display) -> gtk::gdk::AppLaunchContext
         context.unsetenv("GSK_CACHE_TIMEOUT");
         context.unsetenv("BUNT_SHELL_LOCAL_CACHE");
     }
+    blur_region::restore_for_child_app(&context);
     context
 }
 
 fn main() -> glib::ExitCode {
+    blur_region::suppress_gdk_background_effect_for_shell();
     let app = gtk::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -130,6 +133,7 @@ fn main() -> glib::ExitCode {
         // 레이어 창을 만들기 전에 듣기 시작한다 (popups.rs)
         if let Some(display) = gtk::gdk::Display::default() {
             popups::close_on_monitor_changes(&display);
+            blur_region::warm_up(&display);
         }
         // 터치 모드면 창에 touch 클래스를 단다. 창을 만들기 전에 불러 뒤에 뜨는 창도 모두 따르게 한다
         input_mode::follow();

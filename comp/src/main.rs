@@ -38,6 +38,7 @@ mod panels;
 mod pointer_list;
 mod power_saver;
 mod prefs;
+mod priority;
 mod render;
 mod screenshot;
 mod shmdiff;

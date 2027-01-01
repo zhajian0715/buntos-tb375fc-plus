@@ -48,10 +48,10 @@ use smithay::{
         protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
     },
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
-    wayland::{dmabuf::get_dmabuf, shm::with_buffer_contents},
+    wayland::{compositor::with_states, dmabuf::get_dmabuf, shm::with_buffer_contents},
 };
 
-use crate::render::OutputRenderElements;
+use crate::{background_effect::BlurRegionState, render::OutputRenderElements};
 
 /// 축소 단계 수. 단계마다 크기가 반이 된다 (1/2, 1/4, 1/8)
 const LEVELS: usize = 3;
@@ -360,7 +360,30 @@ impl Blur {
                     };
                     let geometry = match bounds {
                         Bounds::Empty => continue,
-                        Bounds::Unknown => surface_geometry,
+                        Bounds::Unknown => {
+                            // dmabuf 셸 표면(모든 앱, 클립보드 등 화면 전체를 덮는 투명 레이어)이 흐릴 영역을 함께 알렸으면
+                            // 가림(mask)은 그대로 두고 흐릴 바깥 사각형만 그 영역으로 줄인다
+                            let hinted = with_states(surface, |states| {
+                                states
+                                    .cached_state
+                                    .get::<BlurRegionState>()
+                                    .current()
+                                    .rects()
+                                    .cloned()
+                            });
+                            match hinted {
+                                Some(rects) => {
+                                    let parts = region_parts(&rects, surface_geometry, scale);
+                                    let Some(geometry) =
+                                        parts.iter().copied().reduce(Rectangle::merge)
+                                    else {
+                                        continue;
+                                    };
+                                    geometry
+                                }
+                                None => surface_geometry,
+                            }
+                        }
                         Bounds::Area([left, top, right, bottom]) => {
                             let size = surface_geometry.size.to_f64();
                             let x0 = (left * size.w).floor() as i32;
@@ -1595,6 +1618,67 @@ mod tests {
             BlurShape::Glass,
         );
         assert_left_glass(&pixels);
+    }
+
+    #[test]
+    fn dmabuf_glass_narrows_its_blur_box_to_a_hinted_region_while_keeping_its_alpha_mask() {
+        let _gl = gl_lock();
+        let Some((mut server, mut client, compositor, _, dmabuf)) = gl_setup() else {
+            eprintln!("skipped: no software EGL device");
+            return;
+        };
+        if !argb_dmabufs_are_textures(&mut server) {
+            eprintln!("skipped: the renderer imports Argb8888 dmabufs only as external textures");
+            return;
+        }
+        let effect_mgr: wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1 =
+            client.bind("ext_background_effect_manager_v1", 1).unwrap();
+        let buffer = client.dmabuf_buffer(
+            &dmabuf,
+            (SIZE, SIZE),
+            Fourcc::Argb8888,
+            Modifier::Linear.into(),
+            &half_glass(false),
+            Flags::empty(),
+        );
+        let wl_surface = compositor.create_surface(&client.qh, ());
+        let effect = effect_mgr.get_background_effect(&wl_surface, &client.qh, ());
+        let region = compositor.create_region(&client.qh, ());
+        region.add(8, 16, 40, 32);
+        effect.set_blur_region(Some(&region));
+        region.destroy();
+        wl_surface.attach(Some(&buffer), 0, 0);
+        wl_surface.damage_buffer(0, 0, SIZE, SIZE);
+        wl_surface.commit();
+        server.pump(&mut client);
+        assert_eq!(client.protocol_error(), None);
+
+        let mut blur = Blur::default();
+        let scale = Scale::from(1.0);
+        let surface = server.state.surfaces[0].clone();
+        let mut elements = server.surface_elements(0, (0, 0).into(), scale);
+        elements.push(background(server.renderer(), &wallpaper()));
+        let mut frames = Frames::new(server.renderer(), (SIZE, SIZE).into(), 1.0);
+        assert!(blur.insert(
+            server.renderer(),
+            &mut elements,
+            &[BlurTarget::glass(surface)],
+            &frames.output,
+            scale,
+        ));
+        let blur_geo = elements
+            .iter()
+            .find_map(|el| match el {
+                OutputRenderElements::Blur(b) => Some(b.geometry),
+                _ => None,
+            })
+            .expect("inserted blur element");
+        assert_eq!(blur_geo, Rectangle::new((8, 16).into(), (40, 32).into()));
+
+        let pixels = frames.render(server.renderer(), &elements);
+        assert!(blurred(pixel(&pixels, SIZE as usize, 16, 32), 51));
+        assert!(sharp(pixel(&pixels, SIZE as usize, 40, 32)));
+        assert!(sharp(pixel(&pixels, SIZE as usize, 16, 4)));
     }
 
     #[test]

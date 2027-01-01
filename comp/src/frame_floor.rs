@@ -69,6 +69,9 @@ const HINT_FOR: Duration = Duration::from_secs(10);
 pub const IDLE_RELEASE: Duration = Duration::from_millis(1000);
 /// 사람의 마지막 입력 뒤 이만큼은 사람이 화면을 움직이는 중으로 본다 (손을 뗀 뒤의 관성 스크롤)
 pub const INTERACTIVE_FOR: Duration = Duration::from_secs(3);
+/// 터치 시작 부스트의 하드웨어 무소음 상한(MHz). 설정에 더 높은 값을 적어도 첫 부스트는 이 값을 넘지 않으며,
+/// 실제로 프레임이 떨어지는 무거운 화면만 `late()`가 그 위로 올린다
+pub const SILENT_TOUCH_BOOST_MAX_MHZ: u32 = 542;
 
 /// 출력 하나에 나간 프레임
 struct Stream {
@@ -97,6 +100,8 @@ pub struct FrameFloor {
     opps: Vec<u64>,
     /// 올릴 수 있는 가장 높은 칸
     top: usize,
+    /// 손가락이 닿아 터치 동작이 시작될 때 쉬던 GPU를 바로 깨우는 무소음 시작 칸 (예: 542 MHz)
+    touch_boost: Option<usize>,
     streams: Vec<Stream>,
     /// 지금 건 최소 클럭(opps의 칸). None이면 걸지 않았다
     floor: Option<usize>,
@@ -145,6 +150,7 @@ impl FrameFloor {
             target: Duration::from_nanos(1_000_000_000 / u64::from(min_fps)),
             opps: frequencies,
             top,
+            touch_boost: None,
             streams: Vec::new(),
             floor: None,
             held: false,
@@ -171,6 +177,49 @@ impl FrameFloor {
     /// 올릴 수 있는 가장 높은 클럭 (Hz)
     pub fn top_hz(&self) -> u64 {
         self.opps[self.top]
+    }
+
+    /// 터치 동작이 시작될 때 즉시 걸어 줄 무소음 시작 최소 클럭(MHz)을 정한다. `SILENT_TOUCH_BOOST_MAX_MHZ`(542 MHz)와
+    /// `max_mhz`(`top`), 지정한 값 가운데 가장 낮은 값을 절대 넘지 않도록 그 이하의 가장 높은 OPP를 고른다(0이거나
+    /// 가장 낮은 클럭이면 끈다)
+    pub fn with_touch_boost(mut self, touch_boost_mhz: u32) -> Self {
+        let capped_mhz = touch_boost_mhz.min(SILENT_TOUCH_BOOST_MAX_MHZ);
+        if capped_mhz == 0 {
+            self.touch_boost = None;
+            return self;
+        }
+        let limit = (u64::from(capped_mhz) * 1_000_000).min(self.opps[self.top]);
+        self.touch_boost = self
+            .opps
+            .iter()
+            .rposition(|&hz| hz <= limit)
+            .map(|idx| idx.min(self.top))
+            .filter(|&idx| idx > 0);
+        self
+    }
+
+    /// 설정된 터치 시작 최소 클럭 (Hz)
+    pub fn touch_boost_hz(&self) -> Option<u64> {
+        self.touch_boost.map(|idx| self.opps[idx])
+    }
+
+    /// 첫 손가락이 화면에 닿아 터치 동작을 시작한다. 쉬고 있던 상태(`floor == None`이고 진행 중인 `probe == None`)에서만
+    /// 무소음 시작 클럭으로 즉시 올려 265 → 542 MHz의 200 ms 폴링 지연을 없애고, 이미 바닥이 걸려 있거나 3초 유지 뒤
+    /// 한 단계 내려 보는 중(`probe`)에는 건드리지 않는다
+    pub fn touch_active(&mut self, now: Instant) -> Option<u64> {
+        let boost = self.touch_boost?;
+        if self
+            .probe
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) > PROBE_CHECK)
+        {
+            self.probe = None;
+            self.lower_backoff = LOWER_BACKOFF;
+        }
+        if self.floor.is_some() || self.probe.is_some() {
+            return None;
+        }
+        self.raised_from = Some(boost);
+        self.set(Some(boost))
     }
 
     /// 프레임 하나가 화면에 나갔다. `key`는 출력이고 `refresh`는 그 화면의 주기다
@@ -244,8 +293,9 @@ impl FrameFloor {
         let floor = self.floor.take()?;
         // 맨 위에서도 늦었으면 다음 움직임도 맨 위가 필요하다: 그것도 기억한다. 전에는 지켜졌을 때만 기억해, 바닥이
         // 패널의 144이고 상한(542 MHz)에서 지켜지지 않는 화면에서는 튕길 때마다 바닥 클럭에서 다시 올라왔다
-        if self.held || floor >= self.top {
-            self.hint = Some((probed.unwrap_or(floor), raised_from.unwrap_or(0), now));
+        let target_hint = probed.unwrap_or(floor);
+        if (self.held || floor >= self.top) && self.touch_boost != Some(target_hint) {
+            self.hint = Some((target_hint, raised_from.unwrap_or(0), now));
         }
         self.held = false;
         Some(0)
@@ -485,8 +535,10 @@ pub struct GpuFloor {
     devfreq: Devfreq,
     /// 마지막 프레임이 나간 때. 움직임이 멈췄는지 본다
     last_frame: Option<Instant>,
-    /// 최소 클럭을 쓰지 못했다. 다시 쓰려 하지 않는다
+    /// 최소 클럭을 쓰지 못했다. 새 올리기는 하지 않고 남아 있을 수 있는 하드웨어 최소 클럭 정리만 시도한다
     broken: bool,
+    /// 커널 `min_freq`에 0보다 큰 값이 걸려 있을 가능성이 있다(쓰기 오류 뒤에도 0으로 풀릴 때까지 추적)
+    hw_dirty: bool,
     /// power-profiles-daemon의 저전력 모드
     saver: PowerSaver,
     /// 저전력 모드라 클럭을 올리지 않는 중이다
@@ -496,12 +548,19 @@ pub struct GpuFloor {
 impl GpuFloor {
     /// 렌더 노드의 GPU에 프레임 바닥을 건다. GPU에 devfreq가 없거나, 최소 클럭을 쓸 수 없거나, `min_fps`가 0이면
     /// None. 앞의 컴포지터가 남긴 최소 클럭이 있으면 푼다
-    pub fn open(major: u32, minor: u32, min_fps: u32, max_mhz: u32) -> Option<Self> {
+    pub fn open(
+        major: u32,
+        minor: u32,
+        min_fps: u32,
+        max_mhz: u32,
+        touch_boost_mhz: u32,
+    ) -> Option<Self> {
         if min_fps == 0 {
             return None;
         }
         let devfreq = Devfreq::open(major, minor)?;
-        let floor = FrameFloor::new(min_fps, max_mhz, devfreq.frequencies())?;
+        let floor =
+            FrameFloor::new(min_fps, max_mhz, devfreq.frequencies())?.with_touch_boost(touch_boost_mhz);
         devfreq.set_min(0).ok()?;
         Some(Self::with(floor, devfreq, PowerSaver::start()))
     }
@@ -512,6 +571,7 @@ impl GpuFloor {
             devfreq,
             last_frame: None,
             broken: false,
+            hw_dirty: false,
             saver,
             paused: false,
         }
@@ -522,12 +582,87 @@ impl GpuFloor {
         self.floor.top_hz() / 1_000_000
     }
 
+    /// 터치 시작 최소 클럭 (MHz)
+    pub fn touch_boost_mhz(&self) -> Option<u64> {
+        self.floor.touch_boost_hz().map(|hz| hz / 1_000_000)
+    }
+
+    /// 손가락이 닿아 터치 동작이 시작됐다. 저전력 모드가 아니면 무소음 시작 클럭으로 미리 깨우고(이미 바닥이 걸려 있어도
+    /// 유휴 만료 시각을 지금으로 연장해 직후 시작되는 제스처가 중간에 풀리지 않게 한다), 걸어 둔 최소 클럭이나 정리할
+    /// 하드웨어 상태가 있으면 true를 돌려주어 유휴 해제 타이머(`IDLE_RELEASE`)를 건다
+    pub fn touch_active(&mut self, now: Instant) -> bool {
+        if self.broken {
+            self.try_clear_hw();
+            return self.hw_dirty;
+        }
+        if self.sync_power_saver(now) {
+            return self.hw_dirty;
+        }
+        let change = self.floor.touch_active(now);
+        self.apply(change, now);
+        if !self.broken
+            && self.floor.touch_boost_hz().is_some()
+            && self.floor.floor_hz().is_some()
+        {
+            self.last_frame = Some(now);
+        }
+        self.floor.floor_hz().is_some() || self.hw_dirty
+    }
+
     /// 프레임 하나가 화면에 나갔다. 최소 클럭을 걸고 있으면 true다: 움직임이 멈추는 것을 타이머로 봐야 한다
     /// ([`Self::idle`])
     pub fn frame(&mut self, key: u64, refresh: Duration, now: Instant, interactive: bool) -> bool {
         if self.broken {
-            return false;
+            return self.hw_dirty;
         }
+        if self.sync_power_saver(now) {
+            return self.hw_dirty;
+        }
+        self.last_frame = Some(now);
+        self.floor.frame(key, refresh, now);
+        let devfreq = &self.devfreq;
+        let change = self
+            .floor
+            .judge(now, interactive, &mut || devfreq.current());
+        self.apply(change, now);
+        self.floor.floor_hz().is_some() || self.hw_dirty
+    }
+
+    /// 타이머가 부른다. 저전력 모드로 바뀌었거나 프레임이 [`IDLE_RELEASE`] 동안 나가지 않았으면 최소 클럭을 풀고 None,
+    /// 아직이면 다시 볼 때까지 남은 시간을 낸다
+    pub fn idle(&mut self, now: Instant) -> Option<Duration> {
+        if self.broken {
+            self.try_clear_hw();
+            return self.hw_dirty.then_some(IDLE_RELEASE);
+        }
+        if self.sync_power_saver(now) {
+            return self.hw_dirty.then_some(IDLE_RELEASE);
+        }
+        if self.floor.floor_hz().is_none() {
+            self.try_clear_hw();
+            return self.hw_dirty.then_some(IDLE_RELEASE);
+        }
+        let since = self
+            .last_frame
+            .map_or(IDLE_RELEASE, |at| now.saturating_duration_since(at));
+        if since < IDLE_RELEASE {
+            return Some(IDLE_RELEASE - since);
+        }
+        self.release(now);
+        self.hw_dirty.then_some(IDLE_RELEASE)
+    }
+
+    /// 최소 클럭을 푼다 (세션을 잃을 때나 타이머 등록에 실패했을 때)
+    pub fn release(&mut self, now: Instant) {
+        let change = self.floor.release(now);
+        if change.is_some() {
+            self.apply(change, now);
+        } else {
+            self.try_clear_hw();
+        }
+    }
+
+    fn sync_power_saver(&mut self, now: Instant) -> bool {
         let saver = self.saver.on();
         if saver != self.paused {
             tracing::info!(
@@ -539,37 +674,13 @@ impl GpuFloor {
             }
             self.paused = saver;
         }
-        if self.paused {
-            return false;
-        }
-        self.last_frame = Some(now);
-        self.floor.frame(key, refresh, now);
-        let devfreq = &self.devfreq;
-        let change = self
-            .floor
-            .judge(now, interactive, &mut || devfreq.current());
-        self.apply(change, now);
-        self.floor.floor_hz().is_some()
+        self.paused
     }
 
-    /// 타이머가 부른다. 프레임이 [`IDLE_RELEASE`] 동안 나가지 않았으면 최소 클럭을 풀고 None, 아직이면 다시 볼
-    /// 때까지 남은 시간을 낸다
-    pub fn idle(&mut self, now: Instant) -> Option<Duration> {
-        self.floor.floor_hz()?;
-        let since = self
-            .last_frame
-            .map_or(IDLE_RELEASE, |at| now.saturating_duration_since(at));
-        if since < IDLE_RELEASE {
-            return Some(IDLE_RELEASE - since);
+    fn try_clear_hw(&mut self) {
+        if self.hw_dirty && self.devfreq.set_min(0).is_ok() {
+            self.hw_dirty = false;
         }
-        self.release(now);
-        None
-    }
-
-    /// 최소 클럭을 푼다 (세션을 잃을 때)
-    pub fn release(&mut self, now: Instant) {
-        let change = self.floor.release(now);
-        self.apply(change, now);
     }
 
     fn apply(&mut self, change: Option<u64>, now: Instant) {
@@ -577,10 +688,21 @@ impl GpuFloor {
             return;
         };
         tracing::debug!("GPU minimum {} MHz", hz / 1_000_000);
-        if let Err(err) = self.devfreq.set_min(hz) {
-            tracing::warn!("frame floor off: cannot set the GPU minimum frequency: {err}");
-            self.broken = true;
-            self.floor.release(now);
+        if hz > 0 {
+            self.hw_dirty = true;
+        }
+        match self.devfreq.set_min(hz) {
+            Ok(()) => {
+                if hz == 0 {
+                    self.hw_dirty = false;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("frame floor off: cannot set the GPU minimum frequency: {err}");
+                self.broken = true;
+                self.floor.release(now);
+                self.try_clear_hw();
+            }
         }
     }
 }
@@ -1213,6 +1335,167 @@ mod tests {
         // 다른 프로필로 돌아오면 다시 지킨다
         saver.set(false);
         assert!(play_until_raised(&mut gpu, 96));
+        drop(gpu);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn touch_boost_wakes_standing_gpu_to_silent_542_mhz_for_120hz_and_preserves_heavy_hints() {
+        let vblank_120 = Duration::from_nanos(8_333_333);
+        let mut floor = FrameFloor::new(120, 0, opps())
+            .unwrap()
+            .with_touch_boost(542);
+        assert_eq!(floor.touch_boost_hz(), Some(542 * MHZ));
+
+        // 1. 쉬던 GPU(265 MHz)에서 손가락이 닿는 즉시 542 MHz를 걸고, 두 번째 호출은 진행 중인 창을 비우지 않는다
+        let t0 = Instant::now();
+        assert_eq!(floor.touch_active(t0), Some(542 * MHZ));
+        assert_eq!(floor.touch_active(t0 + Duration::from_millis(10)), None);
+
+        // 2. 542 MHz에서 120 Hz(8.33 ms)를 지키는 가벼운 스크롤은 542 MHz 위로 절대 오르지 않는다(전원부 소리 없음)
+        for frame in 1..=30u32 {
+            let now = t0 + vblank_120 * frame;
+            floor.frame(1, vblank_120, now);
+            assert_eq!(floor.judge(now, true, &mut || Some(542 * MHZ)), None);
+        }
+        assert_eq!(floor.floor_hz(), Some(542 * MHZ));
+
+        // 3. 무거운 페이지(542 MHz에서는 60 fps, 820 MHz 이상에서 120 fps 달성)는 120 Hz 바닥이 820 MHz까지 끌어올린다
+        let mut raised = Vec::new();
+        let mut now = t0 + Duration::from_millis(400);
+        for _ in 1..=60u32 {
+            let cur = floor.floor_hz().unwrap_or(542 * MHZ);
+            let step_dt = if cur >= 820 * MHZ {
+                vblank_120
+            } else {
+                vblank_120 * 2
+            };
+            now += step_dt;
+            floor.frame(1, vblank_120, now);
+            if let Some(hz) = floor.judge(now, true, &mut || Some(cur)) {
+                raised.push(hz / MHZ);
+            }
+        }
+        assert_eq!(raised, [660, 820], "{raised:?}");
+        let peak = floor.floor_hz().unwrap();
+        assert_eq!(peak, 820 * MHZ);
+
+        // 4. 손을 떼어 풀린 뒤 가벼운 탭만 한 번 하고 다시 풀려도 아까 기억한 무거운 페이지 힌트(820 MHz)는 덮어쓰지 않으며,
+        //    이어지는 스크롤이 가벼워 542 MHz에서 120 fps를 지키면 기억한 820 MHz로 뛰지 않는다
+        let t_rel1 = now + Duration::from_millis(100);
+        assert_eq!(floor.release(t_rel1), Some(0));
+        assert_eq!(floor.touch_active(t_rel1 + Duration::from_millis(50)), Some(542 * MHZ));
+        assert_eq!(
+            floor.release(t_rel1 + Duration::from_secs(1)),
+            Some(0)
+        );
+        let t_light = t_rel1 + Duration::from_millis(1200);
+        assert_eq!(floor.touch_active(t_light), Some(542 * MHZ));
+        for frame in 1..=25u32 {
+            let at = t_light + vblank_120 * frame;
+            floor.frame(1, vblank_120, at);
+            assert_eq!(floor.judge(at, true, &mut || Some(542 * MHZ)), None);
+        }
+        assert_eq!(floor.floor_hz(), Some(542 * MHZ));
+        assert_eq!(floor.release(t_light + Duration::from_millis(500)), Some(0));
+
+        // 5. 반대로 다시 무거운 페이지를 만져 542 MHz에서 늦으면 기억한 820 MHz로 한 번에 간다
+        let t_heavy_again = t_rel1 + Duration::from_secs(2);
+        assert_eq!(floor.touch_active(t_heavy_again), Some(542 * MHZ));
+        let mut resumed = Vec::new();
+        let mut now = t_heavy_again;
+        for _ in 1..=30u32 {
+            now += vblank_120 * 2;
+            floor.frame(1, vblank_120, now);
+            let cur = floor.floor_hz().unwrap_or(542 * MHZ);
+            if let Some(hz) = floor.judge(now, true, &mut || Some(cur)) {
+                resumed.push(hz);
+            }
+        }
+        assert_eq!(resumed.first().copied(), Some(peak), "{resumed:?}");
+
+        // 6. 한 칸만 올라간 바닥(284 MHz)에서 3초 지켜져 None으로 내려 보는 중(probe-to-None)에는 터치가 그 probe를 깨지 않는다
+        let mut probe_floor = FrameFloor::new(120, 0, vec![265 * MHZ, 284 * MHZ, 542 * MHZ])
+            .unwrap()
+            .with_touch_boost(542);
+        let tp = Instant::now();
+        probe_floor.floor = Some(1);
+        for frame in 1..=400u32 {
+            let at = tp + vblank_120 * frame;
+            probe_floor.frame(1, vblank_120, at);
+            let _ = probe_floor.judge(at, true, &mut || Some(284 * MHZ));
+        }
+        assert_eq!(probe_floor.floor_hz(), None);
+        assert!(probe_floor.probe.is_some());
+        let after_step_down = tp + vblank_120 * 401;
+        assert_eq!(probe_floor.touch_active(after_step_down), None);
+    }
+
+    #[test]
+    fn touch_boost_respects_max_cap_power_saver_and_idle_release_without_frames() {
+        let oversized = FrameFloor::new(120, 0, opps())
+            .unwrap()
+            .with_touch_boost(820);
+        assert_eq!(oversized.touch_boost_hz(), Some(542 * MHZ));
+        let capped = FrameFloor::new(120, 450, opps())
+            .unwrap()
+            .with_touch_boost(542);
+        assert_eq!(capped.touch_boost_hz(), Some(442 * MHZ));
+        let disabled = FrameFloor::new(120, 0, opps())
+            .unwrap()
+            .with_touch_boost(0);
+        assert_eq!(disabled.touch_boost_hz(), None);
+
+        let root = std::env::temp_dir().join(format!(
+            "bunt-frame-floor-touch-boost-{}",
+            std::process::id()
+        ));
+        let dir = root.join("226:128/device/devfreq/13000000.gpu");
+        fs::create_dir_all(&dir).unwrap();
+        let frequencies: Vec<String> = opps().iter().map(u64::to_string).collect();
+        fs::write(dir.join("available_frequencies"), frequencies.join(" ")).unwrap();
+        fs::write(dir.join("cur_freq"), format!("{}\n", 265 * MHZ)).unwrap();
+        fs::write(dir.join("min_freq"), "0\n").unwrap();
+        let devfreq = Devfreq::open_in(&root, 226, 128).unwrap();
+        let floor = FrameFloor::new(120, 0, devfreq.frequencies())
+            .unwrap()
+            .with_touch_boost(542);
+        let saver = PowerSaver::fixed(false);
+        let mut gpu = GpuFloor::with(floor, devfreq, saver.clone());
+        let read_min = || -> u64 {
+            fs::read_to_string(dir.join("min_freq"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+
+        let t0 = Instant::now();
+        assert!(gpu.touch_active(t0));
+        assert_eq!(read_min(), 542 * MHZ);
+        // 990ms에 플립 없이 새 제스처가 시작되면 만료 시각이 1990ms로 연장되어 1000ms 타이머에서 풀리지 않는다
+        assert!(gpu.touch_active(t0 + Duration::from_millis(990)));
+        assert_eq!(
+            gpu.idle(t0 + Duration::from_millis(1000)),
+            Some(Duration::from_millis(990))
+        );
+        assert_eq!(read_min(), 542 * MHZ);
+        assert_eq!(gpu.idle(t0 + Duration::from_millis(1990)), None);
+        assert_eq!(read_min(), 0);
+
+        // 터치 부스트 뒤 프레임 없이 저전력 모드가 켜지면 idle 타이머에서도 즉시 0으로 푼다
+        assert!(gpu.touch_active(t0 + Duration::from_secs(3)));
+        assert_eq!(read_min(), 542 * MHZ);
+        saver.set(true);
+        assert_eq!(gpu.idle(t0 + Duration::from_millis(3100)), None);
+        assert_eq!(read_min(), 0);
+        // 저전력 모드에서는 터치 부스트도 켜지지 않는다
+        assert!(!gpu.touch_active(t0 + Duration::from_secs(4)));
+        assert_eq!(read_min(), 0);
+
         drop(gpu);
         let _ = fs::remove_dir_all(&root);
     }
