@@ -600,12 +600,20 @@ fn is_forbidden_chord(mods: u32, key: ChordKey) -> bool {
     )
 }
 
-/// commit_text에 허용할 안전한 텍스트 조각 검증 (비어 있지 않고, 256바이트 이하, 제어 문자 금지; \t/\n 허용)
-fn validate_commit_text(text: &str) -> bool {
+/// commit_text에 허용할 안전한 텍스트 조각 검증 (비어 있지 않고, 256바이트 이하, 제어·양방향 제어 문자 금지; 터미널에서는 \n도 차단)
+fn validate_commit_text(text: &str, allow_newline: bool) -> bool {
     if text.is_empty() || text.len() > MAX_COMMIT_TEXT_BYTES {
         return false;
     }
-    text.chars().all(|ch| !ch.is_control() || ch == '\t' || ch == '\n')
+    text.chars().all(|ch| {
+        if matches!(ch, '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            return false;
+        }
+        if ch == '\n' {
+            return allow_newline;
+        }
+        !ch.is_control() || ch == '\t'
+    })
 }
 
 /// 화면 키보드 표시 형태 (bunt_osk_v1 v3)
@@ -1490,6 +1498,7 @@ impl BuntState {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return Ok(());
         };
+        let held = keyboard.modifier_state();
         let planned = keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
             let layout = xkb.active_layout().0;
@@ -1507,13 +1516,13 @@ impl BuntState {
             };
             let mut mod_codes = Vec::new();
             let want_shift = needs_shift || (mods & MOD_SHIFT != 0);
-            for (wanted, sym) in [
-                (mods & MOD_CTRL != 0, Keysym::Control_L),
-                (mods & MOD_ALT != 0, Keysym::Alt_L),
-                (mods & MOD_SUPER != 0, Keysym::Super_L),
-                (want_shift, Keysym::Shift_L),
+            for (wanted, already_held, sym) in [
+                (mods & MOD_CTRL != 0, held.ctrl, Keysym::Control_L),
+                (mods & MOD_ALT != 0, held.alt, Keysym::Alt_L),
+                (mods & MOD_SUPER != 0, held.logo, Keysym::Super_L),
+                (want_shift, held.shift, Keysym::Shift_L),
             ] {
-                if wanted {
+                if wanted && !already_held {
                     let mod_code = find_key(keymap, layout, sym, 0).ok_or(key.character())?;
                     mod_codes.push(mod_code);
                 }
@@ -1555,12 +1564,13 @@ impl BuntState {
             self.osk.last_focus_identity = current_focus;
             self.osk.bump_focus_generation();
         }
+        let allow_newline = !self.key_place().terminal;
         if generation == 0
             || generation != self.osk.focus_generation
             || !self.text_input_active()
             || self.secret_field()
             || self.preedit.is_active()
-            || !validate_commit_text(text)
+            || !validate_commit_text(text, allow_newline)
         {
             return Err(KeysRefused::InvalidCommitText);
         }
@@ -1593,6 +1603,7 @@ impl BuntState {
                 .is_none_or(|client| !may_use(client.get_data::<ClientState>()))
         });
         if !pointer_on_app
+            && !pointer.is_grabbed()
             && let Some(kb_focus) = self.keyboard_focus()
             && let Some(window) = self.window_for_surface(&self.root_surface(&kb_focus))
             && let Some(geo) = self.space.element_geometry(&window)
@@ -3005,18 +3016,21 @@ mod tests {
     }
 
     #[test]
-    fn v4_commit_text_validation_rejects_control_and_oversized() {
-        assert!(validate_commit_text("git status"));
-        assert!(validate_commit_text("() => {}"));
-        assert!(validate_commit_text("你好世界"));
-        assert!(validate_commit_text("line1\nline2\tindented"));
-        assert!(!validate_commit_text(""));
-        assert!(!validate_commit_text("bad\0null"));
-        assert!(!validate_commit_text("bad\rcarriage"));
-        assert!(!validate_commit_text("bad\x1besc"));
+    fn v4_commit_text_validation_rejects_control_bidi_terminal_newline_and_oversized() {
+        assert!(validate_commit_text("git status", false));
+        assert!(validate_commit_text("() => {}", false));
+        assert!(validate_commit_text("你好世界", true));
+        assert!(validate_commit_text("line1\nline2\tindented", true));
+        assert!(!validate_commit_text("rm -rf /\n", false));
+        assert!(!validate_commit_text("", true));
+        assert!(!validate_commit_text("bad\0null", true));
+        assert!(!validate_commit_text("bad\rcarriage", true));
+        assert!(!validate_commit_text("bad\x1besc", true));
+        assert!(!validate_commit_text("spoof\u{202E}txt", true));
+        assert!(!validate_commit_text("isolate\u{2066}x", true));
         let too_long = "a".repeat(MAX_COMMIT_TEXT_BYTES + 1);
-        assert!(!validate_commit_text(&too_long));
+        assert!(!validate_commit_text(&too_long, true));
         let exact = "a".repeat(MAX_COMMIT_TEXT_BYTES);
-        assert!(validate_commit_text(&exact));
+        assert!(validate_commit_text(&exact, true));
     }
 }

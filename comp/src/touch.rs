@@ -697,6 +697,8 @@ pub struct Touch {
     /// 현재 진행 중인 터치 시퀀스에서 클라이언트에 보낸 마지막 wl_touch 시각(ms).
     /// 시계 점프·리샘플 플러시·손가락 떼기·둘째 손가락 터치가 겹쳐도 시각이 뒤로 가지 않게 지킨다
     last_client_time_ms: Option<u32>,
+    /// 마지막으로 관측한 터치 출력 매핑 (회전 시 grip_side 초기화 판정용)
+    last_mapping: Option<TouchMapping>,
 }
 
 impl Touch {
@@ -1380,6 +1382,10 @@ impl BuntState {
     /// 진행 중이던 가장자리 스와이프·손가락 기준 매핑을 무효화한다 (무관한 외부 모니터 변경 시 진행 중인 터치 유지)
     pub(crate) fn invalidate_touch_mapping(&mut self) {
         let current = self.touch_mapping();
+        if self.touch.last_mapping != current {
+            self.touch.last_mapping = current.clone();
+            self.note_grip_hint(crate::osk::GripSide::Unknown);
+        }
         if self
             .touch
             .resampler

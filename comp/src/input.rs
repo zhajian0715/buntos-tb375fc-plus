@@ -10,7 +10,7 @@ use smithay::{
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
             InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-            PointerButtonEvent, PointerMotionEvent,
+            PointerButtonEvent, PointerMotionEvent, ProximityState, TabletToolProximityEvent,
         },
         session::Session,
     },
@@ -210,9 +210,12 @@ impl BuntState {
                 self.on_touch_cancel::<I>(event)
             }
             InputEvent::TouchFrame { event } => self.on_touch_frame::<I>(event),
-            InputEvent::TabletToolProximity { .. }
-            | InputEvent::TabletToolTip { .. }
-            | InputEvent::TabletToolAxis { .. } => {
+            InputEvent::TabletToolProximity { event } => {
+                if event.state() == ProximityState::In {
+                    self.note_input_device_stylus(true);
+                }
+            }
+            InputEvent::TabletToolTip { .. } | InputEvent::TabletToolAxis { .. } => {
                 self.note_input_device_stylus(true);
             }
             // 터치 화면이 붙고 빠지면 seat의 터치를 열고 닫는다. 빠지면 닿아 있던 손가락의 떼기가 오지 않는다
