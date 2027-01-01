@@ -2059,15 +2059,14 @@ impl BuntState {
         else {
             return true;
         };
-        let start_loc = start_data.location;
         let grab = TouchMoveSurfaceGrab {
             start_data,
-            window,
+            window: window.clone(),
             initial_window_location,
-            moved: false,
-            last_location: start_loc,
+            zone_id: serial,
         };
         touch.set_grab(self, grab, serial);
+        self.begin_zone_drag(serial, window, false);
         true
     }
 

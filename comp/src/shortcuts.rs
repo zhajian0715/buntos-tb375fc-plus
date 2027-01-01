@@ -164,6 +164,49 @@ macro_rules! key {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileAction {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    ToggleWide,
+    RightNarrow,
+    Maximize,
+    Restore,
+}
+
+impl TileAction {
+    pub const LEFT: bunt_layout::Rect = Self::rect(0, 0, bunt_layout::UNIT / 2, bunt_layout::UNIT);
+    pub const RIGHT: bunt_layout::Rect =
+        Self::rect(bunt_layout::UNIT / 2, 0, bunt_layout::UNIT / 2, bunt_layout::UNIT);
+
+    const fn rect(x: i32, y: i32, w: i32, h: i32) -> bunt_layout::Rect {
+        bunt_layout::Rect { x, y, w, h }
+    }
+
+    pub fn rectangle(self, current: Option<bunt_layout::Rect>) -> Option<bunt_layout::Rect> {
+        use bunt_layout::UNIT;
+        let two_thirds = (UNIT * 2 + 1) / 3;
+        Some(match self {
+            Self::Left => Self::LEFT,
+            Self::Right => Self::RIGHT,
+            Self::Top => Self::rect(0, 0, UNIT, UNIT / 2),
+            Self::Bottom => Self::rect(0, UNIT / 2, UNIT, UNIT / 2),
+            Self::ToggleWide => {
+                let left = Self::rect(0, 0, two_thirds, UNIT);
+                if current == Some(left) {
+                    Self::rect(UNIT - two_thirds, 0, two_thirds, UNIT)
+                } else {
+                    left
+                }
+            }
+            Self::RightNarrow => Self::rect(two_thirds, 0, UNIT - two_thirds, UNIT),
+            Self::Maximize | Self::Restore => return None,
+        })
+    }
+}
+
 /// 컴포지터가 직접 하는 일
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
@@ -184,6 +227,7 @@ pub enum Builtin {
     /// 다른 앱의 윈도우를 모두 가린다
     HideOthers,
     ToggleFullscreen,
+    Tile(TileAction),
     CloseWindow,
     OpenTerminal,
     SwitchInputSource,
@@ -493,6 +537,14 @@ pub const DEFS: &[Def] = &[
         "<Control><Super>f",
         Builtin::ToggleFullscreen,
     ),
+    run("windows.tile-left", Category::Windows, "<Control><Alt>Left", Builtin::Tile(TileAction::Left)),
+    run("windows.tile-right", Category::Windows, "<Control><Alt>Right", Builtin::Tile(TileAction::Right)),
+    run("windows.tile-top", Category::Windows, "<Control><Alt>Up", Builtin::Tile(TileAction::Top)),
+    run("windows.tile-bottom", Category::Windows, "<Control><Alt>Down", Builtin::Tile(TileAction::Bottom)),
+    run("windows.tile-left-wide", Category::Windows, "<Control><Alt>e", Builtin::Tile(TileAction::ToggleWide)),
+    run("windows.tile-right-narrow", Category::Windows, "<Control><Alt>g", Builtin::Tile(TileAction::RightNarrow)),
+    run("windows.maximize", Category::Windows, "<Control><Alt>Return", Builtin::Tile(TileAction::Maximize)),
+    run("windows.restore", Category::Windows, "<Control><Alt>r", Builtin::Tile(TileAction::Restore)),
     // 리눅스에서 익숙한 키
     run(
         "windows.close",
@@ -1119,6 +1171,9 @@ pub fn check(
     }
     let accel =
         Accel::parse(accelerator).ok_or_else(|| format!("invalid accelerator {accelerator:?}"))?;
+    if accel.key == Keysym::BackSpace && accel.mods.ctrl && accel.mods.alt {
+        return Err("Ctrl+Alt+Backspace is reserved for exiting the session".into());
+    }
     // 수정 키만으로 된 조합은 입력 소스 전환에만 쓴다 (Windows의 Ctrl+Shift처럼)
     if accel.is_modifiers_only() && info.category != Category::Input.id() {
         return Err(format!(
@@ -1174,6 +1229,46 @@ pub fn reset(prefs: &mut BTreeMap<String, ShortcutPref>, category: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_layout_bindings_leave_fullscreen_and_reserved_exit_distinct() {
+        let shortcuts = Shortcuts::new(&BTreeMap::new());
+        let lookup = |text| shortcuts.lookup(accel(text), Place::default());
+        for (key, action) in [
+            ("<Control><Alt>Left", TileAction::Left),
+            ("<Control><Alt>Right", TileAction::Right),
+            ("<Control><Alt>Up", TileAction::Top),
+            ("<Control><Alt>Down", TileAction::Bottom),
+            ("<Control><Alt>e", TileAction::ToggleWide),
+            ("<Control><Alt>g", TileAction::RightNarrow),
+            ("<Control><Alt>Return", TileAction::Maximize),
+            ("<Control><Alt>r", TileAction::Restore),
+        ] {
+            assert_eq!(lookup(key), Some(Hit::Run(Builtin::Tile(action))));
+        }
+        assert_eq!(lookup("<Control><Super>f"), Some(Hit::Run(Builtin::ToggleFullscreen)));
+        assert!(check(&shortcuts.info(), "windows.restore", "<Control><Alt>BackSpace", true).is_err());
+    }
+
+    #[test]
+    fn wide_shortcut_alternates_edges_without_changing_the_fraction_or_the_narrow_shortcut() {
+        let shortcuts = Shortcuts::new(&BTreeMap::new());
+        let action = |key| match shortcuts.lookup(accel(key), Place::default()) {
+            Some(Hit::Run(Builtin::Tile(action))) => action,
+            other => panic!("expected a tile action, got {other:?}"),
+        };
+        let wide = action("<Control><Alt>e");
+        let narrow = action("<Control><Alt>g");
+        let first = wide.rectangle(None).unwrap();
+        let second = wide.rectangle(Some(first)).unwrap();
+        assert_eq!((first.x, first.w), (0, 667));
+        assert_eq!((second.x, second.w), (333, 667));
+        assert_eq!(wide.rectangle(Some(second)), Some(first));
+
+        let third = narrow.rectangle(Some(second)).unwrap();
+        assert_eq!((third.x, third.w), (667, 333));
+        assert_eq!(wide.rectangle(Some(third)), Some(first));
+    }
 
     fn accel(text: &str) -> Accel {
         Accel::parse(text).unwrap_or_else(|| panic!("{text:?} does not parse"))

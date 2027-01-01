@@ -15,10 +15,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{
-            fs::PermissionsExt,
-            net::{UnixListener, UnixStream},
-        },
+        unix::net::{UnixListener, UnixStream},
     },
     path::PathBuf,
     sync::{
@@ -62,6 +59,10 @@ use crate::{
 
 pub const SOCKET_FILENAME: &str = "bunt-cross-screen.sock";
 pub const VIDEO_SOCKET_FILENAME: &str = "bunt-cross-screen-video.sock";
+pub const GREETER_SOCKET_DIR: &str = "/run/buntos/cross-screen";
+pub const GREETER_SOCKET_FILENAME: &str = "greeter.sock";
+pub const GREETER_SOCKET_ENV: &str = "BUNT_CROSS_SCREEN_GREETER_SOCKET";
+pub const TRUSTED_CROSS_SCREEN_GROUP: &str = "bunt-cross-screen";
 const MAX_LINE_BYTES: usize = 16_384;
 const BCSV_MAGIC: [u8; 4] = *b"BCSV";
 const BCSV_HEADER_BYTES: usize = 40;
@@ -158,6 +159,8 @@ pub struct CompositorIpcStateDto {
     pub pointer_grabbed_by_local: bool,
     pub remote_active: bool,
     pub latched_revoke_reason: Option<RevokeReason>,
+    #[serde(default)]
+    pub active_file_dnd: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +328,7 @@ struct ActiveVideoTap {
 
 #[derive(Default)]
 pub struct CrossScreenState {
+    is_greeter: bool,
     active: bool,
     remote_held_xkb_keys: BTreeSet<u32>,
     remote_held_buttons: BTreeSet<u32>,
@@ -340,6 +344,10 @@ pub struct CrossScreenState {
 }
 
 impl CrossScreenState {
+    pub fn is_greeter(&self) -> bool {
+        self.is_greeter
+    }
+
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -352,33 +360,58 @@ impl CrossScreenState {
         self.remote_held_buttons.contains(&button)
     }
 
+    pub(crate) fn has_remote_holds(&self) -> bool {
+        !self.remote_held_xkb_keys.is_empty()
+            || !self.remote_held_buttons.is_empty()
+            || self.remote_scroll_active
+    }
+
     pub fn has_active_video_tap(&self) -> bool { self.video_tap.is_some() }
 
     pub fn wants_video_frame(&self) -> bool {
-        self.video_tap.as_ref().is_some_and(|tap| {
-            !tap.mailbox.peer_closed.load(Ordering::Relaxed)
-                && (tap.pending_frame || tap.force_keyframe)
-        })
+        !self.is_greeter
+            && self.video_tap.as_ref().is_some_and(|tap| {
+                !tap.mailbox.peer_closed.load(Ordering::Relaxed)
+                    && (tap.pending_frame || tap.force_keyframe)
+            })
     }
 
-    pub fn start(loop_handle: &LoopHandle<'static, BuntState>) -> Self {
-        let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
-            return Self::default();
-        };
-        let sock_path = runtime_dir.join(SOCKET_FILENAME);
-        let _ = fs::remove_file(&sock_path);
+    fn resolve_control_socket_path(is_greeter: bool) -> Option<(PathBuf, bool)> {
+        if is_greeter {
+            if let Some(explicit) = std::env::var_os(GREETER_SOCKET_ENV)
+                && !explicit.is_empty()
+            {
+                return Some((PathBuf::from(explicit), true));
+            }
+            let shared_dir = std::path::Path::new(GREETER_SOCKET_DIR);
+            if shared_dir.is_dir() {
+                return Some((shared_dir.join(GREETER_SOCKET_FILENAME), true));
+            }
+        }
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|d| (PathBuf::from(d).join(SOCKET_FILENAME), false))
+    }
 
-        let listener = match UnixListener::bind(&sock_path) {
+    pub fn start(loop_handle: &LoopHandle<'static, BuntState>, is_greeter: bool) -> Self {
+        let mut base = Self::default();
+        base.is_greeter = is_greeter;
+        let Some((sock_path, allow_trusted_group)) = Self::resolve_control_socket_path(is_greeter)
+        else {
+            return base;
+        };
+
+        let listener = match bind_restricted_unix_listener(&sock_path, allow_trusted_group) {
             Ok(l) => l,
             Err(err) => {
                 tracing::warn!("cross-screen: failed to bind {}: {err}", sock_path.display());
-                return Self::default();
+                return base;
             }
         };
-        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
         if let Err(err) = listener.set_nonblocking(true) {
             tracing::warn!("cross-screen: set_nonblocking failed: {err}");
-            return Self::default();
+            let _ = fs::remove_file(&sock_path);
+            return base;
         }
 
         let res = loop_handle.insert_source(
@@ -399,49 +432,58 @@ impl CrossScreenState {
         );
         if let Err(err) = res {
             tracing::warn!("cross-screen: failed to register listener source: {}", err.error);
-            return Self::default();
+            let _ = fs::remove_file(&sock_path);
+            return base;
         }
 
-        let mut st = Self::default();
-        st.socket_path = Some(sock_path);
+        base.socket_path = Some(sock_path);
 
-        let video_sock_path = runtime_dir.join(VIDEO_SOCKET_FILENAME);
-        let _ = fs::remove_file(&video_sock_path);
-        match UnixListener::bind(&video_sock_path) {
-            Ok(vlistener) => {
-                let _ = fs::set_permissions(&video_sock_path, fs::Permissions::from_mode(0o600));
-                if vlistener.set_nonblocking(true).is_ok() {
-                    if loop_handle
-                        .insert_source(
-                            Generic::new(vlistener, Interest::READ, Mode::Level),
-                            |_, vlistener, state| {
-                                loop {
-                                    match vlistener.accept() {
-                                        Ok((stream, _)) => {
-                                            state.accept_cross_screen_video_client(stream)
+        // Video tap socket is NEVER bound on the greeter compositor (pixels stay strictly private).
+        if !is_greeter
+            && let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        {
+            let video_sock_path = runtime_dir.join(VIDEO_SOCKET_FILENAME);
+            match bind_restricted_unix_listener(&video_sock_path, false) {
+                Ok(vlistener) => {
+                    if vlistener.set_nonblocking(true).is_ok() {
+                        if loop_handle
+                            .insert_source(
+                                Generic::new(vlistener, Interest::READ, Mode::Level),
+                                |_, vlistener, state| {
+                                    loop {
+                                        match vlistener.accept() {
+                                            Ok((stream, _)) => {
+                                                state.accept_cross_screen_video_client(stream)
+                                            }
+                                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                                break;
+                                            }
+                                            Err(_) => break,
                                         }
-                                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                                        Err(_) => break,
                                     }
-                                }
-                                Ok(PostAction::Continue)
-                            },
-                        )
-                        .is_ok()
-                    {
-                        st.video_socket_path = Some(video_sock_path);
+                                    Ok(PostAction::Continue)
+                                },
+                            )
+                            .is_ok()
+                        {
+                            base.video_socket_path = Some(video_sock_path);
+                        } else {
+                            let _ = fs::remove_file(&video_sock_path);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&video_sock_path);
                     }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "cross-screen: failed to bind video socket {}: {err}",
-                    video_sock_path.display()
-                );
+                Err(err) => {
+                    tracing::warn!(
+                        "cross-screen: failed to bind video socket {}: {err}",
+                        video_sock_path.display()
+                    );
+                }
             }
         }
 
-        st
+        base
     }
 }
 
@@ -462,7 +504,119 @@ impl Drop for CrossScreenState {
     }
 }
 
-pub fn verify_same_uid_peer(stream: &UnixStream) -> bool {
+fn bind_restricted_unix_listener(
+    sock_path: &std::path::Path,
+    allow_trusted_group: bool,
+) -> std::io::Result<UnixListener> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match fs::symlink_metadata(sock_path) {
+        Ok(existing) => {
+            if !existing.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to unlink non-socket at {}",
+                        sock_path.display()
+                    ),
+                ));
+            }
+            fs::remove_file(sock_path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let prev_umask = unsafe { libc::umask(0o177) };
+    let bind_res = UnixListener::bind(sock_path);
+    unsafe {
+        libc::umask(prev_umask);
+    }
+    let listener = bind_res?;
+
+    let c_path = CString::new(sock_path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in socket path")
+    })?;
+    let euid = unsafe { libc::geteuid() };
+    let bound_meta = fs::symlink_metadata(sock_path)?;
+    if !bound_meta.file_type().is_socket() || bound_meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "bound unix socket metadata mismatch",
+        ));
+    }
+
+    let path_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if path_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(sock_path);
+        return Err(err);
+    }
+
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _fd_guard = FdGuard(path_fd);
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(path_fd, &raw mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+        || st.st_uid != euid
+        || st.st_dev != bound_meta.dev()
+        || st.st_ino != bound_meta.ino()
+    {
+        let _ = fs::remove_file(sock_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "O_PATH inode verification failed on unix socket",
+        ));
+    }
+
+    let proc_fd_path = CString::new(format!("/proc/self/fd/{path_fd}")).unwrap();
+    if unsafe { libc::chmod(proc_fd_path.as_ptr(), 0o600) } != 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(sock_path);
+        return Err(err);
+    }
+
+    if allow_trusted_group && let Some(gid) = lookup_group_gid(TRUSTED_CROSS_SCREEN_GROUP) {
+        let empty = c"";
+        let chown_rc = unsafe {
+            libc::fchownat(
+                path_fd,
+                empty.as_ptr(),
+                u32::MAX,
+                gid,
+                libc::AT_EMPTY_PATH,
+            )
+        };
+        if chown_rc == 0 {
+            let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(path_fd, &raw mut st_after) } == 0
+                && (st_after.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+                && st_after.st_uid == euid
+                && st_after.st_gid == gid
+            {
+                let _ = unsafe { libc::chmod(proc_fd_path.as_ptr(), 0o660) };
+            }
+        }
+    }
+    Ok(listener)
+}
+
+fn read_peer_ucred(stream: &UnixStream) -> Option<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: u32::MAX,
@@ -478,15 +632,122 @@ pub fn verify_same_uid_peer(stream: &UnixStream) -> bool {
             &raw mut len,
         )
     };
-    rc == 0
-        && len == std::mem::size_of::<libc::ucred>() as libc::socklen_t
-        && cred.uid == unsafe { libc::geteuid() }
+    if rc == 0 && len == std::mem::size_of::<libc::ucred>() as libc::socklen_t {
+        Some(cred)
+    } else {
+        None
+    }
+}
+
+fn read_peer_supplementary_groups(stream: &UnixStream) -> Option<Vec<libc::gid_t>> {
+    const SO_PEERGROUPS_OPT: libc::c_int = 59;
+    let elem_bytes = std::mem::size_of::<libc::gid_t>();
+    let mut groups = vec![0 as libc::gid_t; 32];
+    let mut byte_len = (groups.len() * elem_bytes) as libc::socklen_t;
+    let mut rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PEERGROUPS_OPT,
+            groups.as_mut_ptr().cast(),
+            &raw mut byte_len,
+        )
+    };
+    if rc != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE)
+        && (byte_len as usize) <= 1024 * elem_bytes
+    {
+        let needed = (byte_len as usize) / elem_bytes;
+        groups.resize(needed.max(1), 0);
+        rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERGROUPS_OPT,
+                groups.as_mut_ptr().cast(),
+                &raw mut byte_len,
+            )
+        };
+    }
+    if rc == 0 {
+        groups.truncate((byte_len as usize) / elem_bytes);
+        Some(groups)
+    } else {
+        None
+    }
+}
+
+pub fn verify_same_uid_peer(stream: &UnixStream) -> bool {
+    read_peer_ucred(stream).is_some_and(|cred| cred.uid == unsafe { libc::geteuid() })
+}
+
+pub fn verify_control_peer(stream: &UnixStream, is_greeter: bool) -> bool {
+    let Some(cred) = read_peer_ucred(stream) else {
+        return false;
+    };
+    if cred.uid == unsafe { libc::geteuid() } {
+        return true;
+    }
+    if is_greeter {
+        let Some(trusted_gid) = lookup_group_gid(TRUSTED_CROSS_SCREEN_GROUP) else {
+            return false;
+        };
+        let supp = read_peer_supplementary_groups(stream).unwrap_or_default();
+        return is_authorized_greeter_peer_kernel_groups(
+            cred.uid,
+            cred.gid,
+            &supp,
+            trusted_gid,
+        );
+    }
+    false
+}
+
+fn is_authorized_greeter_peer_kernel_groups(
+    uid: libc::uid_t,
+    primary_gid: libc::gid_t,
+    supplementary_gids: &[libc::gid_t],
+    trusted_gid: libc::gid_t,
+) -> bool {
+    if !(1000..60_000).contains(&uid) {
+        return false;
+    }
+    primary_gid == trusted_gid || supplementary_gids.contains(&trusted_gid)
+}
+
+fn lookup_group_gid(group_name: &str) -> Option<libc::gid_t> {
+    use std::ffi::CString;
+    let c_name = CString::new(group_name).ok()?;
+    let mut buf_len = 4096usize;
+    while buf_len <= 65_536 {
+        let mut buf = vec![0u8; buf_len];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &raw mut grp,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &raw mut res,
+            )
+        };
+        if rc == 0 {
+            return (!res.is_null()).then_some(grp.gr_gid);
+        }
+        if rc == libc::ERANGE {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 impl BuntState {
     fn accept_cross_screen_video_client(&mut self, stream: UnixStream) {
-        if !verify_same_uid_peer(&stream) {
-            tracing::warn!("cross-screen-video: rejected peer with mismatched UID");
+        if self.cross_screen.is_greeter || !verify_same_uid_peer(&stream) {
+            tracing::warn!("cross-screen-video: rejected peer (greeter or mismatched UID)");
             return;
         }
         self.cross_screen_stop_video_stream(None);
@@ -701,7 +962,7 @@ impl BuntState {
             self.cross_screen_stop_video_stream(Some(VideoStopCode::Sleep));
             return;
         }
-        if self.session_lock.is_locked() {
+        if self.cross_screen.is_greeter || self.session_lock.is_locked() {
             self.cross_screen_stop_video_stream(Some(VideoStopCode::ScreenLocked));
             return;
         }
@@ -733,7 +994,7 @@ impl CrossScreenState {
         logical_h: i32,
         capture_mono_ms: u64,
     ) {
-        if !is_primary_output || protected_blocked {
+        if self.is_greeter || !is_primary_output || protected_blocked {
             return;
         }
         let Some(mode) = output.current_mode() else {
@@ -863,8 +1124,8 @@ impl CrossScreenState {
 
 impl BuntState {
     fn accept_cross_screen_client(&mut self, stream: UnixStream) {
-        if !verify_same_uid_peer(&stream) {
-            tracing::warn!("cross-screen: rejected peer with mismatched UID");
+        if !verify_control_peer(&stream, self.cross_screen.is_greeter) {
+            tracing::warn!("cross-screen: rejected unauthorized peer on control socket");
             return;
         }
         if stream.set_nonblocking(true).is_err() {
@@ -964,11 +1225,7 @@ impl BuntState {
             self.cross_screen_stop_video_stream(Some(code));
         }
 
-        if self.cross_screen.active
-            || !self.cross_screen.remote_held_xkb_keys.is_empty()
-            || !self.cross_screen.remote_held_buttons.is_empty()
-            || self.cross_screen.remote_scroll_active
-        {
+        if self.cross_screen.active || self.cross_screen.has_remote_holds() {
             self.cross_screen_release_holds_and_deactivate(Some(reason));
         }
     }
@@ -1009,25 +1266,22 @@ impl BuntState {
         }
     }
 
-    fn cross_screen_release_holds_and_deactivate(&mut self, latch_reason: Option<RevokeReason>) {
-        if let Some(tok) = self.cross_screen.lease_timer.take() {
-            self.loop_handle.remove(tok);
+    pub(crate) fn cross_screen_release_remote_holds_only(&mut self) {
+        if !self.cross_screen.has_remote_holds() {
+            return;
         }
-        self.cross_screen.lease_deadline = None;
-        if let Some(reason) = latch_reason {
-            self.cross_screen.latched_revoke_reason = Some(reason);
+        self.shift_tap.cancel();
+        let left_button = 0x110; // linux/input-event-codes.h: BTN_LEFT
+        if self.cross_screen.remote_held_buttons.contains(&left_button)
+            && !self.agent_guard.human.has_button(left_button)
+        {
+            self.cancel_zone_drag();
+            self.cancel_remote_screenshot_drag();
         }
-
-        let had_remote_activity = self.cross_screen.active
-            || !self.cross_screen.remote_held_xkb_keys.is_empty()
-            || !self.cross_screen.remote_held_buttons.is_empty()
-            || self.cross_screen.remote_scroll_active;
-
         let time = self.start_time.elapsed().as_millis() as u32;
-        if had_remote_activity && !self.cross_screen.remote_held_xkb_keys.is_empty() {
+        if !self.cross_screen.remote_held_xkb_keys.is_empty() {
             self.stop_key_repeat();
         }
-
         let keys: Vec<u32> = std::mem::take(&mut self.cross_screen.remote_held_xkb_keys)
             .into_iter()
             .collect();
@@ -1036,7 +1290,6 @@ impl BuntState {
                 self.inject_remote_xkb_key(Keycode::new(raw_xkb), false, time);
             }
         }
-
         let buttons: Vec<u32> = std::mem::take(&mut self.cross_screen.remote_held_buttons)
             .into_iter()
             .collect();
@@ -1064,11 +1317,24 @@ impl BuntState {
                     .stop(Axis::Vertical);
                 pointer.axis(self, frame);
             }
-            if had_remote_activity {
-                pointer.frame(self);
-            }
+            pointer.frame(self);
+        }
+    }
+
+    fn cross_screen_release_holds_and_deactivate(&mut self, latch_reason: Option<RevokeReason>) {
+        if let Some(tok) = self.cross_screen.lease_timer.take() {
+            self.loop_handle.remove(tok);
+        }
+        self.cross_screen.lease_deadline = None;
+        if let Some(reason) = latch_reason {
+            self.cross_screen.latched_revoke_reason = Some(reason);
         }
 
+        self.cross_screen_release_remote_holds_only();
+
+        if self.cross_screen.active {
+            self.shift_tap.cancel();
+        }
         self.cross_screen.active = false;
         if self.input_devices.set_remote_pointer_active(false) {
             self.queue_redraw_all();
@@ -1095,27 +1361,61 @@ impl BuntState {
             portrait: h > w,
             pointer_x: pos.x,
             pointer_y: pos.y,
-            screen_locked: self.session_lock.is_locked(),
+            screen_locked: self.session_lock.is_locked() || self.cross_screen.is_greeter,
             auth_dialog_open: self.auth_dialog_open(),
             touch_active: self.touch.fingers_down(),
-            pointer_grabbed_by_local: self.screenshot_area.is_some()
-                || self.agent_guard.human.has_any_button(),
+            pointer_grabbed_by_local: self.agent_guard.human.has_any_button(),
             remote_active: self.cross_screen.active,
             latched_revoke_reason: self.cross_screen.latched_revoke_reason,
+            active_file_dnd: !self.session_lock.is_locked()
+                && !self.cross_screen.is_greeter
+                && !self.auth_dialog_open()
+                && self.active_file_dnd,
+        }
+    }
+
+    fn note_cross_screen_input_activity(&mut self) -> bool {
+        let was_blanked = self.idle.blanked;
+        if !self.idle.sleeping {
+            self.idle_wake();
+        }
+        was_blanked
+    }
+
+    fn ensure_greeter_or_lock_keyboard_focus(
+        &mut self,
+        pos: Point<f64, smithay::utils::Logical>,
+    ) {
+        if self.session_lock.is_locked() {
+            self.focus_lock_surface_at(pos);
+            return;
+        }
+        if self.cross_screen.is_greeter
+            && self
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_none()
+        {
+            let target = self
+                .space
+                .element_under(pos)
+                .map(|(w, _)| w.clone())
+                .or_else(|| self.space.elements().last().cloned());
+            if let Some(window) = target {
+                self.focus_window(&window, SERIAL_COUNTER.next_serial());
+            }
         }
     }
 
     fn check_enter_guard(&self) -> Option<EnterRejectReason> {
-        if self.session_lock.is_locked() || self.idle.sleeping {
+        if self.idle.sleeping {
             return Some(EnterRejectReason::ScreenLocked);
-        }
-        if self.auth_dialog_open() {
-            return Some(EnterRejectReason::AuthDialog);
         }
         if self.touch.fingers_down() {
             return Some(EnterRejectReason::TouchActive);
         }
-        if self.screenshot_area.is_some() || self.agent_guard.human.has_any_button() {
+        if self.agent_guard.human.has_any_button() {
             return Some(EnterRejectReason::Busy);
         }
         None
@@ -1128,14 +1428,6 @@ impl BuntState {
         if self.idle.sleeping {
             self.cross_screen_preempt(RevokeReason::Sleep);
             return Some(RevokeReason::Sleep);
-        }
-        if self.session_lock.is_locked() {
-            self.cross_screen_preempt(RevokeReason::ScreenLocked);
-            return Some(RevokeReason::ScreenLocked);
-        }
-        if self.auth_dialog_open() {
-            self.cross_screen_preempt(RevokeReason::AuthDialog);
-            return Some(RevokeReason::AuthDialog);
         }
         if self.touch.fingers_down() {
             self.cross_screen_preempt(RevokeReason::TouchOverride);
@@ -1173,7 +1465,11 @@ impl BuntState {
                         reject_reason: Some(reason),
                     };
                 }
+                let _ = self.note_cross_screen_input_activity();
                 self.cross_screen.latched_revoke_reason = None;
+                if !self.cross_screen.active {
+                    self.shift_tap.cancel();
+                }
                 self.cross_screen.active = true;
                 if self.input_devices.set_remote_pointer_active(true) {
                     self.queue_redraw_all();
@@ -1200,6 +1496,7 @@ impl BuntState {
                     .get_pointer()
                     .map(|p| p.current_location())
                     .unwrap_or(clamped);
+                self.ensure_greeter_or_lock_keyboard_focus(actual);
                 CompositorIpcResponse::Entered {
                     ok: true,
                     x: actual.x,
@@ -1217,15 +1514,27 @@ impl BuntState {
             }
             CompositorIpcRequest::SetActive { active, lease_ms } => {
                 if active {
-                    if self.check_protected_guard_before_inject(false).is_some() {
+                    if self.check_enter_guard().is_some() {
+                        self.cross_screen_release_holds_and_deactivate(None);
                         return CompositorIpcResponse::Ok;
                     }
+                    let _ = self.note_cross_screen_input_activity();
                     self.cross_screen.latched_revoke_reason = None;
+                    if !self.cross_screen.active {
+                        self.shift_tap.cancel();
+                    }
                     self.cross_screen.active = true;
                     if self.input_devices.set_remote_pointer_active(true) {
                         self.queue_redraw_all();
                     }
-                    let _ = self.arm_cross_screen_lease_timer(lease_ms);
+                    if self.arm_cross_screen_lease_timer(lease_ms) {
+                        let cur = self
+                            .seat
+                            .get_pointer()
+                            .map(|p| p.current_location())
+                            .unwrap_or_default();
+                        self.ensure_greeter_or_lock_keyboard_focus(cur);
+                    }
                 } else {
                     self.cross_screen_release_holds_and_deactivate(None);
                 }
@@ -1235,6 +1544,7 @@ impl BuntState {
                 if self.check_protected_guard_before_inject(true).is_some() {
                     return CompositorIpcResponse::Warped { x, y };
                 }
+                let _ = self.note_cross_screen_input_activity();
                 let from = self
                     .seat
                     .get_pointer()
@@ -1273,6 +1583,7 @@ impl BuntState {
                         revoked_reason: Some(reason),
                     };
                 }
+                let _ = self.note_cross_screen_input_activity();
                 let from = self
                     .seat
                     .get_pointer()
@@ -1322,6 +1633,7 @@ impl BuntState {
                         revoked_reason: Some(reason),
                     };
                 }
+                let _ = self.note_cross_screen_input_activity();
                 let from = self
                     .seat
                     .get_pointer()
@@ -1354,6 +1666,21 @@ impl BuntState {
                         revoked_reason: Some(reason),
                     };
                 }
+                let was_blanked = self.note_cross_screen_input_activity();
+                if was_blanked && pressed {
+                    return CompositorIpcResponse::Applied {
+                        applied: true,
+                        revoked_reason: None,
+                    };
+                }
+                if pressed {
+                    let loc = self
+                        .seat
+                        .get_pointer()
+                        .map(|p| p.current_location())
+                        .unwrap_or_default();
+                    self.ensure_greeter_or_lock_keyboard_focus(loc);
+                }
                 let code = button.evdev_code();
                 let was_remote = self.cross_screen.remote_held_buttons.contains(&code);
                 let held_by_human = self.agent_guard.human.has_button(code);
@@ -1385,6 +1712,7 @@ impl BuntState {
                         revoked_reason: Some(reason),
                     };
                 }
+                let _ = self.note_cross_screen_input_activity();
                 let Some(pointer) = self.seat.get_pointer() else {
                     return CompositorIpcResponse::Applied {
                         applied: false,
@@ -1404,6 +1732,7 @@ impl BuntState {
                     frame = frame.stop(Axis::Horizontal).stop(Axis::Vertical);
                     self.cross_screen.remote_scroll_active = false;
                 } else if dx != 0.0 || dy != 0.0 {
+                    self.shift_tap.cancel();
                     self.cross_screen.remote_scroll_active = true;
                 }
                 pointer.axis(self, frame);
@@ -1423,10 +1752,28 @@ impl BuntState {
                         revoked_reason: Some(reason),
                     };
                 }
+                let was_blanked = self.note_cross_screen_input_activity();
+                if was_blanked && pressed {
+                    return CompositorIpcResponse::Applied {
+                        applied: true,
+                        revoked_reason: None,
+                    };
+                }
+                if pressed {
+                    let loc = self
+                        .seat
+                        .get_pointer()
+                        .map(|p| p.current_location())
+                        .unwrap_or_default();
+                    self.ensure_greeter_or_lock_keyboard_focus(loc);
+                }
                 let raw_xkb = evdev_code.saturating_add(EVDEV_OFFSET);
                 let was_remote = self.cross_screen.remote_held_xkb_keys.contains(&raw_xkb);
                 let held_by_human = self.agent_guard.human.has_key(raw_xkb);
                 if pressed {
+                    if !was_remote {
+                        self.shift_tap.cancel();
+                    }
                     self.cross_screen.remote_held_xkb_keys.insert(raw_xkb);
                 } else {
                     self.cross_screen.remote_held_xkb_keys.remove(&raw_xkb);
@@ -1492,12 +1839,48 @@ fn write_all_nonblocking_with_poll(sock: &mut UnixStream, mut data: &[u8]) -> st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn verify_same_uid_peer_accepts_own_uid_socketpair() {
         let (a, b) = UnixStream::pair().expect("socketpair");
         assert!(verify_same_uid_peer(&a));
         assert!(verify_same_uid_peer(&b));
+        assert!(verify_control_peer(&a, false));
+        assert!(verify_control_peer(&b, true));
+    }
+
+    #[test]
+    fn greeter_peer_group_gate_rejects_root_system_and_non_members() {
+        assert!(!is_authorized_greeter_peer_kernel_groups(0, 990, &[990], 990));
+        assert!(!is_authorized_greeter_peer_kernel_groups(996, 990, &[990], 990));
+        assert!(!is_authorized_greeter_peer_kernel_groups(65_534, 990, &[990], 990));
+        assert!(!is_authorized_greeter_peer_kernel_groups(1000, 1000, &[27, 44], 990));
+        assert!(is_authorized_greeter_peer_kernel_groups(1000, 990, &[], 990));
+        assert!(is_authorized_greeter_peer_kernel_groups(1000, 1000, &[27, 990], 990));
+
+        let (a, b) = UnixStream::pair().expect("socketpair");
+        assert!(read_peer_supplementary_groups(&a).is_some());
+        drop(b);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bunt_cs_sock_perm_test_{}.sock",
+            std::process::id()
+        ));
+        let listener = bind_restricted_unix_listener(&tmp, false).expect("bind 0600");
+        let mode = fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(listener);
+        let _ = fs::remove_file(&tmp);
+
+        let non_sock = std::env::temp_dir().join(format!(
+            "bunt_cs_non_sock_test_{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&non_sock, b"keep").unwrap();
+        assert!(bind_restricted_unix_listener(&non_sock, false).is_err());
+        assert_eq!(fs::read(&non_sock).unwrap(), b"keep");
+        let _ = fs::remove_file(&non_sock);
     }
 
     #[test]

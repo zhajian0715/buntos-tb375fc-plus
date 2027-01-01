@@ -281,6 +281,7 @@ impl BuntState {
     /// 잠자기 직전 (logind PrepareForSleep): 잠그고, 잠금 화면을 모든 화면에 낸 뒤 잠자기를 늦추던 logind 잠금을
     /// 놓는다. 깨어난 화면에 잠그기 전의 앱이 보이지 않고, 깨면 잠금 화면이 곧바로 보인다
     pub fn lock_before_sleep(&mut self) {
+        self.shift_tap.cancel();
         self.cross_screen_preempt(crate::cross_screen::RevokeReason::Sleep);
         // 시스템 설정에서 「잠그지 않음」을 고르면 잠들 때도 잠그지 않는다 (macOS의 「잠자기 후 암호 요구: 안 함」)
         if crate::idle::lock_delay(self.prefs.lock_after_blank_secs)
@@ -316,6 +317,8 @@ impl BuntState {
     /// 컴포지터 쪽 잠금: 하던 일(앱 전환, 스크린샷 영역, 메뉴, 창 끌기)을 그만두고 키보드와 포인터를 앱에서 뗀다.
     /// 이 순간부터 앱 창과 셸을 그리지 않는다
     fn enter_locked(&mut self) {
+        self.shift_tap.cancel();
+        self.cancel_zone_drag();
         self.cross_screen_preempt(crate::cross_screen::RevokeReason::ScreenLocked);
         self.finish_switching();
         self.cancel_screenshot();
@@ -379,11 +382,13 @@ impl BuntState {
             return;
         };
         tracing::info!("unlocked the screen after {:?}", locked.since.elapsed());
+        self.shift_tap.cancel();
         self.session_lock.release_sleep = None;
         if let Some(token) = self.session_lock.client.restart.take() {
             self.loop_handle.remove(token);
         }
         self.session_lock.client.failures = 0;
+        self.cross_screen_release_remote_holds_only();
         if let Some(keyboard) = self.seat.get_keyboard() {
             let previous = locked.previous_focus.filter(Resource::is_alive);
             keyboard.set_focus(self, previous, SERIAL_COUNTER.next_serial());
@@ -695,7 +700,7 @@ impl BuntState {
     /// 잠긴 동안 그 단축키를 할지 (input.rs의 on_keyboard). 하지 않는 키는 단축키로 옮기지 않고 잠금 화면에
     /// 그대로 보낸다
     pub fn allowed_while_locked(&self, hit: &Hit) -> bool {
-        !self.session_lock.is_locked()
+        (!self.session_lock.is_locked() && !self.cross_screen.is_greeter())
             || matches!(hit, Hit::Run(builtin) if runs_while_locked(*builtin))
     }
 }

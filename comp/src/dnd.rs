@@ -63,7 +63,7 @@ impl DndIcon {
 impl ClientDndGrabHandler for BuntState {
     fn started(
         &mut self,
-        _source: Option<WlDataSource>,
+        source: Option<WlDataSource>,
         icon: Option<WlSurface>,
         seat: Seat<Self>,
     ) {
@@ -79,11 +79,20 @@ impl ClientDndGrabHandler for BuntState {
             self.flush_touch_resampler(None);
         }
         self.dnd_icon = icon.map(|surface| DndIcon::new(surface, touch_slot));
+        self.active_file_dnd = source.as_ref().is_some_and(|src| {
+            smithay::wayland::selection::data_device::with_source_metadata(src, |meta| {
+                meta.mime_types.iter().any(|m| {
+                    m == "text/uri-list" || m == "x-special/gnome-copied-files"
+                })
+            })
+            .unwrap_or(false)
+        });
         self.queue_redraw_all();
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.dnd_icon = None;
+        self.active_file_dnd = false;
         self.queue_redraw_all();
     }
 }

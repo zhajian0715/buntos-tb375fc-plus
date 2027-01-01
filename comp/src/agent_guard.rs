@@ -111,6 +111,10 @@ impl HumanInput {
         self.keys.contains(&code)
     }
 
+    pub(crate) fn has_any_key(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn has_button(&self, button: u32) -> bool {
         self.buttons.contains(&button)
     }

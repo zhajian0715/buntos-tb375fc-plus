@@ -47,6 +47,8 @@ pub struct Prefs {
     /// 기본값과 다르게 바꾼 단축키 (단축키 ID → 값)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<String, ShortcutPref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_layouts: Option<String>,
 }
 
 /// 바꾼 단축키 하나. 키가 비면 키를 지운 것이다
@@ -207,22 +209,22 @@ impl Prefs {
 
     /// 파일에 쓴다. 쓰는 도중에 꺼져도 앞 내용이 남도록 임시 파일에 쓴 뒤 이름을 바꾼다
     pub fn save(&self) {
-        let Some(path) = Self::path() else {
-            return;
-        };
-        let result = toml::to_string(self)
-            .map_err(std::io::Error::other)
-            .and_then(|text| {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let temporary = path.with_extension("toml.tmp");
-                std::fs::write(&temporary, text)?;
-                std::fs::rename(&temporary, &path)
-            });
-        if let Err(err) = result {
-            tracing::warn!("failed to save {}: {err}", path.display());
+        if let Err(err) = self.try_save() {
+            tracing::warn!("failed to save compositor preferences: {err}");
         }
+    }
+
+    pub(crate) fn try_save(&self) -> std::io::Result<()> {
+        let path = Self::path().ok_or_else(|| {
+            std::io::Error::new(ErrorKind::NotFound, "no user configuration directory")
+        })?;
+        let text = toml::to_string(self).map_err(std::io::Error::other)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temporary = path.with_extension("toml.tmp");
+        std::fs::write(&temporary, text)?;
+        std::fs::rename(&temporary, path)
     }
 
     pub fn output(&self, name: &str) -> Option<&OutputPrefs> {
@@ -269,6 +271,11 @@ mod tests {
         prefs.output_mut("Virtual-1").scale = Some(2.0);
         prefs.output_mut("Virtual-2").position = Some((-1920, 120));
         prefs.primary_output = Some("Virtual-1".into());
+        let mut layouts = bunt_layout::Layouts::default();
+        assert!(layouts.set_active(false, 1));
+        let duplicate = layouts.duplicate(layouts.active_index(true), "办公 — 双窗口");
+        assert!(layouts.set_active(true, duplicate));
+        prefs.tile_layouts = Some(serde_json::to_string(&layouts).unwrap());
         prefs.shortcuts.insert(
             "app.copy".into(),
             ShortcutPref {

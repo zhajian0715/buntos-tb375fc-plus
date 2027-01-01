@@ -7,6 +7,8 @@
 //! 자동으로 Dock 가리기는 macOS의 켜고 끄는 "자동으로 Dock 가리기와 보기" 대신 숨는 때를 고른다.
 //! 기본 웹 브라우저는 기본 앱 페이지와 같은 값이다
 
+mod window_layouts;
+
 use std::rc::Rc;
 
 use gtk4::{self as gtk, prelude::*};
@@ -42,6 +44,16 @@ pub fn build(context: &Rc<Context>) -> gtk::Widget {
         &tr.get("desktop-dock-description"),
         None,
     ));
+
+    let layouts = widgets::group(&column, None, Some(&tr.get("window-layouts-intro")));
+    let edit_layouts = gtk::Button::with_label(&tr.get("window-layouts-open"));
+    let page = context.clone();
+    edit_layouts.connect_clicked(move |_| {
+        if let Some(parent) = page.window() {
+            window_layouts::open(&parent, &page.tr);
+        }
+    });
+    layouts.append(&widgets::row(&tr.get("window-layouts-title"), &edit_layouts));
 
     match shell_settings() {
         Some(settings) => {

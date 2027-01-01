@@ -90,8 +90,8 @@ use smithay::{
                 WlrLayerSurfaceUserData,
             },
             xdg::{
-                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-                XdgToplevelSurfaceData,
+                PopupSurface, PositionerState, SurfaceCachedState, ToplevelState, ToplevelSurface,
+                XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
                 dialog::{XdgDialogHandler, XdgDialogState},
             },
         },
@@ -110,7 +110,7 @@ use crate::{
     dbus::{self, Request},
     grabs::{MoveSurfaceGrab, ResizeSurfaceGrab, handle_resize_commit},
     ime::{InputMethodProcess, Preedit},
-    input::ModifierChord,
+    input::{ModifierChord, ShiftTap},
     minimize,
     panels::{self, Bar, BarInput, Edge, Fill, Panels, Reveal},
     prefs::{KeyRepeat, PointerPrefs, Prefs, TouchpadPrefs},
@@ -140,6 +140,14 @@ const REFILL_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 /// 최대화하기 전 창의 위치와 크기. 창의 사용자 데이터에 둔다.
 #[derive(Default)]
 struct RestoreGeometry(RefCell<Option<Rectangle<i32, Logical>>>);
+
+/// A normalized zone survives changes to the output's usable area.
+#[derive(Default)]
+struct WindowTile(Cell<Option<bunt_layout::Rect>>);
+
+/// Floating geometry captured before this drag unsnapped the window.
+#[derive(Default)]
+struct DragRestore(Cell<Option<Rectangle<i32, Logical>>>);
 
 /// 아직 자리를 정하지 않은 새 창. 첫 버퍼가 와서 크기를 알면 자리를 정한다.
 struct PendingPlacement(Cell<bool>);
@@ -174,10 +182,15 @@ pub struct BuntState {
     pub cursor_status: CursorImageStatus,
     /// 앱이 끄는 중인 것의 아이콘 (dnd.rs). 끌기가 끝나면 비운다
     pub dnd_icon: Option<crate::dnd::DndIcon>,
+    /// True while a client DnD grab advertising `text/uri-list` is active (never exposed on lock/greeter/auth).
+    pub active_file_dnd: bool,
     /// 컴포지터가 가로챈 단축키의 키. 뗄 때도 앱에 보내지 않는다
     pub suppressed_keys: Vec<u32>,
     /// 키보드 단축키 (표와 시스템 설정에서 바꾼 값)
     pub shortcuts: Shortcuts,
+    pub(crate) tile_layouts: bunt_layout::Layouts,
+    pub(crate) zone_drag: crate::zone_drag::ZoneDrag,
+    pub(crate) zone_render_ids: Vec<smithay::backend::renderer::element::Id>,
     /// 앱에 옮겨 보낸 단축키를 누르고 있는 동안 되풀이하는 타이머
     pub key_repeat: Option<RegistrationToken>,
     /// Caps Lock 키로 입력 소스를 바꿀 때 그 키를 누르고 있는 상태와, 길게 누른 것을 아는 타이머 (caps_lock.rs)
@@ -191,6 +204,7 @@ pub struct BuntState {
     pub idle: crate::idle::Idle,
     /// 수정 키만 누르는 중 (⌃⇧ 같은 조합 단축키)
     pub modifier_chord: Option<ModifierChord>,
+    pub(crate) shift_tap: ShiftTap,
     /// 키 처리가 끝난 뒤 할 수정 키 조합 단축키
     pub chord_hit: Option<Builtin>,
     /// 앱이 단축키를 막아 둔 표면 (zwp_keyboard_shortcuts_inhibit). 시스템 설정이 키를 받아 적을 때 쓴다
@@ -303,6 +317,13 @@ impl BuntState {
 
         let prefs = Prefs::load();
         let shortcuts = Shortcuts::new(&prefs.shortcuts);
+        let tile_layouts: bunt_layout::Layouts = prefs
+            .tile_layouts
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<bunt_layout::Layouts>(value).ok())
+            .filter(|layouts| layouts.validate().is_ok())
+            .unwrap_or_default();
+        let tile_layouts_json = serde_json::to_string(&tile_layouts)?;
         let repeat = prefs.keyboard.unwrap_or(KeyRepeat {
             delay: config.keyboard.repeat_delay.max(0) as u32,
             rate: config.keyboard.repeat_rate.max(0) as u32,
@@ -335,6 +356,7 @@ impl BuntState {
             snapshot.repeat_delay = repeat.delay;
             snapshot.repeat_rate = repeat.rate;
             snapshot.shortcuts = shortcuts.info();
+            snapshot.tile_layouts = tile_layouts_json;
         });
         let (input_method_exited, exited_channel) = channel::channel();
         loop_handle
@@ -381,7 +403,14 @@ impl BuntState {
         let osk = crate::osk::OskState::new(&dh);
         let candidates = crate::candidates::CandidateState::new(&dh);
         let agent_guard = crate::agent_guard::AgentGuard::new(config.agent.yield_ms);
-        let cross_screen = crate::cross_screen::CrossScreenState::start(&loop_handle);
+        let is_greeter = config.session.exit_with_shell
+            && config
+                .session
+                .shell
+                .first()
+                .is_some_and(|s| s == "bunt-greeter" || s.ends_with("/bunt-greeter"));
+        let cross_screen =
+            crate::cross_screen::CrossScreenState::start(&loop_handle, is_greeter);
 
         Ok(Self {
             config,
@@ -405,8 +434,12 @@ impl BuntState {
             seat,
             cursor_status: CursorImageStatus::default_named(),
             dnd_icon: None,
+            active_file_dnd: false,
             suppressed_keys: Vec::new(),
             shortcuts,
+            tile_layouts,
+            zone_drag: crate::zone_drag::ZoneDrag::default(),
+            zone_render_ids: Vec::new(),
             key_repeat: None,
             caps_key: crate::caps_lock::CapsKey::default(),
             caps_timer: None,
@@ -414,6 +447,7 @@ impl BuntState {
             lid: crate::lid::Lid::default(),
             idle: crate::idle::Idle::with_stay_awake(prefs.stay_awake.unwrap_or(false)),
             modifier_chord: None,
+            shift_tap: ShiftTap::default(),
             chord_hit: None,
             keyboard_shortcuts_inhibit_state,
             recent: Vec::new(),
@@ -1455,9 +1489,12 @@ impl BuntState {
             if let Some(usable) = self.window_area_on(&output, Fill::Normal) {
                 toplevel.with_pending_state(|state| state.bounds = Some(usable.size));
             }
-            if let Some(area) = self.filled_area(&output, toplevel) {
+            if let Some(area) = self.filled_area(&output, window, toplevel) {
                 toplevel.with_pending_state(|state| state.size = Some(area.size));
                 self.space.map_element(window.clone(), area.loc, false);
+            } else if Self::tile_spec(window).is_some() {
+                self.restore_floating(window, toplevel, false);
+                continue;
             }
             if toplevel.is_initial_configure_sent() {
                 toplevel.send_pending_configure();
@@ -1473,26 +1510,81 @@ impl BuntState {
     fn filled_area(
         &self,
         output: &Output,
+        window: &Window,
         toplevel: &ToplevelSurface,
     ) -> Option<Rectangle<i32, Logical>> {
         match Self::fill_of(toplevel) {
             Fill::Normal => {
-                let side = Self::tile_side_of(toplevel)?;
+                let spec = Self::tile_spec(window)?;
                 let usable = self.window_area_on(output, Fill::Normal)?;
-                Some(tiled_area(usable, side))
+                Self::tile_limits(window)?.resolve(usable, spec)
             }
             fill => self.window_area_on(output, fill),
         }
     }
 
-    pub(crate) fn tile_side_of(toplevel: &ToplevelSurface) -> Option<TileSide> {
-        let left = Self::has_state(toplevel, xdg_toplevel::State::TiledLeft);
-        let right = Self::has_state(toplevel, xdg_toplevel::State::TiledRight);
-        match (left, right) {
-            (true, false) => Some(TileSide::Left),
-            (false, true) => Some(TileSide::Right),
-            _ => None,
+    fn tile_spec(window: &Window) -> Option<bunt_layout::Rect> {
+        window.user_data().get::<WindowTile>().and_then(|tile| tile.0.get())
+    }
+
+    fn clear_tile(window: &Window, pending: &mut ToplevelState) {
+        if let Some(tile) = window.user_data().get::<WindowTile>() {
+            tile.0.set(None);
         }
+        for state in [
+            xdg_toplevel::State::TiledLeft,
+            xdg_toplevel::State::TiledRight,
+            xdg_toplevel::State::TiledTop,
+            xdg_toplevel::State::TiledBottom,
+        ] {
+            pending.states.unset(state);
+        }
+    }
+
+    pub(crate) fn tile_zone_work_area(
+        &self,
+        at: Point<f64, Logical>,
+    ) -> Option<(Rectangle<i32, Logical>, bool)> {
+        let output = self.space.output_under(at).next()?;
+        let screen = self.space.output_geometry(output)?;
+        let usable = self.window_area_on(output, Fill::Normal)?;
+        Some((usable, screen.size.h > screen.size.w))
+    }
+
+    pub(crate) fn tile_limits(window: &Window) -> Option<crate::zone_drag::TileLimits> {
+        let surface = window.toplevel()?;
+        Some(with_states(surface.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let limits = cached.current();
+            crate::zone_drag::TileLimits {
+                min: limits.min_size,
+                max: limits.max_size,
+            }
+        }))
+    }
+
+    fn take_restore_geometry(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        let previous = window.user_data().get::<RestoreGeometry>()?.0.borrow_mut().take()?;
+        Some(self.window_screen(window)
+            .and_then(|output| self.window_area_on(&output, Fill::Normal))
+            .map_or(previous, |usable| fit_into(previous, usable)))
+    }
+
+    fn restore_floating(&mut self, window: &Window, surface: &ToplevelSurface, raise: bool) {
+        let previous = self.take_restore_geometry(window);
+        surface.with_pending_state(|pending| {
+            Self::clear_tile(window, pending);
+            pending.states.unset(xdg_toplevel::State::Fullscreen);
+            pending.states.unset(xdg_toplevel::State::Maximized);
+            pending.size = previous.map(|area| area.size).filter(|size| !size.is_empty());
+        });
+        if let Some(area) = previous {
+            self.space.map_element(window.clone(), area.loc, raise);
+        }
+        if surface.is_initial_configure_sent() {
+            surface.send_pending_configure();
+        }
+        self.refresh_window_info(window);
     }
 
     /// 창이 놓인 방식 (전체 화면, 최대화, 보통)
@@ -1526,22 +1618,13 @@ impl BuntState {
             self.restore_hidden(&window);
         }
         let restore = window.user_data().get_or_insert(RestoreGeometry::default);
-        let normal = !Self::has_state(surface, xdg_toplevel::State::Maximized)
-            && !Self::has_state(surface, xdg_toplevel::State::Fullscreen)
-            && Self::tile_side_of(surface).is_none();
+        let normal = Self::fill_of(surface) == Fill::Normal && Self::tile_spec(&window).is_none();
         if on && normal {
             *restore.0.borrow_mut() = self.space.element_geometry(&window);
         }
         surface.with_pending_state(|pending| {
             if on {
-                for tiled in [
-                    xdg_toplevel::State::TiledLeft,
-                    xdg_toplevel::State::TiledRight,
-                    xdg_toplevel::State::TiledTop,
-                    xdg_toplevel::State::TiledBottom,
-                ] {
-                    pending.states.unset(tiled);
-                }
+                Self::clear_tile(&window, pending);
                 pending.states.set(state);
             } else {
                 pending.states.unset(state);
@@ -1552,15 +1635,16 @@ impl BuntState {
         let behind = Self::opened_behind(&window);
         let filled = self
             .window_screen(&window)
-            .and_then(|output| self.filled_area(&output, surface));
+            .and_then(|output| self.filled_area(&output, &window, surface));
         match filled {
             Some(area) => {
                 surface.with_pending_state(|pending| pending.size = Some(area.size));
                 self.space.map_element(window.clone(), area.loc, !behind);
             }
             None => {
-                let previous = restore.0.borrow_mut().take();
+                let previous = self.take_restore_geometry(&window);
                 surface.with_pending_state(|pending| {
+                    Self::clear_tile(&window, pending);
                     // 크기를 비우면 앱이 스스로 크기를 고른다
                     pending.size = previous.map(|geo| geo.size).filter(|size| !size.is_empty());
                 });
@@ -1579,44 +1663,55 @@ impl BuntState {
         self.refresh_window_info(&window);
     }
 
-    /// 창을 화면의 왼쪽이나 오른쪽 절반에 맞춘다 (터치·마우스 가장자리 스냅, 메뉴 막대 「창」 메뉴)
-    pub fn tile_window(&mut self, window: &Window, side: TileSide) {
+    fn tile_window_on(
+        &mut self,
+        window: &Window,
+        output: &Output,
+        spec: bunt_layout::Rect,
+        from_drag: bool,
+    ) -> bool {
         if self.session_lock.is_locked() {
-            return;
+            return false;
         }
         let Some(surface) = window.toplevel() else {
-            return;
+            return false;
+        };
+        let Some(usable) = self.window_area_on(output, Fill::Normal) else {
+            return false;
+        };
+        let Some(target) = Self::tile_limits(window).and_then(|limits| limits.resolve(usable, spec))
+        else {
+            return false;
         };
         if windows::is_hidden(window) {
             self.restore_hidden(window);
         }
-        let restore = window.user_data().get_or_insert(RestoreGeometry::default);
-        let normal = !Self::has_state(surface, xdg_toplevel::State::Maximized)
-            && !Self::has_state(surface, xdg_toplevel::State::Fullscreen)
-            && Self::tile_side_of(surface).is_none();
-        if normal {
-            *restore.0.borrow_mut() = self.space.element_geometry(window);
+        if Self::fill_of(surface) == Fill::Normal && Self::tile_spec(window).is_none() {
+            let original = if from_drag {
+                window.user_data().get::<DragRestore>().and_then(|saved| saved.0.take())
+            } else {
+                None
+            };
+            let original = original.or_else(|| self.space.element_geometry(window));
+            *window.user_data().get_or_insert(RestoreGeometry::default).0.borrow_mut() = original;
         }
-        let Some(output) = self.window_screen(window) else {
-            return;
-        };
-        let Some(usable) = self.window_area_on(&output, Fill::Normal) else {
-            return;
-        };
-        let target = tiled_area(usable, side);
         surface.with_pending_state(|pending| {
             pending.states.unset(xdg_toplevel::State::Fullscreen);
             pending.states.unset(xdg_toplevel::State::Maximized);
-            pending.states.unset(xdg_toplevel::State::TiledLeft);
-            pending.states.unset(xdg_toplevel::State::TiledRight);
-            pending.states.set(xdg_toplevel::State::TiledTop);
-            pending.states.set(xdg_toplevel::State::TiledBottom);
-            pending.states.set(match side {
-                TileSide::Left => xdg_toplevel::State::TiledLeft,
-                TileSide::Right => xdg_toplevel::State::TiledRight,
-            });
+            Self::clear_tile(window, pending);
+            for (at_edge, state) in [
+                (spec.x == 0, xdg_toplevel::State::TiledLeft),
+                (spec.x + spec.w == bunt_layout::UNIT, xdg_toplevel::State::TiledRight),
+                (spec.y == 0, xdg_toplevel::State::TiledTop),
+                (spec.y + spec.h == bunt_layout::UNIT, xdg_toplevel::State::TiledBottom),
+            ] {
+                if at_edge {
+                    pending.states.set(state);
+                }
+            }
             pending.size = Some(target.size);
         });
+        window.user_data().get_or_insert(WindowTile::default).0.set(Some(spec));
         let behind = Self::opened_behind(window);
         self.space.map_element(window.clone(), target.loc, !behind);
         if behind {
@@ -1627,11 +1722,62 @@ impl BuntState {
         }
         self.refresh_window_info(window);
         self.queue_redraw_all();
+        true
+    }
+
+    pub(crate) fn place_tile_zone(
+        &mut self,
+        window: &Window,
+        at: Point<f64, Logical>,
+        spec: bunt_layout::Rect,
+    ) -> bool {
+        if !self.space.elements().any(|w| w == window) {
+            return false;
+        }
+        let Some(output) = self.space.output_under(at).next().cloned() else {
+            return false;
+        };
+        self.tile_window_on(window, &output, spec, true)
     }
 
     pub fn tile_active_window(&mut self, side: TileSide) {
-        if let Some(window) = self.active_window() {
-            self.tile_window(&window, side);
+        self.apply_tile_action(match side {
+            TileSide::Left => crate::shortcuts::TileAction::Left,
+            TileSide::Right => crate::shortcuts::TileAction::Right,
+        });
+    }
+
+    pub(crate) fn apply_tile_action(&mut self, action: crate::shortcuts::TileAction) {
+        if self.session_lock.is_locked() {
+            return;
+        }
+        let Some(window) = self.active_window() else {
+            return;
+        };
+        let Some(surface) = window.toplevel() else {
+            return;
+        };
+        use crate::shortcuts::TileAction;
+        match action {
+            TileAction::Maximize => {
+                if Self::fill_of(surface) != Fill::Fullscreen {
+                    self.set_window_state(surface, xdg_toplevel::State::Maximized, true);
+                    self.queue_redraw_all();
+                }
+            }
+            TileAction::Restore => {
+                if Self::fill_of(surface) == Fill::Maximized || Self::tile_spec(&window).is_some() {
+                    self.restore_floating(&window, surface, true);
+                    self.queue_redraw_all();
+                }
+            }
+            _ => {
+                if let Some(spec) = action.rectangle(Self::tile_spec(&window))
+                    && let Some(output) = self.window_screen(&window)
+                {
+                    self.tile_window_on(&window, &output, spec, false);
+                }
+            }
         }
     }
 
@@ -1653,11 +1799,21 @@ impl BuntState {
         };
         let top = self.window_area_on(&output, Fill::Normal).map(|a| a.loc.y);
         match crate::grabs::edge_snap_target(at, screen, top) {
-            Some(crate::grabs::SnapTarget::Left) => self.tile_window(window, TileSide::Left),
-            Some(crate::grabs::SnapTarget::Right) => self.tile_window(window, TileSide::Right),
+            Some(crate::grabs::SnapTarget::Left) => {
+                self.tile_window_on(window, &output, crate::shortcuts::TileAction::LEFT, true);
+            }
+            Some(crate::grabs::SnapTarget::Right) => {
+                self.tile_window_on(window, &output, crate::shortcuts::TileAction::RIGHT, true);
+            }
             Some(crate::grabs::SnapTarget::Maximize) => {
                 if let Some(toplevel) = window.toplevel() {
                     self.set_window_state(toplevel, xdg_toplevel::State::Maximized, true);
+                    if let Some(original) =
+                        window.user_data().get::<DragRestore>().and_then(|saved| saved.0.take())
+                    {
+                        *window.user_data().get_or_insert(RestoreGeometry::default).0.borrow_mut() =
+                            Some(original);
+                    }
                     self.queue_redraw_all();
                 }
             }
@@ -1675,37 +1831,16 @@ impl BuntState {
     ) -> Option<Point<i32, Logical>> {
         let mut initial_window_location = self.space.element_location(window)?;
         let was_maximized = Self::has_state(surface, xdg_toplevel::State::Maximized);
-        let was_tiled = Self::tile_side_of(surface).is_some();
+        let was_tiled = Self::tile_spec(window).is_some();
+        if let Some(saved) = window.user_data().get::<DragRestore>() {
+            saved.0.set(None);
+        }
         if was_maximized || was_tiled {
             let current_width = window.geometry().size.w.max(1);
-            let restored_width = window
-                .user_data()
-                .get::<RestoreGeometry>()
-                .and_then(|restore| *restore.0.borrow())
-                .map_or(current_width, |geo| geo.size.w);
-            if was_maximized {
-                self.set_window_state(surface, xdg_toplevel::State::Maximized, false);
-            } else {
-                let previous = window
-                    .user_data()
-                    .get::<RestoreGeometry>()
-                    .and_then(|restore| restore.0.borrow_mut().take());
-                surface.with_pending_state(|pending| {
-                    for tiled in [
-                        xdg_toplevel::State::TiledLeft,
-                        xdg_toplevel::State::TiledRight,
-                        xdg_toplevel::State::TiledTop,
-                        xdg_toplevel::State::TiledBottom,
-                    ] {
-                        pending.states.unset(tiled);
-                    }
-                    pending.size = previous.map(|geo| geo.size).filter(|size| !size.is_empty());
-                });
-                if surface.is_initial_configure_sent() {
-                    surface.send_pending_configure();
-                }
-                self.refresh_window_info(window);
-            }
+            let previous = window.user_data().get::<RestoreGeometry>().and_then(|restore| *restore.0.borrow());
+            window.user_data().get_or_insert(DragRestore::default).0.set(previous);
+            let restored_width = previous.map_or(current_width, |geo| geo.size.w);
+            self.restore_floating(window, surface, true);
             let ratio =
                 ((grab_x - f64::from(initial_window_location.x)) / f64::from(current_width)).clamp(0.0, 1.0);
             initial_window_location.x = (grab_x - ratio * f64::from(restored_width)).round() as i32;
@@ -1733,18 +1868,6 @@ impl TileSide {
     }
 }
 
-/// 사용 가능한 창 영역(`usable`)을 왼쪽 또는 오른쪽 절반으로 나눈 사각형
-pub(crate) fn tiled_area(usable: Rectangle<i32, Logical>, side: TileSide) -> Rectangle<i32, Logical> {
-    let left_w = (usable.size.w / 2).max(1);
-    let h = usable.size.h.max(1);
-    match side {
-        TileSide::Left => Rectangle::new(usable.loc, (left_w, h).into()),
-        TileSide::Right => {
-            let right_w = (usable.size.w - usable.size.w / 2).max(1);
-            Rectangle::new((usable.loc.x + usable.size.w / 2, usable.loc.y).into(), (right_w, h).into())
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct ClientState {
@@ -2060,15 +2183,14 @@ impl XdgShellHandler for BuntState {
             return;
         };
 
-        let start_loc = start_data.location;
         let grab = MoveSurfaceGrab {
             start_data,
-            window,
+            window: window.clone(),
             initial_window_location,
-            moved: false,
-            last_location: start_loc,
+            zone_id: serial,
         };
         pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.begin_zone_drag(serial, window, true);
     }
 
     fn resize_request(
@@ -2350,6 +2472,7 @@ impl SeatHandler for BuntState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.shift_tap.cancel();
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client);
         // 포커스가 팝업 메뉴 밖으로 가면 메뉴를 연 표면을 잊는다
@@ -2532,7 +2655,7 @@ impl BuntState {
     /// (없으면 맨 위 창)에 돌려준다. 열려 있는 팝업 메뉴의 포커스는 건드리지 않는다
     pub fn refresh_layer_focus(&mut self) {
         if self.auth_dialog_open() {
-            self.cross_screen_preempt(crate::cross_screen::RevokeReason::AuthDialog);
+            self.cross_screen_stop_video_stream(Some(crate::cross_screen::VideoStopCode::AuthDialog));
         }
         // 잠긴 동안에는 키보드를 잠금 표면에 둔다. 인증 창 같은 독점 레이어도 받지 않는다 (session_lock.rs)
         if self.session_lock.is_locked() {
@@ -2734,18 +2857,16 @@ impl BuntState {
                 continue;
             };
             toplevel.with_pending_state(|state| state.bounds = Some(usable.size));
-            if let Some(restore) = window.user_data().get::<RestoreGeometry>() {
-                let mut restore = restore.0.borrow_mut();
-                if let Some(geo) = restore.as_mut() {
-                    *geo = fit_into(*geo, usable);
-                }
-            }
-            match self.filled_area(&output, toplevel) {
+            match self.filled_area(&output, window, toplevel) {
                 Some(area) => {
                     toplevel.with_pending_state(|state| state.size = Some(area.size));
                     self.space.map_element(window.clone(), area.loc, false);
                 }
                 None => {
+                    if Self::tile_spec(window).is_some() {
+                        self.restore_floating(window, toplevel, false);
+                        continue;
+                    }
                     let Some(geo) = self.space.element_geometry(window) else {
                         continue;
                     };
@@ -2806,6 +2927,17 @@ impl BuntState {
             Request::ResetShortcuts(category) => {
                 shortcuts::reset(&mut self.prefs.shortcuts, &category);
                 self.shortcuts_changed();
+            }
+            Request::TileLayouts { layouts, json, reply } => {
+                let previous = self.prefs.tile_layouts.replace(json.clone());
+                let result = self.prefs.try_save();
+                if result.is_ok() {
+                    self.tile_layouts = layouts;
+                    self.dbus.update(|snapshot| snapshot.tile_layouts = json);
+                } else {
+                    self.prefs.tile_layouts = previous;
+                }
+                let _ = reply.send(result);
             }
             Request::RestoreMinimized(id) => self.restore_minimized(id),
             Request::TileActiveWindow(side) => self.tile_active_window(side),
@@ -2895,6 +3027,9 @@ impl KeyboardShortcutsInhibitHandler for BuntState {
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        if self.keyboard_focus().as_ref() == Some(inhibitor.wl_surface()) {
+            self.shift_tap.cancel();
+        }
         inhibitor.activate();
     }
 }

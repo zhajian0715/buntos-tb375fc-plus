@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 
 use smithay::{
+    backend::input::ButtonState,
     desktop::{Space, Window},
     input::{
         pointer::{
@@ -226,7 +227,7 @@ pub(crate) enum SnapTarget {
 
 const SNAP_DRAG_MIN: f64 = 10.0;
 const SNAP_SIDE_BAND: f64 = 16.0;
-const SNAP_TOP_BAND: f64 = 8.0;
+pub(crate) const SNAP_TOP_BAND: f64 = 8.0;
 
 pub(crate) fn edge_snap_target(
     at: Point<f64, Logical>,
@@ -252,8 +253,7 @@ pub struct MoveSurfaceGrab {
     pub start_data: PointerGrabStartData<BuntState>,
     pub window: Window,
     pub initial_window_location: Point<i32, Logical>,
-    pub moved: bool,
-    pub last_location: Point<f64, Logical>,
+    pub(crate) zone_id: Serial,
 }
 
 impl PointerGrab<BuntState> for MoveSurfaceGrab {
@@ -266,16 +266,12 @@ impl PointerGrab<BuntState> for MoveSurfaceGrab {
     ) {
         // 그랩 중에는 어떤 클라이언트도 포인터 포커스를 받지 않는다
         handle.motion(data, None, event);
-        let delta = event.location - self.start_data.location;
-        if delta.x.hypot(delta.y) >= SNAP_DRAG_MIN {
-            self.moved = true;
-        }
-        self.last_location = event.location;
         drag_window(
             data,
+            self.zone_id,
             &self.window,
             self.initial_window_location,
-            delta,
+            event.location - self.start_data.location,
             event.location,
         );
     }
@@ -288,18 +284,23 @@ impl PointerGrab<BuntState> for MoveSurfaceGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&BTN_LEFT) {
-            let window = self.window.clone();
-            let snap = self.moved.then_some(self.last_location);
+            let drop = if event.button == BTN_LEFT && event.state == ButtonState::Released {
+                data.zone_drop(self.zone_id)
+            } else {
+                None
+            };
             handle.unset_grab(self, data, event.serial, event.time, true);
-            if let Some(at) = snap {
-                data.snap_dragged_window(&window, at);
+            if let Some(drop) = drop {
+                drop.place(data, &self.window);
             }
         }
     }
 
     forward_other_events!();
 
-    fn unset(&mut self, _data: &mut BuntState) {}
+    fn unset(&mut self, data: &mut BuntState) {
+        data.end_zone_drag(self.zone_id);
+    }
 }
 
 /// 손가락으로 창을 옮기는 그랩 (앱이 터치 serial로 xdg_toplevel.move를 청했다, touch.rs). 그랩을 연 손가락만 창을 옮긴다
@@ -307,8 +308,7 @@ pub struct TouchMoveSurfaceGrab {
     pub start_data: TouchGrabStartData<BuntState>,
     pub window: Window,
     pub initial_window_location: Point<i32, Logical>,
-    pub moved: bool,
-    pub last_location: Point<f64, Logical>,
+    pub(crate) zone_id: Serial,
 }
 
 impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
@@ -324,16 +324,12 @@ impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
             handle.motion(data, focus, event, seq);
             return;
         }
-        let delta = event.location - self.start_data.location;
-        if delta.x.hypot(delta.y) >= SNAP_DRAG_MIN {
-            self.moved = true;
-        }
-        self.last_location = event.location;
         drag_window(
             data,
+            self.zone_id,
             &self.window,
             self.initial_window_location,
-            delta,
+            event.location - self.start_data.location,
             event.location,
         );
     }
@@ -357,11 +353,10 @@ impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
     ) {
         handle.up(data, event, seq);
         if event.slot == self.start_data.slot {
-            let window = self.window.clone();
-            let snap = self.moved.then_some(self.last_location);
+            let drop = data.zone_drop(self.zone_id);
             handle.unset_grab(self, data);
-            if let Some(at) = snap {
-                data.snap_dragged_window(&window, at);
+            if let Some(drop) = drop {
+                drop.place(data, &self.window);
             }
         }
     }
@@ -409,7 +404,9 @@ impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut BuntState) {}
+    fn unset(&mut self, data: &mut BuntState) {
+        data.end_zone_drag(self.zone_id);
+    }
 }
 
 /// 창을 처음 자리(`initial`)에서 끈 만큼(`delta`) 옮긴다. 포인터와 손가락의 옮기기가 함께 쓴다. 전에는
@@ -417,11 +414,16 @@ impl TouchGrab<BuntState> for TouchMoveSurfaceGrab {
 /// 않는다(state.rs의 window_top)
 fn drag_window(
     data: &mut BuntState,
+    zone_id: Serial,
     window: &Window,
     initial: Point<i32, Logical>,
     delta: Point<f64, Logical>,
     at: Point<f64, Logical>,
 ) {
+    let passed_threshold = delta.x * delta.x + delta.y * delta.y >= SNAP_DRAG_MIN * SNAP_DRAG_MIN;
+    if !data.move_zone_drag(zone_id, at, passed_threshold) {
+        return;
+    }
     let location = dragged_location(initial, delta, data.window_top(at));
     data.space.map_element(window.clone(), location, true);
 }
