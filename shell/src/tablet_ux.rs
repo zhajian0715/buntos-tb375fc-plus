@@ -431,6 +431,8 @@ struct Inner {
     save_dirty: Cell<bool>,
     save_timer: RefCell<Option<glib::SourceId>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
+    monitor_signals: RefCell<Option<(glib::WeakRef<gdk::Monitor>, Vec<glib::SignalHandlerId>)>>,
+    monitors_list_signal: RefCell<Option<(glib::WeakRef<gio::ListModel>, glib::SignalHandlerId)>>,
     css_provider: RefCell<Option<gtk::CssProvider>>,
     last_toml_error: RefCell<Option<String>>,
     last_css_error: RefCell<Option<String>>,
@@ -523,6 +525,8 @@ impl TabletUx {
             save_dirty: Cell::new(false),
             save_timer: RefCell::default(),
             monitor: RefCell::default(),
+            monitor_signals: RefCell::default(),
+            monitors_list_signal: RefCell::default(),
             css_provider: RefCell::default(),
             last_toml_error: RefCell::default(),
             last_css_error: RefCell::default(),
@@ -581,6 +585,64 @@ impl TabletUx {
         });
     }
 
+    fn clear_monitor_signals(&self) {
+        if let Some((prev_mon, ids)) = self.0.monitor_signals.borrow_mut().take()
+            && let Some(prev) = prev_mon.upgrade()
+        {
+            for id in ids {
+                prev.disconnect(id);
+            }
+        }
+    }
+
+    fn clear_monitors_list_signal(&self) {
+        if let Some((prev_list, id)) = self.0.monitors_list_signal.borrow_mut().take()
+            && let Some(list) = prev_list.upgrade()
+        {
+            list.disconnect(id);
+        }
+    }
+
+    fn track_monitor_geometry(&self, monitor: &gdk::Monitor) {
+        self.clear_monitor_signals();
+        let weak_geom = Rc::downgrade(&self.0);
+        let id_geom = monitor.connect_geometry_notify(move |_| {
+            if let Some(inner) = weak_geom.upgrade() {
+                TabletUx(inner).sync_layout();
+            }
+        });
+        let weak_w = Rc::downgrade(&self.0);
+        let id_w = monitor.connect_width_mm_notify(move |_| {
+            if let Some(inner) = weak_w.upgrade() {
+                TabletUx(inner).sync_layout();
+            }
+        });
+        let weak_h = Rc::downgrade(&self.0);
+        let id_h = monitor.connect_height_mm_notify(move |_| {
+            if let Some(inner) = weak_h.upgrade() {
+                TabletUx(inner).sync_layout();
+            }
+        });
+        self.0
+            .monitor_signals
+            .replace(Some((monitor.downgrade(), vec![id_geom, id_w, id_h])));
+    }
+
+    fn reconcile_active_monitor(&self) {
+        let display = WidgetExt::display(&self.0.window);
+        let active = self
+            .0
+            .window
+            .surface()
+            .and_then(|s| display.monitor_at_surface(&s))
+            .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>());
+        if let Some(monitor) = active {
+            self.track_monitor_geometry(&monitor);
+        } else {
+            self.clear_monitor_signals();
+        }
+    }
+
     fn wire_realize_and_monitor(&self) {
         let weak = Rc::downgrade(&self.0);
         self.0.window.connect_realize(move |window| {
@@ -588,23 +650,59 @@ impl TabletUx {
                 return;
             };
             let display = WidgetExt::display(window);
-            if let Some(monitor) = display
-                .monitor_at_surface(&surface)
-                .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
-            {
-                let weak_rot = weak.clone();
-                monitor.connect_geometry_notify(move |_| {
-                    if let Some(inner) = weak_rot.upgrade() {
-                        TabletUx(inner).sync_layout();
+            if let Some(inner) = weak.upgrade() {
+                let ux = TabletUx(inner);
+                ux.reconcile_active_monitor();
+                ux.clear_monitors_list_signal();
+                let monitors = display.monitors();
+                let weak_hotplug = weak.clone();
+                let id_hotplug = monitors.connect_items_changed(move |_, _, _, _| {
+                    if let Some(inner) = weak_hotplug.upgrade() {
+                        let ux = TabletUx(inner);
+                        ux.reconcile_active_monitor();
+                        ux.sync_layout();
                     }
                 });
+                ux.0
+                    .monitors_list_signal
+                    .replace(Some((monitors.downgrade(), id_hotplug)));
             }
+            let weak_scale = weak.clone();
+            surface.connect_scale_notify(move |_| {
+                if let Some(inner) = weak_scale.upgrade() {
+                    TabletUx(inner).sync_layout();
+                }
+            });
+            let weak_enter = weak.clone();
+            surface.connect_enter_monitor(move |_, monitor| {
+                if let Some(inner) = weak_enter.upgrade() {
+                    let ux = TabletUx(inner);
+                    ux.track_monitor_geometry(monitor);
+                    ux.sync_layout();
+                }
+            });
+            let weak_leave = weak.clone();
+            surface.connect_leave_monitor(move |_, _| {
+                if let Some(inner) = weak_leave.upgrade() {
+                    let ux = TabletUx(inner);
+                    ux.reconcile_active_monitor();
+                    ux.sync_layout();
+                }
+            });
             let weak_layout = weak.clone();
             surface.connect_layout(move |_, _, _| {
                 if let Some(inner) = weak_layout.upgrade() {
                     TabletUx(inner).apply_input_region();
                 }
             });
+        });
+        let weak_unr = Rc::downgrade(&self.0);
+        self.0.window.connect_unrealize(move |_| {
+            if let Some(inner) = weak_unr.upgrade() {
+                let ux = TabletUx(inner);
+                ux.clear_monitor_signals();
+                ux.clear_monitors_list_signal();
+            }
         });
     }
 

@@ -54,6 +54,16 @@ pub const LOCK_WINDOW: &str = "bunt-lock";
 /// 키를 누르면 막은 앱에도 글을 칠 수 있다. 앱 목록과 스냅샷에서 빼고 동작 대상으로 받지 않는다. 사람만 답하는 창과 달리
 /// 떠 있어도 에이전트의 다른 동작은 막지 않는다. 에이전트의 키와 글은 press·type으로 넣는다
 pub const KEYBOARD_WINDOW: &str = "bunt-osk";
+/// 셸의 태블릿 영구 오버레이(bunt-tablet-ux): 레이어 이름이자 창의 접근성 이름 (shell/src/tablet_ux.rs).
+/// 사람만 터치한다: 에이전트가 엣지 필·방사형 메뉴를 누르거나 읽지 못하게 앱 목록·스냅샷·표면 선택에서 제외한다.
+pub const TABLET_UX_WINDOW: &str = "bunt-tablet-ux";
+/// 사람만 터치하는 셸 보조 입력 오버레이 목록 (떠 있어도 다른 앱의 에이전트 동작은 막지 않는다)
+pub const PROTECTED_OVERLAY_WINDOWS: [&str; 2] = [KEYBOARD_WINDOW, TABLET_UX_WINDOW];
+
+/// 사람만 터치하는 셸 보조 입력 오버레이(`bunt-osk`, `bunt-tablet-ux`)인지
+pub fn is_protected_overlay(name: &str) -> bool {
+    PROTECTED_OVERLAY_WINDOWS.contains(&name)
+}
 const CACHE: &str = "/org/a11y/atspi/cache";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -1456,6 +1466,11 @@ mod tests {
         assert!(!is_human_only("bunt-banner"));
         assert!(!is_human_only("bunt-polkit"));
         assert!(!is_human_only(""));
+        assert!(is_protected_overlay(KEYBOARD_WINDOW));
+        assert!(is_protected_overlay(TABLET_UX_WINDOW));
+        assert!(!is_protected_overlay("bunt-menubar"));
+        assert!(!is_protected_overlay("bunt-dock"));
+        assert!(!is_human_only(TABLET_UX_WINDOW));
     }
 
     #[test]

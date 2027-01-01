@@ -21,8 +21,160 @@ use std::{
 use bunt_keyboard::OskMode;
 use serde::{Deserialize, Serialize};
 
-/// TB375FC logical pixels per physical millimeter (`1472 / 273.56`).
-pub const PX_PER_MM: f64 = 5.3809;
+/// TB375FC built-in panel physical dimensions (12.7" 16:10, 2944×1840 @ 273.56×170.97 mm).
+pub const TB375FC_PANEL_LONG_MM: f64 = 273.56;
+pub const TB375FC_PANEL_SHORT_MM: f64 = 170.97;
+/// Reference density at 2.0x scale on TB375FC (`1472 / 273.56`), used as the unit basis
+/// for persisted `row_height_px` values in `tablet-ux.toml` for backward compatibility.
+pub const PX_PER_MM_REF_2X: f64 = 5.3809;
+/// Legacy alias for TB375FC 2.0x logical pixels per physical millimeter.
+#[allow(dead_code)]
+pub const PX_PER_MM: f64 = PX_PER_MM_REF_2X;
+
+/// Standard CSS/Wayland fallback logical density (96 DPI) when a non-TB375FC monitor
+/// does not report physical dimensions in EDID.
+const FALLBACK_96DPI_PX_PER_MM: f64 = 96.0 / 25.4;
+
+/// Dynamic display calibration snapshot for a single layout pass.
+///
+/// Computed from GTK 4.12 APIs (`GdkSurface::scale()` + `GdkMonitor::geometry()` +
+/// `GdkMonitor::{width_mm, height_mm}()`). `geometry()` already returns logical pixels
+/// divided by compositor scale, so `px_per_mm` is derived directly from `logical_w / width_mm`
+/// without double-dividing by scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorMetrics {
+    pub logical_w: i32,
+    pub logical_h: i32,
+    pub scale: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub px_per_mm: f64,
+}
+
+impl MonitorMetrics {
+    /// Reference TB375FC 2.0x metrics (`1472×920`, `5.3809 logical_px/mm`).
+    pub const fn tb375fc_2x() -> Self {
+        Self {
+            logical_w: 1472,
+            logical_h: 920,
+            scale: 2.0,
+            width_mm: TB375FC_PANEL_LONG_MM,
+            height_mm: TB375FC_PANEL_SHORT_MM,
+            px_per_mm: PX_PER_MM_REF_2X,
+        }
+    }
+
+    /// Build a rotation-aware calibration snapshot from raw monitor/surface measurements.
+    pub fn from_raw(
+        logical_w: i32,
+        logical_h: i32,
+        scale: f64,
+        phys_w_mm: i32,
+        phys_h_mm: i32,
+        connector: Option<&str>,
+    ) -> Self {
+        let logical_w = logical_w.max(320);
+        let logical_h = logical_h.max(320);
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let is_landscape = logical_w >= logical_h;
+
+        let (width_mm, height_mm) = if phys_w_mm > 0 && phys_h_mm > 0 {
+            // Wayland/GTK may report unrotated physical panel dimensions even when
+            // logical geometry is rotated to portrait; align long/short edges to orientation.
+            let long_mm = f64::from(phys_w_mm.max(phys_h_mm));
+            let short_mm = f64::from(phys_w_mm.min(phys_h_mm));
+            if is_landscape {
+                (long_mm, short_mm)
+            } else {
+                (short_mm, long_mm)
+            }
+        } else if is_tb375fc_panel(connector, logical_w, logical_h, scale) {
+            if is_landscape {
+                (TB375FC_PANEL_LONG_MM, TB375FC_PANEL_SHORT_MM)
+            } else {
+                (TB375FC_PANEL_SHORT_MM, TB375FC_PANEL_LONG_MM)
+            }
+        } else {
+            // Unknown external monitor or headless output without EDID physical size:
+            // assume standard 96 DPI logical density so UI remains proportional.
+            (
+                f64::from(logical_w) / FALLBACK_96DPI_PX_PER_MM,
+                f64::from(logical_h) / FALLBACK_96DPI_PX_PER_MM,
+            )
+        };
+
+        let raw_px_per_mm = f64::from(logical_w) / width_mm.max(1.0);
+        let px_per_mm = if raw_px_per_mm.is_finite() {
+            raw_px_per_mm.clamp(2.0, 16.0)
+        } else {
+            PX_PER_MM_REF_2X
+        };
+
+        Self {
+            logical_w,
+            logical_h,
+            scale,
+            width_mm,
+            height_mm,
+            px_per_mm,
+        }
+    }
+
+    /// Snapshot live monitor metrics for a GTK4 window (GTK 4.12 compatible).
+    pub fn from_window(window: &gtk4::ApplicationWindow) -> Option<Self> {
+        use gtk4::prelude::*;
+        let display = WidgetExt::display(window);
+        let surface = window.surface();
+        let monitor = surface
+            .as_ref()
+            .and_then(|s| display.monitor_at_surface(s))
+            .or_else(|| {
+                display
+                    .monitors()
+                    .item(0)
+                    .and_downcast::<gtk4::gdk::Monitor>()
+            })?;
+        let geom = monitor.geometry();
+        let scale = surface
+            .as_ref()
+            .map(|s| s.scale())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(|| f64::from(monitor.scale_factor().max(1)));
+        let connector = monitor.connector();
+        Some(Self::from_raw(
+            geom.width(),
+            geom.height(),
+            scale,
+            monitor.width_mm(),
+            monitor.height_mm(),
+            connector.as_deref(),
+        ))
+    }
+
+    /// Convert physical millimeters to logical pixels on this monitor.
+    pub fn mm_to_px(&self, mm: f64) -> i32 {
+        (mm * self.px_per_mm).round() as i32
+    }
+
+    /// Scale a legacy 2.0x-calibrated logical pixel value to match the same physical size
+    /// on this monitor.
+    pub fn scale_ref_2x_px(&self, px_at_2x: i32) -> i32 {
+        (f64::from(px_at_2x) * self.px_per_mm / PX_PER_MM_REF_2X).round() as i32
+    }
+}
+
+fn is_tb375fc_panel(connector: Option<&str>, logical_w: i32, logical_h: i32, scale: f64) -> bool {
+    if connector.is_some_and(|c| c.starts_with("DSI")) {
+        return true;
+    }
+    let native_long_px = (f64::from(logical_w.max(logical_h)) * scale).round() as i32;
+    let native_short_px = (f64::from(logical_w.min(logical_h)) * scale).round() as i32;
+    (native_long_px - 2944).abs() <= 4 && (native_short_px - 1840).abs() <= 4
+}
 
 pub const MIN_WIDTH_MM: f64 = 58.0;
 pub const MAX_WIDTH_MM: f64 = 92.0;
@@ -297,25 +449,47 @@ impl KeyboardUxConfig {
         self
     }
 
-    /// Physical pod width in logical pixels on TB375FC, clamped to screen bounds.
-    pub fn pod_width_px(&self, screen_w: i32) -> i32 {
+    /// Physical pod width in logical pixels for a specific monitor calibration snapshot.
+    pub fn pod_width_px_for(&self, metrics: MonitorMetrics) -> i32 {
         let mm = match self.prototype {
             PrototypePreset::ProtoB | PrototypePreset::ProtoA => self.width_mm,
             PrototypePreset::ProtoC => DEFAULT_PROTO_C_WING_MM * 2.0 + 48.0,
-            PrototypePreset::Docked => return screen_w.max(320),
+            PrototypePreset::Docked => return metrics.logical_w.max(320),
         };
-        let raw = (mm * PX_PER_MM).round() as i32;
-        let max_w = (screen_w - 24).max(300);
-        raw.clamp(300, max_w)
+        let raw = metrics.mm_to_px(mm);
+        let max_w = (metrics.logical_w - 24).max(160);
+        let min_w = metrics.mm_to_px(MIN_WIDTH_MM).clamp(160, 420).min(max_w);
+        raw.clamp(min_w, max_w)
     }
 
-    /// Prototype B palm-guard column width in logical pixels (0 for other prototypes).
-    pub fn palm_guard_px(&self) -> i32 {
+    /// Physical pod width in logical pixels on reference TB375FC 2.0x calibration.
+    pub fn pod_width_px(&self, screen_w: i32) -> i32 {
+        self.pod_width_px_for(MonitorMetrics {
+            logical_w: screen_w.max(320),
+            ..MonitorMetrics::tb375fc_2x()
+        })
+    }
+
+    /// Prototype B palm-guard column width in logical pixels for a specific monitor snapshot.
+    pub fn palm_guard_px_for(&self, metrics: MonitorMetrics) -> i32 {
         if self.prototype == PrototypePreset::ProtoB {
-            (self.palm_guard_mm * PX_PER_MM).round().clamp(0.0, 76.0) as i32
+            let raw = metrics.mm_to_px(self.palm_guard_mm);
+            let max_guard = (self.pod_width_px_for(metrics) / 4).max(0);
+            raw.clamp(0, max_guard)
         } else {
             0
         }
+    }
+
+    /// Prototype B palm-guard column width in logical pixels on reference TB375FC 2.0x calibration.
+    pub fn palm_guard_px(&self) -> i32 {
+        self.palm_guard_px_for(MonitorMetrics::tb375fc_2x())
+    }
+
+    /// Rendered key row height in logical pixels, scaling the persisted 2.0x-reference
+    /// `row_height_px` setting to preserve physical finger target height across display scales.
+    pub fn row_height_px_for(&self, metrics: MonitorMetrics) -> i32 {
+        metrics.scale_ref_2x_px(self.row_height_px).clamp(24, 120)
     }
 }
 
@@ -906,5 +1080,54 @@ opacity = 0.1
     fn unsupported_schema_version_fails_validation() {
         let err = TabletUxConfig::parse_str("schema_version = 99\n").unwrap_err();
         assert!(err.contains("schema_version"));
+    }
+
+    #[test]
+    fn monitor_metrics_calibrates_across_tb375fc_scales_and_rotations() {
+        // Live TB375FC 1.5x landscape (DSI-1: 1963x1227, EDID 273x171 mm)
+        let m15 = MonitorMetrics::from_raw(1963, 1227, 1.5, 273, 171, Some("DSI-1"));
+        assert!((m15.px_per_mm - 7.1905).abs() < 0.02);
+
+        let mut cfg = KeyboardUxConfig::default();
+        // 72 mm pod at 1.5x renders ~518 logical px (physical ~72 mm, not 387 px!)
+        let w15 = cfg.pod_width_px_for(m15);
+        assert!((515..=520).contains(&w15), "w15={w15}");
+        // Row height 42 @ 2.0x scales to ~56 logical px @ 1.5x (same ~7.8 mm physical height)
+        let rh15 = cfg.row_height_px_for(m15);
+        assert!((55..=57).contains(&rh15), "rh15={rh15}");
+
+        // 14 mm palm guard at 1.5x must exceed old 76 px hard cap (~101 px)
+        cfg.palm_guard_mm = MAX_PALM_GUARD_MM;
+        let pg15 = cfg.palm_guard_px_for(m15);
+        assert!(pg15 >= 98, "pg15={pg15}");
+
+        // Portrait rotation with unrotated EDID (273x171) must keep the same px_per_mm
+        let m15_port = MonitorMetrics::from_raw(1227, 1963, 1.5, 273, 171, Some("DSI-1"));
+        assert!((m15_port.px_per_mm - m15.px_per_mm).abs() < 0.05);
+
+        // 2.75x high scale: 72 mm pod is ~282 px (must not be inflated to old 300 px floor)
+        let m275 = MonitorMetrics::from_raw(1070, 669, 2.75, 273, 171, Some("DSI-1"));
+        let w275 = cfg.pod_width_px_for(m275);
+        assert!((280..=285).contains(&w275), "w275={w275}");
+
+        // Missing EDID on external 1920x1080@1.0x must NOT assume TB375FC 273 mm panel
+        let ext = MonitorMetrics::from_raw(1920, 1080, 1.0, 0, 0, Some("DP-1"));
+        assert!((ext.px_per_mm - (96.0 / 25.4)).abs() < 0.02);
+
+        // Missing EDID on DSI-1 still uses TB375FC built-in panel dimensions
+        let dsi_no_edid = MonitorMetrics::from_raw(1963, 1227, 1.5, 0, 0, Some("DSI-1"));
+        assert!((dsi_no_edid.px_per_mm - (1963.0 / TB375FC_PANEL_LONG_MM)).abs() < 0.02);
+
+        // TB375FC at 1.0x with max persisted row_height_px (50 @ 2x) must reach ~100 logical px
+        let m10 = MonitorMetrics::from_raw(2944, 1840, 1.0, 273, 171, Some("DSI-1"));
+        cfg.row_height_px = MAX_ROW_HEIGHT_PX;
+        let rh10 = cfg.row_height_px_for(m10);
+        assert!((99..=101).contains(&rh10), "rh10={rh10}");
+
+        // 32-inch 1080p display (708x398 mm): 72 mm pod stays ~195 logical px (true 72 mm, not inflated to 220 px)
+        let m32 = MonitorMetrics::from_raw(1920, 1080, 1.0, 708, 398, Some("HDMI-A-1"));
+        cfg.width_mm = DEFAULT_PROTO_B_WIDTH_MM;
+        let w32 = cfg.pod_width_px_for(m32);
+        assert!((193..=198).contains(&w32), "w32={w32}");
     }
 }

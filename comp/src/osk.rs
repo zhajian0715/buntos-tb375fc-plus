@@ -98,6 +98,15 @@ mod protocol {
 
 /// 셸의 화면 키보드 레이어 이름 (shell/src/osk.rs, agent/src/atspi.rs의 KEYBOARD_WINDOW)
 pub const KEYBOARD_NAMESPACE: &str = "bunt-osk";
+/// 셸의 태블릿 영구 오버레이 레이어 이름 (`shell/src/tablet_ux.rs`). 사람만 터치한다.
+pub const TABLET_UX_NAMESPACE: &str = "bunt-tablet-ux";
+
+/// 사람만 터치하는 셸 보조 입력 오버레이(`bunt-osk`, `bunt-tablet-ux`)인지.
+/// 에이전트의 레이어 목록/클릭/스크롤/캡처에서 제외하지만, `is_keyboard()`와 분리해
+/// `bunt-tablet-ux`가 창 인셋 축소나 OSK Z-order 승격을 유발하지 않도록 한다.
+pub(crate) fn is_protected_shell_overlay(namespace: &str) -> bool {
+    matches!(namespace, KEYBOARD_NAMESPACE | TABLET_UX_NAMESPACE)
+}
 /// bunt_osk_v1의 판
 const VERSION: u32 = 4;
 /// commit_text 요청의 최대 UTF-8 바이트 길이
@@ -2147,16 +2156,17 @@ impl BuntState {
             .cloned()
     }
 
-    /// 그 점에서 포인터가 화면 키보드에 가는지. 에이전트의 화면 좌표 누르기를 거절할 때 쓴다 (agent.rs)
-    pub(crate) fn over_keyboard(&self, pos: Point<f64, Logical>) -> bool {
+    /// 그 점에서 포인터가 화면 키보드나 태블릿 영구 오버레이(`bunt-osk`, `bunt-tablet-ux`)에 가는지.
+    /// 에이전트의 화면 좌표 누르기·스크롤을 거절할 때 쓴다 (agent.rs)
+    pub(crate) fn over_protected_shell_overlay(&self, pos: Point<f64, Logical>) -> bool {
         let Some((surface, _)) = self.surface_under(pos) else {
             return false;
         };
         let root = self.root_surface(&surface);
         self.space.outputs().any(|output| {
-            layer_map_for_output(output)
-                .layers()
-                .any(|layer| layer.wl_surface() == &root && layer.namespace() == KEYBOARD_NAMESPACE)
+            layer_map_for_output(output).layers().any(|layer| {
+                layer.wl_surface() == &root && is_protected_shell_overlay(layer.namespace())
+            })
         })
     }
 

@@ -32,8 +32,8 @@ use crate::{
     tablet_ux_config::{
         DEFAULT_PROTO_B_WIDTH_MM, DEFAULT_SCRIPT_TIMEOUT_SEC, HandAnchor, MAX_JOYSTICK_HZ,
         MAX_OPACITY, MAX_PALM_GUARD_MM, MAX_ROW_HEIGHT_PX, MAX_WIDTH_MM, MIN_JOYSTICK_HZ,
-        MIN_OPACITY, MIN_PALM_GUARD_MM, MIN_ROW_HEIGHT_PX, MIN_WIDTH_MM, PrototypePreset,
-        ShortcutAction, ShortcutItem, TabletUxConfig, WingDirection,
+        MIN_OPACITY, MIN_PALM_GUARD_MM, MIN_ROW_HEIGHT_PX, MIN_WIDTH_MM, MonitorMetrics,
+        PrototypePreset, ShortcutAction, ShortcutItem, TabletUxConfig, WingDirection,
     },
 };
 
@@ -571,7 +571,9 @@ struct Inner {
     floating_pos: Cell<(i32, i32)>,
     drag_start_pos: Cell<(i32, i32)>,
     resize_start_scale: Cell<f64>,
-    last_screen: Cell<(i32, i32)>,
+    last_metrics: Cell<MonitorMetrics>,
+    monitor_signals: RefCell<Option<(glib::WeakRef<gdk::Monitor>, Vec<glib::SignalHandlerId>)>>,
+    monitors_list_signal: RefCell<Option<(glib::WeakRef<gtk::gio::ListModel>, glib::SignalHandlerId)>>,
     last_layout: Cell<Option<ZeroShiftLayout>>,
     pending_layout: Cell<bool>,
     save_dirty: Cell<bool>,
@@ -664,7 +666,9 @@ impl Osk {
             floating_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
             drag_start_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
             resize_start_scale: Cell::new(1.0),
-            last_screen: Cell::new((0, 0)),
+            last_metrics: Cell::new(MonitorMetrics::tb375fc_2x()),
+            monitor_signals: RefCell::default(),
+            monitors_list_signal: RefCell::default(),
             last_layout: Cell::new(None),
             pending_layout: Cell::new(false),
             save_dirty: Cell::new(false),
@@ -868,6 +872,8 @@ impl Osk {
 
     fn sync_keyboard_from_config(&self) {
         let inner = &self.0;
+        let metrics = MonitorMetrics::from_window(&inner.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
         let cfg = inner.tablet_cfg.borrow();
         let kb_cfg = &cfg.keyboard;
         let mode = self.effective_mode();
@@ -877,13 +883,13 @@ impl Osk {
         inner.keyboard.set_mode(mode);
         inner.keyboard.set_mode_label(kb_cfg.prototype.toolbar_label());
         inner.keyboard.set_hand_side(to_hand_side(kb_cfg.hand));
-        inner.keyboard.set_palm_guard_px(kb_cfg.palm_guard_px());
+        inner.keyboard.set_palm_guard_px(kb_cfg.palm_guard_px_for(metrics));
         inner
             .keyboard
             .set_joystick_max_hz(kb_cfg.joystick_max_hz as f32);
         inner.keyboard.set_panel_opacity(kb_cfg.opacity);
         let row_override = match mode {
-            OskMode::Floating => Some(kb_cfg.row_height_px),
+            OskMode::Floating => Some(kb_cfg.row_height_px_for(metrics)),
             OskMode::Split | OskMode::Docked => None,
         };
         inner.keyboard.set_row_height_override(row_override);
@@ -1338,8 +1344,8 @@ impl Osk {
     }
 
     fn is_landscape(&self) -> bool {
-        let (sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
-        sw >= sh
+        let metrics = MonitorMetrics::from_window(&self.0.window).unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        metrics.logical_w >= metrics.logical_h
     }
 
     fn cycle_prototype(&self) {
@@ -1374,11 +1380,12 @@ impl Osk {
         if self.effective_mode() != OskMode::Floating || !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        let Some((screen_w, screen_h)) = monitor_size(&inner.window) else {
+        let Some(metrics) = MonitorMetrics::from_window(&inner.window) else {
             return;
         };
+        let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
         let (room, panel) = inner.keyboard.heights();
-        let win_w = inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w);
+        let win_w = inner.tablet_cfg.borrow().keyboard.pod_width_px_for(metrics);
         let win_h = room + panel;
         let max_left = (screen_w - win_w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
         let max_top = (screen_h - win_h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
@@ -1397,9 +1404,10 @@ impl Osk {
         if self.effective_mode() != OskMode::Floating {
             return;
         }
-        if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
+        if let Some(metrics) = MonitorMetrics::from_window(&inner.window) {
+            let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
             let (room, panel) = inner.keyboard.heights();
-            let win_w = inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w);
+            let win_w = inner.tablet_cfg.borrow().keyboard.pod_width_px_for(metrics);
             let win_h = room + panel;
             let (left, top) = inner.floating_pos.get();
             let (xr, yr) = origin_to_ratios(screen_w, screen_h, win_w, win_h, left, top);
@@ -1420,9 +1428,10 @@ impl Osk {
         if self.effective_mode() != OskMode::Floating {
             return;
         }
-        let Some((screen_w, _)) = monitor_size(&inner.window) else {
+        let Some(metrics) = MonitorMetrics::from_window(&inner.window) else {
             return;
         };
+        let screen_w = metrics.logical_w;
         let next_scale =
             compute_resized_scale(inner.resize_start_scale.get(), screen_w, offset_x, offset_y);
         if (next_scale - inner.scale.get()).abs() < 0.01 {
@@ -1455,11 +1464,13 @@ impl Osk {
     /// main keyboard rect (strict 0px main-keyboard shift guarantee).
     fn reposition_satellites_only(&self) {
         let inner = &self.0;
-        let (screen_w, screen_h) = monitor_size(&inner.window).unwrap_or((1472, 920));
+        let metrics = MonitorMetrics::from_window(&inner.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
         let (room, panel) = inner.keyboard.heights();
         let mode = self.effective_mode();
         let kb_w = match mode {
-            OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
+            OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px_for(metrics),
             OskMode::Docked | OskMode::Split => screen_w,
         };
         let (left, top) = inner.floating_pos.get();
@@ -1519,8 +1530,19 @@ impl Osk {
         if inner.keyboard.mode() != mode {
             inner.keyboard.set_mode(mode);
         }
-        let (screen_w, screen_h) = monitor_size(&inner.window).unwrap_or((1472, 920));
-        inner.last_screen.set((screen_w, screen_h));
+        let metrics = MonitorMetrics::from_window(&inner.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
+        if metrics != inner.last_metrics.get() {
+            inner.last_metrics.set(metrics);
+            let kb_cfg = &inner.tablet_cfg.borrow().keyboard;
+            inner.keyboard.set_palm_guard_px(kb_cfg.palm_guard_px_for(metrics));
+            let row_override = match mode {
+                OskMode::Floating => Some(kb_cfg.row_height_px_for(metrics)),
+                OskMode::Split | OskMode::Docked => None,
+            };
+            inner.keyboard.set_row_height_override(row_override);
+        }
         inner.keyboard.set_screen_height(screen_h);
         let (room, panel) = inner.keyboard.heights();
         let total_h = room + panel;
@@ -1535,7 +1557,7 @@ impl Osk {
                         (cfg.keyboard.portrait_anchor_x, cfg.keyboard.portrait_anchor_y)
                     };
                     (
-                        cfg.keyboard.pod_width_px(screen_w),
+                        cfg.keyboard.pod_width_px_for(metrics),
                         xr,
                         yr,
                         cfg.keyboard.cursor_auto_dodge,
@@ -1576,6 +1598,64 @@ impl Osk {
         }
     }
 
+    fn clear_monitor_signals(&self) {
+        if let Some((prev_mon, ids)) = self.0.monitor_signals.borrow_mut().take()
+            && let Some(prev) = prev_mon.upgrade()
+        {
+            for id in ids {
+                prev.disconnect(id);
+            }
+        }
+    }
+
+    fn clear_monitors_list_signal(&self) {
+        if let Some((prev_list, id)) = self.0.monitors_list_signal.borrow_mut().take()
+            && let Some(list) = prev_list.upgrade()
+        {
+            list.disconnect(id);
+        }
+    }
+
+    fn track_monitor_geometry(&self, monitor: &gdk::Monitor) {
+        self.clear_monitor_signals();
+        let weak_geom = Rc::downgrade(&self.0);
+        let id_geom = monitor.connect_geometry_notify(move |_| {
+            if let Some(inner) = weak_geom.upgrade() {
+                Osk(inner).schedule_presentation();
+            }
+        });
+        let weak_w = Rc::downgrade(&self.0);
+        let id_w = monitor.connect_width_mm_notify(move |_| {
+            if let Some(inner) = weak_w.upgrade() {
+                Osk(inner).schedule_presentation();
+            }
+        });
+        let weak_h = Rc::downgrade(&self.0);
+        let id_h = monitor.connect_height_mm_notify(move |_| {
+            if let Some(inner) = weak_h.upgrade() {
+                Osk(inner).schedule_presentation();
+            }
+        });
+        self.0
+            .monitor_signals
+            .replace(Some((monitor.downgrade(), vec![id_geom, id_w, id_h])));
+    }
+
+    fn reconcile_active_monitor(&self) {
+        let display = WidgetExt::display(&self.0.window);
+        let active = self
+            .0
+            .window
+            .surface()
+            .and_then(|s| display.monitor_at_surface(&s))
+            .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>());
+        if let Some(monitor) = active {
+            self.track_monitor_geometry(&monitor);
+        } else {
+            self.clear_monitor_signals();
+        }
+    }
+
     fn clip_input(&self) {
         let weak = Rc::downgrade(&self.0);
         self.0.window.connect_realize(move |window| {
@@ -1583,23 +1663,51 @@ impl Osk {
                 return;
             };
             let display = WidgetExt::display(window);
-            if let Some(monitor) = display
-                .monitor_at_surface(&surface)
-                .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
-            {
-                let weak_rot = weak.clone();
-                monitor.connect_geometry_notify(move |_| {
-                    if let Some(inner) = weak_rot.upgrade() {
-                        Osk(inner).schedule_presentation();
+            if let Some(inner) = weak.upgrade() {
+                let osk = Osk(inner);
+                osk.reconcile_active_monitor();
+                osk.clear_monitors_list_signal();
+                let monitors = display.monitors();
+                let weak_hotplug = weak.clone();
+                let id_hotplug = monitors.connect_items_changed(move |_, _, _, _| {
+                    if let Some(inner) = weak_hotplug.upgrade() {
+                        let osk = Osk(inner);
+                        osk.reconcile_active_monitor();
+                        osk.schedule_presentation();
                     }
                 });
+                osk.0
+                    .monitors_list_signal
+                    .replace(Some((monitors.downgrade(), id_hotplug)));
             }
+            let weak_scale = weak.clone();
+            surface.connect_scale_notify(move |_| {
+                if let Some(inner) = weak_scale.upgrade() {
+                    Osk(inner).schedule_presentation();
+                }
+            });
+            let weak_enter = weak.clone();
+            surface.connect_enter_monitor(move |_, monitor| {
+                if let Some(inner) = weak_enter.upgrade() {
+                    let osk = Osk(inner);
+                    osk.track_monitor_geometry(monitor);
+                    osk.schedule_presentation();
+                }
+            });
+            let weak_leave = weak.clone();
+            surface.connect_leave_monitor(move |_, _| {
+                if let Some(inner) = weak_leave.upgrade() {
+                    let osk = Osk(inner);
+                    osk.reconcile_active_monitor();
+                    osk.schedule_presentation();
+                }
+            });
             let weak = weak.clone();
             surface.connect_layout(move |_, _, _| {
                 if let Some(inner) = weak.upgrade() {
                     let osk = Osk(inner);
-                    if let Some(size) = monitor_size(&osk.0.window)
-                        && size != osk.0.last_screen.get()
+                    if let Some(metrics) = MonitorMetrics::from_window(&osk.0.window)
+                        && metrics != osk.0.last_metrics.get()
                     {
                         osk.schedule_presentation();
                     } else {
@@ -1608,6 +1716,14 @@ impl Osk {
                     }
                 }
             });
+        });
+        let weak_unr = Rc::downgrade(&self.0);
+        self.0.window.connect_unrealize(move |_| {
+            if let Some(inner) = weak_unr.upgrade() {
+                let osk = Osk(inner);
+                osk.clear_monitor_signals();
+                osk.clear_monitors_list_signal();
+            }
         });
     }
 
@@ -1622,9 +1738,11 @@ impl Osk {
             let (dx, dy) = inner.window.surface_transform();
             let mode = self.effective_mode();
             let (left, top) = inner.floating_pos.get();
-            let (screen_w, _) = monitor_size(&inner.window).unwrap_or((1472, 920));
+            let metrics = MonitorMetrics::from_window(&inner.window)
+                .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+            let screen_w = metrics.logical_w;
             let target_w = match mode {
-                OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
+                OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px_for(metrics),
                 OskMode::Docked | OskMode::Split => screen_w,
             };
             let effective_w = target_w.max(inner.keyboard.widget().width());
@@ -1733,7 +1851,9 @@ impl Osk {
                             EdgeSide::Left => HandAnchor::Left,
                             EdgeSide::Right => HandAnchor::Right,
                         };
-                        let (sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
+                        let metrics = MonitorMetrics::from_window(&self.0.window)
+                            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+                        let (sw, sh) = (metrics.logical_w, metrics.logical_h);
                         let yr = (f64::from(y_px) / f64::from(sh.max(1))).clamp(0.15, 0.96);
                         {
                             let mut cfg = self.0.tablet_cfg.borrow_mut();
@@ -2200,18 +2320,6 @@ fn next_source(sources: &InputSources) -> Option<String> {
     let index = list.iter().position(|source| source.id == current.id)?;
     list.get((index + 1) % list.len())
         .map(|source| source.id.clone())
-}
-
-fn monitor_size(window: &gtk::ApplicationWindow) -> Option<(i32, i32)> {
-    let display = WidgetExt::display(window);
-    window
-        .surface()
-        .and_then(|surface| display.monitor_at_surface(&surface))
-        .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
-        .map(|monitor| {
-            let geom = monitor.geometry();
-            (geom.width(), geom.height())
-        })
 }
 
 /// 셸의 창이 키보드를 피하는 법

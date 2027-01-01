@@ -724,12 +724,12 @@ impl Keyboard {
         self.0.resize();
     }
 
-    /// 覆盖行高（单手紧凑模式 `34..=50 px`，传入 `None` 恢复屏幕比例计算）。Embedded 忽略
+    /// 覆盖行高（物理校准后的逻辑像素 `24..=120 px`，传入 `None` 恢复屏幕比例计算）。Embedded 忽略
     pub fn set_row_height_override(&self, px: Option<i32>) {
         if self.0.room.is_none() {
             return;
         }
-        let clean = px.map(|h| h.clamp(34, 50));
+        let clean = px.map(|h| h.clamp(24, 120));
         if self.0.row_override.replace(clean) != clean {
             let row = self.0.effective_row_height();
             if self.0.row.replace(row) != row {
@@ -740,12 +740,12 @@ impl Keyboard {
         }
     }
 
-    /// 设置 Prototype B 外侧护掌缓冲区宽度（0–76 px，0 为关闭）。Embedded 忽略
+    /// 设置 Prototype B 外侧护掌缓冲区宽度（0–160 px，0 为关闭）。Embedded 忽略
     pub fn set_palm_guard_px(&self, px: i32) {
         if self.0.palm_guard.is_none() {
             return;
         }
-        let clamped = px.clamp(0, 76);
+        let clamped = px.clamp(0, 160);
         if self.0.palm_guard_px.replace(clamped) != clamped {
             self.0.sync_palm_guard();
         }
@@ -2118,7 +2118,7 @@ impl Inner {
 
     fn effective_row_height(&self) -> i32 {
         if let Some(override_px) = self.row_override.get() {
-            return override_px.clamp(34, 50);
+            return override_px.clamp(24, 120);
         }
         let screen_h = self.screen_height.get();
         if screen_h > 0 {
