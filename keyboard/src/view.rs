@@ -964,7 +964,7 @@ impl Keyboard {
                     let root_pt = gesture
                         .widget()
                         .and_then(|w| {
-                            let root = w.root()?.downcast::<gtk::Widget>().ok()?;
+                            let root = w.root()?;
                             w.compute_point(&root, &graphene::Point::new(x as f32, y as f32))
                         })
                         .map(|p| (f64::from(p.x()), f64::from(p.y())))
@@ -988,7 +988,7 @@ impl Keyboard {
                     let (root_dx, root_dy) = gesture
                         .widget()
                         .and_then(|w| {
-                            let root = w.root()?.downcast::<gtk::Widget>().ok()?;
+                            let root = w.root()?;
                             w.compute_point(
                                 &root,
                                 &graphene::Point::new((sx + dx) as f32, (sy + dy) as f32),
