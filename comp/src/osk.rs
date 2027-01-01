@@ -56,6 +56,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, get_parent, with_states},
+        selection::SelectionSource,
         shell::wlr_layer::Layer,
         text_input::TextInputSeat,
     },
@@ -290,39 +291,47 @@ fn is_secret(hint: WEnum<ContentHint>, purpose: WEnum<ContentPurpose>) -> bool {
 enum QuickPasteContentSafety {
     /// 암호·PIN·터미널·HiddenText·SensitiveData 또는 알 수 없는 값
     Unsafe,
-    /// ContentPurpose::Normal (Firefox 등 암호 칸에서도 (0,0)을 보내는 모호 클라이언트에는 거부)
+    /// ContentPurpose::Normal (신뢰할 수 있는 네이티브 비브라우저 앱 allowlist에서만 허용; 미등록 앱·브라우저·WebView는 fail-closed 거부)
     Normal,
     /// Url·Email·Number·Name 등 명시적 비암호 특수 목적
     ExplicitNonNormal,
 }
 
-/// 암호 칸에서도 set_content_type(0, 0)을 보낼 수 있는 웹 브라우저·WebView·비밀번호 관리자 클라이언트인지
-fn is_ambiguous_password_client(app_id: &str) -> bool {
+/// ContentPurpose::Normal(0, 0)을 암호 칸이 아닌 일반 글 칸으로 신뢰할 수 있는 네이티브 비브라우저 앱 allowlist (fail-closed).
+/// 미등록 앱·커스텀 app_id·브라우저·임베디드 WebView는 명시적 비암호 특수 목적(Email/Url 등)을 알리지 않으면 거부한다.
+fn is_known_safe_normal_client(app_id: &str) -> bool {
     let lower = app_id.trim().to_ascii_lowercase();
     if lower.is_empty() {
+        return false;
+    }
+    if lower.starts_with("org.buntos.")
+        && !lower.contains("browser")
+        && !lower.contains("web")
+    {
         return true;
     }
-    const AMBIGUOUS: &[&str] = &[
-        "firefox",
-        "librewolf",
-        "waterfox",
-        "floorp",
-        "zen",
-        "torbrowser",
-        "chromium",
-        "chrome",
-        "brave",
-        "vivaldi",
-        "edge",
-        "epiphany",
-        "webkit",
-        "opera",
-        "midori",
-        "keepass",
-        "bitwarden",
-        "1password",
+    if lower.starts_with("libreoffice-") {
+        return true;
+    }
+    const SAFE_NATIVE: &[&str] = &[
+        "org.gnome.texteditor",
+        "org.gnome.gedit",
+        "org.gnome.nautilus",
+        "org.gnome.notes",
+        "org.gnome.calculator",
+        "org.gnome.calendar",
+        "org.gnome.contacts",
+        "org.gnome.clocks",
+        "org.gnome.weather",
+        "org.gnome.maps",
+        "org.gnome.music",
+        "mousepad",
+        "leafpad",
+        "featherpad",
+        "kate",
+        "kwrite",
     ];
-    AMBIGUOUS.iter().any(|needle| lower.contains(needle))
+    SAFE_NATIVE.contains(&lower.as_str())
 }
 
 /// 빠른 붙여넣기 칩을 허용할 수 있는 명시적 안전 content_type 분류 (fail-closed).
@@ -355,6 +364,7 @@ fn classify_quick_paste_content_type(
     }
 }
 
+#[cfg(test)]
 fn is_safe_quick_paste_for_client(
     hint: WEnum<ContentHint>,
     purpose: WEnum<ContentPurpose>,
@@ -362,7 +372,7 @@ fn is_safe_quick_paste_for_client(
 ) -> bool {
     match classify_quick_paste_content_type(hint, purpose) {
         QuickPasteContentSafety::Unsafe => false,
-        QuickPasteContentSafety::Normal => !is_ambiguous_password_client(app_id),
+        QuickPasteContentSafety::Normal => is_known_safe_normal_client(app_id),
         QuickPasteContentSafety::ExplicitNonNormal => true,
     }
 }
@@ -438,6 +448,13 @@ fn docked_keyboard_top(mode: OskMode, visible_top: Option<i32>) -> Option<i32> {
     }
 }
 
+/// 현재 활성 클립보드 선택이 셸의 빠른 붙여넣기 제안인지 소유자 PID·실제 SelectionSource 객체·토큰으로 묶어 추적한다
+struct QuickPasteSelection {
+    token: u32,
+    source: SelectionSource,
+    pid: i32,
+}
+
 /// 화면 키보드 프로토콜의 상태 (BuntState의 osk)
 pub struct OskState {
     /// watch_text_input을 보낸 셸의 객체. 글 입력 상태를 이 객체에만 보낸다
@@ -463,8 +480,8 @@ pub struct OskState {
     focus_generation: u32,
     /// 마지막으로 관측한 (활성 text_input ID, 포커스 표면 ID)
     last_focus_identity: Option<(ObjectId, Option<ObjectId>)>,
-    /// 현재 활성 클립보드 선택이 빠른 붙여넣기용 토큰 MIME을 갖고 있을 때 그 토큰
-    quick_paste_selection_token: Option<u32>,
+    /// 현재 활성 클립보드 선택의 빠른 붙여넣기 소유 정보 (토큰·실제 SelectionSource·소유자 PID)
+    quick_paste_selection: Option<QuickPasteSelection>,
     /// 마지막으로 알린 글 커서 사각형 (표면 루트와 전역 논리 좌표)
     last_cursor: Option<(WlSurface, Rectangle<i32, Logical>)>,
     /// 조용한 재터치 타이머 세대 번호 (새 입력·취소·Enable·Disable이 오면 무효화)
@@ -493,7 +510,7 @@ impl OskState {
             published_quick_paste: (false, 0),
             focus_generation: 1,
             last_focus_identity: None,
-            quick_paste_selection_token: None,
+            quick_paste_selection: None,
             last_cursor: None,
             quiet_tap_turn: 0,
             last_shown_at: std::cell::Cell::new(None),
@@ -510,8 +527,19 @@ impl OskState {
         self.presentation.blur
     }
 
-    pub(crate) fn set_quick_paste_selection_token(&mut self, token: Option<u32>) {
-        self.quick_paste_selection_token = token;
+    pub(crate) fn set_quick_paste_selection(
+        &mut self,
+        selection: Option<(u32, SelectionSource, i32)>,
+    ) {
+        self.quick_paste_selection = selection.map(|(token, source, pid)| QuickPasteSelection {
+            token,
+            source,
+            pid,
+        });
+    }
+
+    pub(crate) fn clear_quick_paste_selection(&mut self) {
+        self.quick_paste_selection = None;
     }
 
     fn bump_focus_generation(&mut self) {
@@ -930,7 +958,13 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                 generation,
                 selection_token,
             } => {
-                if let Err(refused) = state.on_screen_quick_paste(generation, selection_token) {
+                let requester_pid = resource
+                    .client()
+                    .and_then(|c| c.get_credentials(&state.display_handle).ok())
+                    .map(|cred| cred.pid);
+                if let Err(refused) =
+                    state.on_screen_quick_paste(generation, selection_token, requester_pid)
+                {
                     tracing::debug!("on-screen keyboard: dropped quick_paste: {refused:?}");
                 }
             }
@@ -1097,12 +1131,14 @@ impl BuntState {
             .tapped(to_app, std::time::Instant::now());
     }
 
-    /// 빠른 붙여넣기 칩 실행: 실행 시점에 포커스 세대·활성 클립보드 선택 토큰·잠금·암호/터미널·content_type·preedit을
-    /// 모두 다시 검증한다. 대상 칸이 바뀌었거나 다른 클라이언트가 클립보드를 덮어썼으면 조용히 거부한다
+    /// 빠른 붙여넣기 칩 실행: 실행 시점에 포커스 세대·활성 클립보드 선택 소유자(PID 및 alive SelectionSource)·
+    /// 선택 토큰·잠금·암호/터미널·content_type·preedit을 모두 다시 검증한다.
+    /// 대상 칸이 바뀌었거나 다른 클라이언트·컴포지터(스크린샷 등)가 클립보드를 덮어썼으면 조용히 거부한다
     fn on_screen_quick_paste(
         &mut self,
         generation: u32,
         selection_token: u32,
+        requester_pid: Option<i32>,
     ) -> Result<(), KeysRefused> {
         if self.session_lock.is_locked() {
             return Err(KeysRefused::Locked);
@@ -1112,10 +1148,15 @@ impl BuntState {
             self.osk.last_focus_identity = current_focus;
             self.osk.bump_focus_generation();
         }
+        let selection_valid = requester_pid.is_some_and(|req_pid| {
+            self.osk.quick_paste_selection.as_ref().is_some_and(|sel| {
+                sel.token == selection_token && sel.pid == req_pid && sel.source.alive()
+            })
+        });
         if generation == 0
             || generation != self.osk.focus_generation
             || selection_token == 0
-            || self.osk.quick_paste_selection_token != Some(selection_token)
+            || !selection_valid
             || !self.quick_paste_eligible()
         {
             return Err(KeysRefused::NotOffered(EditCommand::Paste));
@@ -1159,7 +1200,7 @@ impl BuntState {
             QuickPasteContentSafety::Unsafe => false,
             QuickPasteContentSafety::ExplicitNonNormal => true,
             QuickPasteContentSafety::Normal => self.keyboard_focus().is_some_and(|surface| {
-                !is_ambiguous_password_client(&self.focus_info(&surface).app_id)
+                is_known_safe_normal_client(&self.focus_info(&surface).app_id)
             }),
         }
     }
@@ -1896,7 +1937,7 @@ mod tests {
             WEnum::Value(ContentPurpose::Normal),
             "org.buntos.Notes"
         ));
-        // Firefox·Chromium 등 암호 칸에서도 (0,0)을 보낼 수 있는 모호 클라이언트의 Normal 칸은 거부
+        // 미등록 커스텀 앱·임베디드 WebView·브라우저의 모호한 Normal(0,0) 칸은 fail-closed 거부
         assert!(!is_safe_quick_paste_for_client(
             none,
             WEnum::Value(ContentPurpose::Normal),
@@ -1906,6 +1947,11 @@ mod tests {
             none,
             WEnum::Value(ContentPurpose::Normal),
             "org.mozilla.firefox"
+        ));
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "com.example.CustomWebView"
         ));
         assert!(!is_safe_quick_paste_for_client(
             none,

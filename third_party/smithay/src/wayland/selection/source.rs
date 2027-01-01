@@ -26,6 +26,16 @@ impl SelectionSource {
     pub fn mime_types(&self) -> Vec<String> {
         self.provider.mime_types()
     }
+
+    /// Wayland client owning this selection source, if still alive.
+    pub fn client(&self) -> Option<wayland_server::Client> {
+        self.provider.client()
+    }
+
+    /// Whether the underlying Wayland selection source resource is still alive.
+    pub fn alive(&self) -> bool {
+        self.provider.alive()
+    }
 }
 
 /// Provider of the selection data.
@@ -45,6 +55,11 @@ impl SelectionSourceProvider {
     /// Mark selection source as no longer valid.
     pub fn cancel(&self) {
         selection_dispatch!(self; Self(source) => source.cancelled())
+    }
+
+    /// Wayland client owning this selection source, if still alive.
+    pub fn client(&self) -> Option<wayland_server::Client> {
+        selection_dispatch!(self; Self(source) => source.client())
     }
 
     /// Send the data with the specified `mime_type` using the given `fd`.

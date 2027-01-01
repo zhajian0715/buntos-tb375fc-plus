@@ -2891,14 +2891,19 @@ impl SelectionHandler for BuntState {
         _seat: Seat<Self>,
     ) {
         if ty == SelectionTarget::Clipboard {
-            let token = source.as_ref().and_then(|src| {
-                src.mime_types().iter().find_map(|mime| {
+            let selection = source.and_then(|src| {
+                let pid = src
+                    .client()
+                    .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                    .map(|cred| cred.pid)?;
+                let token = src.mime_types().iter().find_map(|mime| {
                     mime.strip_prefix("application/x-buntos-quick-paste-")
                         .and_then(|s| s.parse::<u32>().ok())
                         .filter(|&t| t != 0)
-                })
+                })?;
+                Some((token, src, pid))
             });
-            self.osk.set_quick_paste_selection_token(token);
+            self.osk.set_quick_paste_selection(selection);
         }
     }
 
