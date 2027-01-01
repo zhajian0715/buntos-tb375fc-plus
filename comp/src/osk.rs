@@ -1619,30 +1619,42 @@ impl BuntState {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let time = self.start_time.elapsed().as_millis() as u32;
-        let kb_focus = self.keyboard_focus();
-        let pointer_on_focused_app = pointer.current_focus().is_some_and(|surface| {
-            let not_shell = self
+        if pointer.is_grabbed() {
+            return;
+        }
+        let Some(kb_focus) = self.keyboard_focus() else {
+            return;
+        };
+        let is_matching_non_shell_focus = |state: &Self, surface: &WlSurface, kb: &WlSurface| {
+            let not_shell = state
                 .display_handle
                 .get_client(surface.id())
                 .ok()
-                .is_none_or(|client| !may_use(client.get_data::<ClientState>()));
-            not_shell
-                && kb_focus
-                    .as_ref()
-                    .is_none_or(|kb| same_surface(&surface, kb))
-        });
-        if !pointer_on_focused_app
-            && !pointer.is_grabbed()
-            && let Some(kb_focus) = kb_focus
-            && let Some(window) = self.window_for_surface(&self.root_surface(&kb_focus))
-            && let Some(geo) = self.space.element_geometry(&window)
-        {
+                .is_some_and(|client| !may_use(client.get_data::<ClientState>()));
+            not_shell && same_surface(surface, kb)
+        };
+        let time = self.start_time.elapsed().as_millis() as u32;
+        let pointer_ok = pointer
+            .current_focus()
+            .is_some_and(|surface| is_matching_non_shell_focus(self, &surface, &kb_focus));
+        if !pointer_ok {
+            let Some(window) = self.window_for_surface(&self.root_surface(&kb_focus)) else {
+                return;
+            };
+            let Some(geo) = self.space.element_geometry(&window) else {
+                return;
+            };
             let center = Point::<f64, Logical>::from((
                 f64::from(geo.loc.x) + f64::from(geo.size.w) * 0.5,
                 f64::from(geo.loc.y) + f64::from(geo.size.h) * 0.5,
             ));
             self.pointer_moved(center, time);
+            let revalidated = pointer
+                .current_focus()
+                .is_some_and(|surface| is_matching_non_shell_focus(self, &surface, &kb_focus));
+            if !revalidated {
+                return;
+            }
         }
         let mut frame = AxisFrame::new(time).source(AxisSource::Wheel);
         if dx != 0 {

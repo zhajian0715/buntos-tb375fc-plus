@@ -549,7 +549,7 @@ for idx, line in enumerate(raw.splitlines(), 1):
     if line == "":
         continue
     parts = line.split("\t")
-    if len(parts) != 2 or parts[0] not in ("EX", "NEW") or not parts[1]:
+    if len(parts) != 2 or parts[0] not in ("EX", "NEW", "UEX", "UNEW") or not parts[1]:
         sys.stderr.write(f"ERROR: malformed rollback manifest record at line {idx}: {line!r}\n")
         bad += 1
         continue
@@ -602,6 +602,34 @@ PY
               rollback_failures=$((rollback_failures + 1))
             fi
           fi
+        elif [ "$kind" = "UEX" ]; then
+          local src="${GEN_DIR}/files${dst}"
+          if [ -f "$src" ]; then
+            local umode
+            umode="$(stat -c %a "$src" 2>/dev/null || echo 0644)"
+            if ! su - "$TARGET_USER" -c '
+              set -euo pipefail
+              dst="$1"; mode="$2"
+              dir="$(dirname "$dst")"; base="$(basename "$dst")"
+              [ ! -L "$dir" ] && [ ! -L "$dst" ]
+              [ -d "$dir" ] || install -d -m 0755 "$dir"
+              tmp="$(mktemp "${dir}/.${base}.rollback.XXXXXX")"
+              trap "rm -f \"$tmp\"" ERR
+              cat > "$tmp"
+              chmod "$mode" "$tmp"
+              sync "$tmp"
+              mv -f "$tmp" "$dst"
+            ' _ "$dst" "$umode" < "$src"; then
+              rollback_failures=$((rollback_failures + 1))
+            fi
+          else
+            echo "ERROR: user rollback backup missing for ${dst}" >&2
+            rollback_failures=$((rollback_failures + 1))
+          fi
+        elif [ "$kind" = "UNEW" ]; then
+          if ! su - "$TARGET_USER" -c 'if [ -e "$1" ] || [ -L "$1" ]; then rm -f "$1"; fi' _ "$dst"; then
+            rollback_failures=$((rollback_failures + 1))
+          fi
         fi
       done < "$parsed_manifest"
       rm -f "$parsed_manifest" "$bad_count_file" || true
@@ -609,9 +637,7 @@ PY
   fi
 
   for created_dir in ${CREATED_USER_DIRS:-}; do
-    if [ -d "$created_dir" ] && [ ! -L "$created_dir" ]; then
-      su - "$TARGET_USER" -c 'rmdir "$1" >/dev/null 2>&1 || true' _ "$created_dir" || true
-    fi
+    su - "$TARGET_USER" -c 'if [ -d "$1" ] && [ ! -L "$1" ]; then rmdir "$1" >/dev/null 2>&1 || true; fi' _ "$created_dir" || true
   done
 
   if [ "$GREETER_ENABLED_BY_US" -eq 1 ]; then
@@ -900,6 +926,57 @@ atomic_install() {
   fi
 }
 
+# Record backup of a user-home file strictly under TARGET_USER privileges (never follow user-controlled symlinks as root).
+record_backup_user_file() {
+  local dst="$1"
+  if [ -n "${RECORDED_PATHS[$dst]+x}" ]; then
+    return 0
+  fi
+  RECORDED_PATHS["$dst"]=1
+  if su - "$TARGET_USER" -c '[ -L "$1" ]' _ "$dst"; then
+    echo "ERROR: refusing to overwrite symlinked user file: ${dst}" >&2
+    return 1
+  fi
+  if su - "$TARGET_USER" -c '[ -f "$1" ]' _ "$dst"; then
+    local rel_dir umode
+    rel_dir="$(dirname "${GEN_DIR}/files${dst}")"
+    mkdir -p "$rel_dir"
+    umode="$(su - "$TARGET_USER" -c 'stat -c %a "$1"' _ "$dst" 2>/dev/null || echo 0644)"
+    su - "$TARGET_USER" -c 'cat "$1"' _ "$dst" > "${GEN_DIR}/files${dst}"
+    chmod "$umode" "${GEN_DIR}/files${dst}"
+    printf 'UEX\t%s\n' "$dst" >> "$MANIFEST"
+  else
+    printf 'UNEW\t%s\n' "$dst" >> "$MANIFEST"
+  fi
+}
+
+# Atomically install a file into TARGET_HOME strictly under TARGET_USER privileges (zero root FS ops in user-controlled paths).
+atomic_install_user_file() {
+  local src="$1" dst="$2" mode="$3"
+  record_backup_user_file "$dst"
+  su - "$TARGET_USER" -c '
+    set -euo pipefail
+    dst="$1"; mode="$2"
+    dir="$(dirname "$dst")"; base="$(basename "$dst")"
+    [ ! -L "$dir" ] && [ ! -L "$dst" ]
+    [ -d "$dir" ] || install -d -m 0755 "$dir"
+    tmp="$(mktemp "${dir}/.${base}.tmp.XXXXXX")"
+    trap "rm -f \"$tmp\"" ERR
+    cat > "$tmp"
+    chmod "$mode" "$tmp"
+    sync "$tmp"
+    mv -f "$tmp" "$dst"
+  ' _ "$dst" "$mode" < "$src"
+}
+
+# Check exit-with-shell without ever reading user-controlled config as root.
+comp_exit_with_shell_enabled() {
+  if [ -f /etc/buntos/comp.toml ] && grep -Eq '^[[:space:]]*exit-with-shell[[:space:]]*=[[:space:]]*true' /etc/buntos/comp.toml 2>/dev/null; then
+    return 0
+  fi
+  su - "$TARGET_USER" -c '[ -f "$1" ] && [ ! -L "$1" ] && grep -Eq "^[[:space:]]*exit-with-shell[[:space:]]*=[[:space:]]*true" "$1"' _ "${TARGET_HOME}/.config/buntos/comp.toml" 2>/dev/null
+}
+
 # Capture pre-deploy service & compositor continuity baseline (M5).
 AB_WAS_ACTIVE=0
 if systemctl --user -M "${TARGET_USER}@" is-active --quiet buntos-auto-brightness.service 2>/dev/null; then
@@ -1042,29 +1119,29 @@ sysctl -p /etc/sysctl.d/90-tb375fc-quiet.conf >/dev/null
 atomic_install "${REMOTE_STAGE}/deploy.rev" /etc/buntos/tb375fc-deploy.rev 0644 root root
 CREATED_USER_DIRS=""
 for udir in "${TARGET_HOME}/.config" "${TARGET_HOME}/.config/foot" "${TARGET_HOME}/.config/buntos" "${TARGET_HOME}/.config/buntos/actions.d"; do
-  if [ -L "$udir" ]; then
+  if su - "$TARGET_USER" -c '[ -L "$1" ]' _ "$udir"; then
     echo "ERROR: refusing to operate on symlinked user config dir: ${udir}" >&2
     exit 1
   fi
 done
-for spec in "0755:${TARGET_HOME}/.config/foot" "0755:${TARGET_HOME}/.config/buntos" "0700:${TARGET_HOME}/.config/buntos/actions.d"; do
+for spec in "0755:${TARGET_HOME}/.config" "0755:${TARGET_HOME}/.config/foot" "0755:${TARGET_HOME}/.config/buntos" "0700:${TARGET_HOME}/.config/buntos/actions.d"; do
   umode="${spec%%:*}"
   udir="${spec#*:}"
-  if [ ! -d "$udir" ]; then
+  if su - "$TARGET_USER" -c '[ ! -d "$1" ]' _ "$udir"; then
     su - "$TARGET_USER" -c 'install -d -m "$1" "$2"' _ "$umode" "$udir"
     CREATED_USER_DIRS="${udir} ${CREATED_USER_DIRS}"
   fi
 done
-if [ ! -f "${TARGET_HOME}/.config/foot/foot.ini" ] || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
-  atomic_install "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644 "$TARGET_USER" "$TARGET_GID"
+if su - "$TARGET_USER" -c '[ ! -f "$1" ]' _ "${TARGET_HOME}/.config/foot/foot.ini" || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
+  atomic_install_user_file "${REMOTE_STAGE}/tools/foot.ini" "${TARGET_HOME}/.config/foot/foot.ini" 0644
 else
   echo "  preserving existing ${TARGET_HOME}/.config/foot/foot.ini"
 fi
-if [ ! -f "${TARGET_HOME}/.tmux.conf" ] || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
-  if [ -f "${TARGET_HOME}/.tmux.conf" ]; then
+if su - "$TARGET_USER" -c '[ ! -f "$1" ]' _ "${TARGET_HOME}/.tmux.conf" || [ "$SEED_USER_DEFAULTS" -eq 1 ]; then
+  if su - "$TARGET_USER" -c '[ -f "$1" ]' _ "${TARGET_HOME}/.tmux.conf"; then
     TMUX_CONF_EXISTED=1
   fi
-  atomic_install "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 0644 "$TARGET_USER" "$TARGET_GID"
+  atomic_install_user_file "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 0644
 
   # Snapshot live tmux state before hot-sourcing tmux.conf so rollback restores exact prior options & bindings (MED-2).
   if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
@@ -1251,8 +1328,7 @@ if [ "$RELOAD_COMP" -eq 1 ]; then
   systemctl --user -M "${TARGET_USER}@" restart tb-snip-pin.service bunt-cross-screen.service >/dev/null 2>&1 || true
   echo "  compositor session reloaded cleanly (bunt-comp PID ${new_comp_pid}, bunt-shell PID ${new_shell_pid})"
 elif [ "$RELOAD_SHELL" -eq 1 ] && [ -n "$comp_pid" ]; then
-  if grep -Eq '^[[:space:]]*exit-with-shell[[:space:]]*=[[:space:]]*true' \
-      /etc/buntos/comp.toml "${TARGET_HOME}/.config/buntos/comp.toml" 2>/dev/null; then
+  if comp_exit_with_shell_enabled; then
     echo "  skipping bunt-shell hot-reload because exit-with-shell=true is configured"
   else
     old_shell_pid="$(pgrep -u "$TARGET_UID" -P "$comp_pid" -f 'bunt-shell' | head -n1 || true)"
@@ -1380,8 +1456,7 @@ else
     exit 1
   fi
   exit_with_shell=0
-  if grep -Eq '^[[:space:]]*exit-with-shell[[:space:]]*=[[:space:]]*true' \
-      /etc/buntos/comp.toml "${TARGET_HOME}/.config/buntos/comp.toml" 2>/dev/null; then
+  if comp_exit_with_shell_enabled; then
     exit_with_shell=1
   fi
   shell_pid="$(pgrep -u "$TARGET_UID" -P "$now_comp_pid" -f 'bunt-shell' | head -n1 || true)"
