@@ -38,3 +38,4 @@ keyboard-mode-docked = 停靠键盘
 keyboard-mode-split = 分体键盘
 keyboard-size = 键盘大小
 keyboard-resize = 调整键盘大小
+keyboard-quick-paste = 快捷粘贴

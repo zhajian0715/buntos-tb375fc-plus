@@ -29,7 +29,7 @@ use crate::{
     board::{Board, Output},
     candidates::{CandidateView, Candidates},
     fcitx::{candidate_language, console_keys_of, script_of},
-    layout::{self, Action, COLUMNS, Commands, Face, Icon, Key, Script, Slot, Strip},
+    layout::{self, Action, COLUMNS, Commands, Face, Icon, Key, Script, Slot, Special, Strip},
 };
 
 const TRANSLATIONS: &Sources = &[
@@ -49,6 +49,13 @@ const KEY_MARGIN: i32 = 4;
 /// 지우기를 누르고 있으면 되풀이하기까지와 그 간격 (iPadOS)
 const REPEAT_DELAY: Duration = Duration::from_millis(500);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(100);
+/// 글자 키를 길게 눌러 보조 기호로 전환하는 대기 시간
+const LONG_PRESS_DELAY: Duration = Duration::from_millis(380);
+/// 스페이스 막대 좌우 커서 슬라이드 시작 임계값과 한 칸 이동 거리(논리 픽셀)
+const SPACE_SLIDE_START_PX: f32 = 18.0;
+const SPACE_SLIDE_STEP_PX: f32 = 24.0;
+/// 글자 키 아래로 쓸어 내리기(flick-down) 보조 기호 임계값(논리 픽셀)
+const FLICK_DOWN_PX: f32 = 24.0;
 /// 지우기 되풀이의 상한(20초). 손가락을 뗀 이벤트를 놓치면(창이 사라지는 등) 끝없이 지우지 않게 한다. 시험은 짧게 본다
 const MAX_REPEATS: u32 = if cfg!(test) { 5 } else { 200 };
 /// 미리 보기 풍선의 크기(키에 견준 배수)와 키 사이의 틈
@@ -78,6 +85,42 @@ const BAR_ROW: usize = 4;
 const ICON_SIZE: i32 = 22;
 /// 미끄러져 나오고 들어가는 시간 (tokens.css의 --duration)
 const SLIDE: u32 = 200;
+
+/// 스페이스 막대 가로 드래그로부터 커서 이동 스텝(음수=왼쪽, 양수=오른쪽), 새 기준 x, 슬라이드 활성 여부를 계산한다
+pub fn space_slide_steps(
+    anchor_x: f32,
+    current_x: f32,
+    active: bool,
+    start_px: f32,
+    step_px: f32,
+) -> (i32, f32, bool) {
+    if !anchor_x.is_finite()
+        || !current_x.is_finite()
+        || !start_px.is_finite()
+        || !step_px.is_finite()
+        || start_px <= 0.0
+        || step_px <= 0.0
+    {
+        return (0, if anchor_x.is_finite() { anchor_x } else { 0.0 }, active);
+    }
+    let dx = current_x - anchor_x;
+    if !active {
+        if dx.abs() < start_px {
+            return (0, anchor_x, false);
+        }
+        let step = if dx > 0.0 { 1 } else { -1 };
+        return (step, current_x, true);
+    }
+    let steps = ((dx / step_px).trunc() as i32).clamp(-16, 16);
+    let new_anchor = anchor_x + steps as f32 * step_px;
+    (steps, new_anchor, true)
+}
+
+fn is_flick_down(start: graphene::Point, current: graphene::Point) -> bool {
+    let dx = current.x() - start.x();
+    let dy = current.y() - start.y();
+    dx.is_finite() && dy.is_finite() && dy >= FLICK_DOWN_PX && dy >= dx.abs() * 1.5
+}
 
 /// 스케일 값을 허용 범위(0.75x–1.35x)로 제한한다. 비유한 숫자는 1.00x로 돌려놓는다
 pub fn clamp_scale(scale: f64) -> f64 {
@@ -171,10 +214,16 @@ struct Placed {
 struct Touch {
     sequence: Option<gdk::EventSequence>,
     began: (usize, u8),
+    began_point: Option<graphene::Point>,
     /// 지금 손가락 아래에서 칠 키. 처음 키에서 벗어났으면 None (글자 키는 다른 글자 키로 옮겨 간다)
     over: Option<(usize, u8)>,
-    /// 지우기 되풀이
+    /// 지우기 되풀이 또는 글자 키 길게 누르기 타이머
     repeat: Option<Rc<Cell<Option<glib::SourceId>>>>,
+    /// 스페이스 막대 좌우 슬라이드 커서 이동 상태 (조합 중이 아닐 때만 활성)
+    space_anchor_x: f32,
+    space_sliding: bool,
+    /// 아래로 쓸어 내리기 / 길게 누르기로 확정된 보조 기호
+    secondary: Option<char>,
 }
 
 /// 셸 창 전용 상단 도구 막대 (잠금·로그인 화면의 Embedded에는 만들지 않는다)
@@ -184,6 +233,8 @@ struct Toolbar {
     mode_btn: gtk::Button,
     drag_handle: gtk::Box,
     drag_pill: gtk::Box,
+    quick_paste_btn: gtk::Button,
+    quick_paste_text: gtk::Label,
     hide_btn: gtk::Button,
 }
 
@@ -233,6 +284,7 @@ struct Inner {
     on_size_cycle: RefCell<Option<Rc<dyn Fn()>>>,
     on_drag: RefCell<Option<DragCallbacks>>,
     on_resize: RefCell<Option<ResizeCallbacks>>,
+    on_quick_paste: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 /// 화면 키보드 하나
@@ -303,6 +355,25 @@ impl Keyboard {
             )]);
             drag_handle.append(&drag_pill);
 
+            let quick_paste_a11y = tr.get("keyboard-quick-paste");
+            let quick_paste_text = gtk::Label::builder()
+                .label("")
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(18)
+                .single_line_mode(true)
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .build();
+            let quick_paste_btn = gtk::Button::builder()
+                .child(&quick_paste_text)
+                .css_classes(["osk-quick-paste"])
+                .focusable(false)
+                .visible(false)
+                .tooltip_text(&quick_paste_a11y)
+                .build();
+            // 접근성 이름에는 일반 문구만 넣고 내부 라벨은 Presentation으로 두어 클립보드 텍스트를 AT-SPI에 노출하지 않는다
+            quick_paste_btn
+                .update_property(&[gtk::accessible::Property::Label(&quick_paste_a11y)]);
+
             let hide_btn = gtk::Button::builder()
                 .label("⌄")
                 .css_classes(["osk-tool-btn"])
@@ -322,6 +393,7 @@ impl Keyboard {
             container.append(&size_btn);
             container.append(&mode_btn);
             container.append(&drag_handle);
+            container.append(&quick_paste_btn);
             container.append(&hide_btn);
             panel.append(&container);
 
@@ -331,6 +403,8 @@ impl Keyboard {
                 mode_btn,
                 drag_handle,
                 drag_pill,
+                quick_paste_btn,
+                quick_paste_text,
                 hide_btn,
             }
         });
@@ -437,6 +511,7 @@ impl Keyboard {
             on_size_cycle: RefCell::default(),
             on_drag: RefCell::default(),
             on_resize: RefCell::default(),
+            on_quick_paste: RefCell::default(),
         }));
         keyboard.listen();
         keyboard.0.rebuild();
@@ -607,12 +682,48 @@ impl Keyboard {
         let had = !inner.candidates.is_empty();
         inner.candidates.update(candidates);
         let has = !inner.candidates.is_empty();
+        if has && !inner.touches.borrow().is_empty() {
+            // 조합 후보가 뜨면 진행 중인 스페이스 슬라이드·길게 누르기를 즉시 중단한다
+            inner.cancel_all();
+        }
         if !has {
             inner.expand(false);
         }
         if had != has {
             inner.refresh_bar();
         }
+    }
+
+    /// 셸 도구 막대의 비암호 빠른 붙여넣기 칩을 갱신하거나 숨긴다 (Embedded에서는 무시)
+    pub fn set_quick_paste(&self, preview: Option<&str>) {
+        let Some(toolbar) = &self.0.toolbar else {
+            return;
+        };
+        if !self.0.shell_controls.get() {
+            toolbar.quick_paste_text.set_label("");
+            toolbar.quick_paste_btn.set_visible(false);
+            return;
+        }
+        match preview.filter(|text| !text.is_empty()) {
+            Some(text) => {
+                toolbar.quick_paste_text.set_label(text);
+                toolbar.quick_paste_btn.set_visible(true);
+            }
+            None => {
+                toolbar.quick_paste_text.set_label("");
+                toolbar.quick_paste_btn.set_visible(false);
+            }
+        }
+    }
+
+    /// 빠른 붙여넣기 칩을 눌렀다
+    pub fn connect_quick_paste(&self, f: impl Fn() + 'static) {
+        self.0.on_quick_paste.replace(Some(Rc::new(f)));
+    }
+
+    /// 입력 칸 전환 등으로 진행 중인 터치 제스처(스페이스 슬라이드·길게 누르기)를 안전하게 초기화한다
+    pub fn reset_gestures(&self) {
+        self.0.cancel_all();
     }
 
     /// 후보를 골랐다: (후보들의 번호, 차례)
@@ -768,6 +879,12 @@ impl Keyboard {
             toolbar.mode_btn.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     call(&inner.on_mode_cycle);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.quick_paste_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_quick_paste);
                 }
             });
             let weak = Rc::downgrade(&self.0);
@@ -978,13 +1095,26 @@ impl Inner {
                 self.sink.send(Output::Delete);
                 Some(self.repeat_delete())
             }
+            Action::Char(c)
+                if self.board.borrow().page() == layout::Page::Letters
+                    && !self.board.borrow().ctrl()
+                    && self.candidates.is_empty() =>
+            {
+                layout::secondary_symbol(c)
+                    .map(|sym| self.arm_long_press(sequence.clone(), at, sym))
+            }
             _ => None,
         };
+        let space_anchor_x = point.map_or(0.0, |p| p.x());
         self.touches.borrow_mut().push(Touch {
             sequence,
             began: at,
+            began_point: point,
             over: Some(at),
             repeat,
+            space_anchor_x,
+            space_sliding: false,
+            secondary: None,
         });
         if key.action == Action::Shift {
             self.apply(Action::Shift);
@@ -997,34 +1127,96 @@ impl Inner {
         sequence: &Option<gdk::EventSequence>,
         point: Option<graphene::Point>,
     ) {
-        let mut touches = self.touches.borrow_mut();
-        let Some(touch) = touches.iter_mut().find(|touch| touch.sequence == *sequence) else {
-            return;
-        };
-        let under = if touch.began.0 == BAR_ROW {
-            self.bar_slot_at(point)
-        } else {
-            self.slot_at(point)
-        };
-        let typing = |at| {
-            self.key_at(at)
-                .is_some_and(|key| matches!(key.action, Action::Char(_)))
-        };
-        let over = match under {
-            Some(at) if at == touch.began => Some(at),
-            // 글자 키에서는 다른 글자 키로 밀 수 있다 (iPadOS)
-            Some(at) if typing(touch.began) && typing(at) => Some(at),
-            _ => None,
-        };
-        if over == touch.over {
-            return;
+        let mut cursor_steps: i32 = 0;
+        {
+            let mut touches = self.touches.borrow_mut();
+            let Some(touch) = touches.iter_mut().find(|touch| touch.sequence == *sequence) else {
+                return;
+            };
+            let began_key = self.key_at(touch.began);
+            // 조합 중이 아닐 때만 스페이스 막대 좌우 슬라이드 커서 이동을 활성화한다
+            if began_key
+                .as_ref()
+                .is_some_and(|key| key.action == Action::Space)
+                && self.candidates.is_empty()
+                && let Some(pt) = point
+            {
+                let (steps, new_anchor, active) = space_slide_steps(
+                    touch.space_anchor_x,
+                    pt.x(),
+                    touch.space_sliding,
+                    SPACE_SLIDE_START_PX,
+                    SPACE_SLIDE_STEP_PX,
+                );
+                touch.space_anchor_x = new_anchor;
+                touch.space_sliding = active;
+                if active {
+                    touch.over = Some(touch.began);
+                    cursor_steps = steps;
+                    // 슬라이드 중에는 일반 키 이탈 판정을 건너뛴다
+                    drop(touches);
+                    if cursor_steps != 0 {
+                        let special = if cursor_steps > 0 {
+                            Special::Right
+                        } else {
+                            Special::Left
+                        };
+                        for _ in 0..cursor_steps.unsigned_abs() {
+                            self.sink.send(Output::Key(special));
+                        }
+                    }
+                    return;
+                }
+            }
+            // 길게 누르기·아래로 쓸어 내리기로 보조 기호가 확정되면 그 키에 고정한다
+            if touch.secondary.is_some() {
+                touch.over = Some(touch.began);
+                return;
+            }
+            // 글자 쪽에서 아래로 쓸어 내리면 보조 기호로 즉시 전환한다
+            if let (Some(start), Some(cur)) = (touch.began_point, point)
+                && is_flick_down(start, cur)
+                && self.board.borrow().page() == layout::Page::Letters
+                && !self.board.borrow().ctrl()
+                && self.candidates.is_empty()
+                && let Some(Key {
+                    action: Action::Char(c),
+                    ..
+                }) = began_key
+                && let Some(sym) = layout::secondary_symbol(c)
+            {
+                stop(touch.repeat.take());
+                touch.secondary = Some(sym);
+                touch.over = Some(touch.began);
+                drop(touches);
+                self.show_pressed();
+                return;
+            }
+            let under = if touch.began.0 == BAR_ROW {
+                self.bar_slot_at(point)
+            } else {
+                self.slot_at(point)
+            };
+            let typing = |at| {
+                self.key_at(at)
+                    .is_some_and(|key| matches!(key.action, Action::Char(_)))
+            };
+            let over = match under {
+                Some(at) if at == touch.began => Some(at),
+                // 글자 키에서는 다른 글자 키로 밀 수 있다 (iPadOS)
+                Some(at) if typing(touch.began) && typing(at) => Some(at),
+                _ => None,
+            };
+            if over == touch.over {
+                return;
+            }
+            touch.over = over;
+            // 처음 키에서 벗어나면 지우기 되풀이 및 길게 누르기 타이머를 멈춘다
+            if over != Some(touch.began) {
+                stop(touch.repeat.take());
+            }
         }
-        touch.over = over;
-        // 지우기에서 벗어나면 되풀이를 멈춘다. 돌아와도 다시 되풀이하지 않는다
-        if over.is_none() {
-            stop(touch.repeat.take());
-        }
-        drop(touches);
+        let _ = cursor_steps;
         self.show_pressed();
     }
 
@@ -1037,6 +1229,14 @@ impl Inner {
         };
         stop(touch.repeat);
         self.show_pressed();
+        // 스페이스 커서 슬라이드 후 떼기에서는 공백을 입력하지 않는다
+        if touch.space_sliding {
+            return;
+        }
+        if let Some(sym) = touch.secondary {
+            self.apply(Action::Char(sym));
+            return;
+        }
         let Some(key) = touch.over.and_then(|at| self.key_at(at)) else {
             return;
         };
@@ -1051,6 +1251,45 @@ impl Inner {
             }
             action => self.apply(action),
         }
+    }
+
+    /// 글자 키를 일정 시간 길게 누르면 보조 기호로 전환하고 미리 보기 풍선을 갱신한다
+    fn arm_long_press(
+        self: &Rc<Self>,
+        sequence: Option<gdk::EventSequence>,
+        at: (usize, u8),
+        symbol: char,
+    ) -> Rc<Cell<Option<glib::SourceId>>> {
+        let source = Rc::new(Cell::new(None));
+        let (weak, slot) = (Rc::downgrade(self), source.clone());
+        let timer = glib::timeout_add_local_once(LONG_PRESS_DELAY, move || {
+            slot.set(None);
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if !inner.candidates.is_empty()
+                || inner.board.borrow().page() != layout::Page::Letters
+                || inner.board.borrow().ctrl()
+            {
+                return;
+            }
+            let mut activated = false;
+            {
+                let mut touches = inner.touches.borrow_mut();
+                if let Some(touch) = touches
+                    .iter_mut()
+                    .find(|t| t.sequence == sequence && t.began == at && t.over == Some(at))
+                {
+                    touch.secondary = Some(symbol);
+                    activated = true;
+                }
+            }
+            if activated {
+                inner.show_pressed();
+            }
+        });
+        source.set(Some(timer));
+        source
     }
 
     /// 후보를 글자판 자리에 펼치거나 접는다. 펼친 동안 글자판은 보이지 않고 눌리지 않는다
@@ -1156,14 +1395,15 @@ impl Inner {
             placed
                 .iter()
                 .find(|key| Some(key.at) == touch.over && matches!(key.key.action, Action::Char(_)))
+                .map(|key| (key, touch.secondary))
         });
         match typing {
-            Some(key) => self.show_preview(key),
+            Some((key, secondary)) => self.show_preview(key, secondary),
             None => self.preview.set_visible(false),
         }
     }
 
-    fn show_preview(&self, key: &Placed) {
+    fn show_preview(&self, key: &Placed, secondary: Option<char>) {
         // 보이는 키는 칸에서 둘레의 여백(KEY_MARGIN)을 뺀 자리다. 키를 다시 만든 직후에도 맞도록 격자로 셈한다
         let slot = self.slot_rect(key.at, key.key.width);
         let margin = KEY_MARGIN as f32;
@@ -1175,13 +1415,15 @@ impl Inner {
             self.preview.set_visible(false);
             return;
         };
+        let shown_secondary = secondary.map(|sym| layout::shown(self.board.borrow().script(), sym));
+        let preview_text = shown_secondary.as_deref().unwrap_or(label.as_str());
         let (face_width, face_height) = (slot.width() - 2.0 * margin, slot.height() - 2.0 * margin);
         let width = (face_width * PREVIEW_WIDTH).round();
         let height = (face_height * PREVIEW_HEIGHT).round();
         let room = (self.host.width() as f32 - width).max(0.0);
         let x = (origin.x() + (face_width - width) / 2.0).clamp(0.0, room);
         let y = (origin.y() - height - PREVIEW_GAP).max(0.0);
-        self.preview.set_label(label);
+        self.preview.set_label(preview_text);
         self.preview.set_size_request(width as i32, height as i32);
         self.preview.set_margin_start(x as i32);
         self.preview.set_margin_top(y as i32);
@@ -1635,6 +1877,36 @@ mod tests {
         assert_eq!(scaled_row_height(920, SCALE_LARGE), 94);
         assert!(scaled_row_height(920, MIN_SCALE) >= MIN_SCALED_ROW);
         assert!(scaled_row_height(920, MAX_SCALE) <= MAX_SCALED_ROW);
+    }
+
+    #[test]
+    fn space_slide_steps_tracks_threshold_direction_and_non_finite_guards() {
+        // 임계값 미만 이동은 슬라이드를 켜지 않는다 (일반 스페이스 입력 유지)
+        assert_eq!(space_slide_steps(100.0, 117.0, false, 18.0, 24.0), (0, 100.0, false));
+        // 오른쪽 임계값 돌파 -> 즉시 +1, 기준점을 현재 위치로 갱신
+        assert_eq!(space_slide_steps(100.0, 120.0, false, 18.0, 24.0), (1, 120.0, true));
+        // 이후 24px마다 추가 이동
+        assert_eq!(space_slide_steps(120.0, 143.0, true, 18.0, 24.0), (0, 120.0, true));
+        assert_eq!(space_slide_steps(120.0, 145.0, true, 18.0, 24.0), (1, 144.0, true));
+        // 왼쪽으로 50px 되돌아가면 -2 스텝
+        assert_eq!(space_slide_steps(144.0, 94.0, true, 18.0, 24.0), (-2, 96.0, true));
+        // 비유한 좌표 및 잘못된 스텝 크기는 안전하게 무시
+        assert_eq!(space_slide_steps(f32::NAN, 100.0, false, 18.0, 24.0), (0, 0.0, false));
+        assert_eq!(space_slide_steps(100.0, f32::INFINITY, true, 18.0, 24.0), (0, 100.0, true));
+        assert_eq!(space_slide_steps(100.0, 150.0, true, 18.0, 0.0), (0, 100.0, true));
+    }
+
+    #[test]
+    fn flick_down_requires_predominantly_downward_drag() {
+        let start = graphene::Point::new(100.0, 40.0);
+        // 아래로 26px: 활성
+        assert!(is_flick_down(start, graphene::Point::new(106.0, 66.0)));
+        // 위로 쓸어 올리기 (단축 줄 방향): 비활성
+        assert!(!is_flick_down(start, graphene::Point::new(100.0, -20.0)));
+        // 가로 슬라이드 (다른 글자 키로 밀기): 비활성
+        assert!(!is_flick_down(start, graphene::Point::new(150.0, 66.0)));
+        // 짧은 터치 흔들림: 비활성
+        assert!(!is_flick_down(start, graphene::Point::new(100.0, 55.0)));
     }
 
     /// 보낸 키를 적어 둔다

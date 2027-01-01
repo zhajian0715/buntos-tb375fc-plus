@@ -761,9 +761,9 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
             }
             bunt_osk_v1::Request::WatchTextInput => {
                 if !state.osk.watchers.contains(resource) {
-                    // 지금 상태를 바로 알린다. 이벤트 루프가 돌 때마다 정하므로 마지막으로 정한 값이 지금 값이다
-                    resource.text_input(u32::from(state.osk.published));
+                    // 지금 상태를 바로 알린다. edit_commands를 먼저 보내어 text_input 처리 시 최신 명령을 보장한다
                     send_commands(resource, state.osk.commands);
+                    resource.text_input(u32::from(state.osk.published));
                     state.osk.watchers.push(resource.clone());
                 }
             }
@@ -964,14 +964,8 @@ impl BuntState {
         if !active {
             self.osk.last_cursor = None;
         }
-        if active != self.osk.published {
-            self.osk.published = active;
-            tracing::debug!("text input {}", if active { "on" } else { "off" });
-            for watcher in &self.osk.watchers {
-                watcher.text_input(u32::from(active));
-            }
-        }
-        // 글 입력이 꺼진 동안에는 그대로 둔다: 칸을 옮기는 동안 단추가 깜빡이지 않는다
+        // 글 입력이 켜질 때 edit_commands를 text_input보다 먼저 보내어 셸이 암호 칸·터미널 여부를
+        // 이전 값으로 오판하는 1-이벤트 창을 없앤다. 글 입력이 꺼진 동안에는 그대로 둔다
         if active {
             let commands = offered(self.secret_field(), self.key_place());
             if commands != self.osk.commands {
@@ -980,6 +974,13 @@ impl BuntState {
                 for watcher in &self.osk.watchers {
                     send_commands(watcher, commands);
                 }
+            }
+        }
+        if active != self.osk.published {
+            self.osk.published = active;
+            tracing::debug!("text input {}", if active { "on" } else { "off" });
+            for watcher in &self.osk.watchers {
+                watcher.text_input(u32::from(active));
             }
         }
         if std::mem::take(&mut self.osk.tap.tapped) && active && !self.cross_screen.is_active() {

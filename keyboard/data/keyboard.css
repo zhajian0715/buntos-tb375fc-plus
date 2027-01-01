@@ -158,6 +158,24 @@
   background: var(--osk-key-function);
 }
 
+.osk-quick-paste {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--osk-key);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: none;
+  color: var(--label);
+  font-family: var(--font-family);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+}
+
+.osk-quick-paste:hover,
+.osk-quick-paste:active {
+  background: var(--osk-key-function);
+}
+
 .osk-drag-handle {
   min-height: 28px;
 }

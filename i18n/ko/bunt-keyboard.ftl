@@ -38,3 +38,4 @@ keyboard-mode-docked = 고정 키보드
 keyboard-mode-split = 분할 키보드
 keyboard-size = 키보드 크기
 keyboard-resize = 키보드 크기 조절
+keyboard-quick-paste = 빠른 붙여넣기

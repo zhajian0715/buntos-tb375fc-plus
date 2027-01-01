@@ -382,6 +382,57 @@ pub fn shown(script: Script, sent: char) -> String {
     }
 }
 
+/// 글자 쪽에서 아래로 쓸어 내리거나(flick) 길게 눌러(long-press) 바로 입력할 수 있는 보조 기호
+pub fn secondary_symbol(latin: char) -> Option<char> {
+    match latin {
+        'q' => Some('1'),
+        'w' => Some('2'),
+        'e' => Some('3'),
+        'r' => Some('4'),
+        't' => Some('5'),
+        'y' => Some('6'),
+        'u' => Some('7'),
+        'i' => Some('8'),
+        'o' => Some('9'),
+        'p' => Some('0'),
+        'a' => Some('@'),
+        's' => Some('#'),
+        'd' => Some('$'),
+        'f' => Some('&'),
+        'g' => Some('*'),
+        'h' => Some('('),
+        'j' => Some(')'),
+        'k' => Some('\''),
+        'l' => Some('"'),
+        'z' => Some('%'),
+        'x' => Some('-'),
+        'c' => Some('+'),
+        'v' => Some('='),
+        'b' => Some('/'),
+        'n' => Some(';'),
+        'm' => Some(':'),
+        ',' => Some('!'),
+        '.' => Some('?'),
+        _ => None,
+    }
+}
+
+fn top_row_hint(latin: char) -> Option<char> {
+    match latin {
+        'q' => Some('1'),
+        'w' => Some('2'),
+        'e' => Some('3'),
+        'r' => Some('4'),
+        't' => Some('5'),
+        'y' => Some('6'),
+        'u' => Some('7'),
+        'i' => Some('8'),
+        'o' => Some('9'),
+        'p' => Some('0'),
+        _ => None,
+    }
+}
+
 /// 글자 키 하나. Shift를 누르면 대문자(한글은 바뀌는 자모만)를 보낸다
 fn letter(script: Script, latin: char, shifted: bool) -> Key {
     let upper = latin.to_ascii_uppercase();
@@ -395,7 +446,8 @@ fn letter(script: Script, latin: char, shifted: bool) -> Key {
         // 두벌식 표에 없는 자리는 없다 (LETTER_ROWS는 모두 표에 있다)
         Script::Hangul => jamo(send).unwrap_or(send),
     };
-    char_key(send, label.to_string(), None, 4)
+    let hint = (!shifted).then(|| top_row_hint(latin)).flatten();
+    char_key(send, label.to_string(), hint, 4)
 }
 
 fn char_key(send: char, label: String, hint: Option<char>, width: u8) -> Key {
@@ -1334,5 +1386,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn secondary_symbols_cover_letter_rows_and_top_row_digits() {
+        let top: String = "qwertyuiop"
+            .chars()
+            .filter_map(secondary_symbol)
+            .collect();
+        assert_eq!(top, "1234567890");
+        assert_eq!(secondary_symbol('a'), Some('@'));
+        assert_eq!(secondary_symbol('z'), Some('%'));
+        assert_eq!(secondary_symbol(','), Some('!'));
+        assert_eq!(secondary_symbol('.'), Some('?'));
+        assert_eq!(secondary_symbol('Q'), None);
+        assert_eq!(secondary_symbol(' '), None);
+        let [first, _, _, _] = rows(Script::Latin, Page::Letters, Shift::Off, false);
+        let hints: Vec<Option<char>> = first
+            .iter()
+            .filter_map(|slot| match slot {
+                Slot::Key(Key {
+                    face: Face::Text(_, hint),
+                    action: Action::Char(_),
+                    ..
+                }) => Some(*hint),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            hints,
+            ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']
+                .into_iter()
+                .map(Some)
+                .collect::<Vec<_>>()
+        );
     }
 }

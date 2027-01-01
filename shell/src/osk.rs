@@ -17,15 +17,81 @@ use std::{
 
 use bunt_i18n::Translations;
 use bunt_keyboard::{
-    Candidates, CompositorKeyboard, InputMode, Keyboard, OskMode, Room, TOOLBAR_HEIGHT,
-    TextInputEvent, clamp_scale, mode, next_scale_preset,
+    Candidates, Command, Commands, CompositorKeyboard, InputMode, KeySink, Keyboard, OskMode,
+    Output, Room, TOOLBAR_HEIGHT, TextInputEvent, clamp_scale, mode, next_scale_preset,
     rules::{Decision, Rules},
 };
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use serde::{Deserialize, Serialize};
 
-use crate::input_source::InputSources;
+use crate::{clipboard::ClipboardHistory, input_source::InputSources};
+
+/// 빠른 붙여넣기 칩 최대 표시 글자 수 (한 줄 유지 및 도구 막대 폭 보호)
+const QUICK_PASTE_MAX_CHARS: usize = 16;
+
+/// 빠른 붙여넣기 칩 표시 정책 (fail-closed).
+/// 컴포지터가 현재 입력 칸의 edit_commands를 알린 뒤(`Some(commands)`) cut·copy·paste가 모두 허용된
+/// 일반 텍스트 칸에서만, 클립보드 기록 활성 + 화면 미잠금 + IME 후보 없음 + 텍스트 항목일 때만 허용한다.
+fn quick_paste_eligible(
+    commands: Option<Commands>,
+    clipboard_enabled: bool,
+    locked: bool,
+    has_candidates: bool,
+    is_text_item: bool,
+) -> bool {
+    let Some(commands) = commands else {
+        return false;
+    };
+    commands.cut
+        && commands.copy
+        && commands.paste
+        && clipboard_enabled
+        && !locked
+        && !has_candidates
+        && is_text_item
+}
+
+/// 클립보드 미리 보기를 한 줄 칩 문구로 정리한다 (제어·양방향 서식 문자 제거 + UTF-8 안전 말줄임)
+fn format_quick_paste_chip(preview: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let mut clean = String::new();
+    let mut gap = false;
+    for c in preview.chars() {
+        if matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            gap = !clean.is_empty();
+            continue;
+        }
+        if gap {
+            clean.push(' ');
+            gap = false;
+        }
+        clean.push(c);
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    let count = clean.chars().count();
+    let clipped = if count > max_chars {
+        let mut s: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    } else {
+        clean
+    };
+    Some(format!("📋 {clipped}"))
+}
 
 /// 레이어 이름이자 창의 접근성 이름 (comp/src/osk.rs의 KEYBOARD_NAMESPACE, agent/src/atspi.rs의 KEYBOARD_WINDOW)
 const NAMESPACE: &str = "bunt-osk";
@@ -305,8 +371,17 @@ struct Inner {
     /// 컴포지터의 셸 전용 화면 키보드 프로토콜: 키를 보내고 글 입력 상태를 받는다
     compositor: CompositorKeyboard,
     sources: InputSources,
+    clipboard: ClipboardHistory,
     rules: Cell<Rules>,
     config: Cell<OskConfig>,
+    /// 현재 입력 칸에 대해 컴포지터가 명시적으로 알린 edit_commands (수신 전 None = fail-closed)
+    last_commands: Cell<Option<Commands>>,
+    /// 현재 입력기 후보 표시 여부 (조합 중에는 빠른 붙여넣기 칩을 숨긴다)
+    has_candidates: Cell<bool>,
+    /// 현재 칩에 표시 중인 클립보드 항목 ID
+    pending_quick_paste: Cell<Option<u64>>,
+    /// 이미 한 번 붙여넣은 항목은 다시 띄우지 않는다
+    dismissed_clipboard_id: Cell<Option<u64>>,
     /// 플로팅 모드 현재 여백 (Wayland 표면 로컬 좌표 기반 드래그 갱신에 사용)
     floating_pos: Cell<(i32, i32)>,
     /// 우하단 모서리 크기 조절 시작 시점의 스케일 (누적 오프셋 기준)
@@ -327,7 +402,11 @@ pub struct Osk(Rc<Inner>);
 
 impl Osk {
     /// 컴포지터가 화면 키보드 프로토콜을 주지 않으면(컴포지터가 셸로 띄우지 않았다) 키를 넣을 수 없으므로 띄우지 않는다
-    pub fn start(app: &gtk::Application, sources: &InputSources) -> Option<Self> {
+    pub fn start(
+        app: &gtk::Application,
+        sources: &InputSources,
+        clipboard: &ClipboardHistory,
+    ) -> Option<Self> {
         let Some(compositor) =
             gdk::Display::default().and_then(|display| CompositorKeyboard::connect(&display))
         else {
@@ -354,8 +433,13 @@ impl Osk {
             keyboard,
             compositor,
             sources: sources.clone(),
+            clipboard: clipboard.clone(),
             rules: Cell::default(),
             config: Cell::new(config),
+            last_commands: Cell::new(None),
+            has_candidates: Cell::new(false),
+            pending_quick_paste: Cell::new(None),
+            dismissed_clipboard_id: Cell::new(None),
             floating_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
             resize_start_scale: Cell::new(config.scale),
             last_screen: Cell::new((0, 0)),
@@ -365,6 +449,12 @@ impl Osk {
             listeners: RefCell::default(),
         }));
         osk.follow_sources();
+        let weak_clip = Rc::downgrade(&osk.0);
+        osk.0.clipboard.subscribe(move || {
+            if let Some(inner) = weak_clip.upgrade() {
+                Osk(inner).sync_quick_paste();
+            }
+        });
         osk.connect_keyboard();
         osk.clip_input();
         osk.apply_presentation();
@@ -524,6 +614,12 @@ impl Osk {
                 }
             },
         );
+        let weak = Rc::downgrade(&self.0);
+        self.0.keyboard.connect_quick_paste(move || {
+            if let Some(inner) = weak.upgrade() {
+                Osk(inner).trigger_quick_paste();
+            }
+        });
         // 다 들어간 뒤에 창을 내린다. 그사이 다시 뜨게 됐으면 내리지 않는다
         let weak = Rc::downgrade(&self.0);
         self.0.keyboard.connect_concealed(move || {
@@ -767,21 +863,111 @@ impl Osk {
 
     /// 컴포지터가 알린 글 입력 소식을 받은 차례로 규칙에 넣는다 (꺼졌다 바로 켜지면 숨기려던 것을 그만둔다)
     fn read_text_input(&self) {
+        let mut dirty_quick_paste = false;
         for event in self.0.compositor.take_text_input() {
             match event {
-                TextInputEvent::Changed(active) => self.decide(|rules| rules.text_input(active)),
-                TextInputEvent::Tapped => self.decide(Rules::tapped),
-                TextInputEvent::Commands(commands) => self.0.keyboard.set_commands(commands),
-                TextInputEvent::Candidates(candidates) => self.offer(candidates),
+                TextInputEvent::Changed(active) => {
+                    // 입력 칸 전환 시 진행 중인 터치 제스처·후보 상태를 초기화한다.
+                    // edit_commands는 컴포지터가 text_input보다 먼저 보내며 변경 시에만 재전송한다
+                    self.0.keyboard.reset_gestures();
+                    self.0.has_candidates.set(false);
+                    self.decide(|rules| rules.text_input(active));
+                    dirty_quick_paste = true;
+                }
+                TextInputEvent::Tapped => {
+                    self.0.keyboard.reset_gestures();
+                    self.decide(Rules::tapped);
+                }
+                TextInputEvent::Commands(commands) => {
+                    self.0.last_commands.set(Some(commands));
+                    self.0.keyboard.set_commands(commands);
+                    dirty_quick_paste = true;
+                }
+                TextInputEvent::Candidates(candidates) => {
+                    self.offer(candidates);
+                    dirty_quick_paste = true;
+                }
             }
+        }
+        if dirty_quick_paste {
+            self.sync_quick_paste();
         }
     }
 
     /// 키보드가 들어간 뒤에 늦게 온 후보는 버린다. 입력기가 후보 창에 다시 그린다
     fn offer(&self, candidates: Candidates) {
         if self.0.keyboard.is_revealed() {
+            let has = !candidates.texts.is_empty();
+            self.0.has_candidates.set(has);
             self.0.keyboard.set_candidates(candidates);
         }
+    }
+
+    fn sync_quick_paste(&self) {
+        let inner = &self.0;
+        let items = inner.clipboard.items();
+        let newest = items.first();
+        let is_text = newest.is_some_and(|item| item.kind == crate::clipboard_history::Kind::Text);
+        let eligible = inner.keyboard.is_revealed()
+            && quick_paste_eligible(
+                inner.last_commands.get(),
+                inner.clipboard.enabled(),
+                inner.clipboard.locked(),
+                inner.has_candidates.get(),
+                is_text,
+            );
+        if !eligible {
+            inner.pending_quick_paste.set(None);
+            inner.keyboard.set_quick_paste(None);
+            return;
+        }
+        let Some(item) = newest else {
+            inner.pending_quick_paste.set(None);
+            inner.keyboard.set_quick_paste(None);
+            return;
+        };
+        if inner.dismissed_clipboard_id.get() == Some(item.id) {
+            inner.pending_quick_paste.set(None);
+            inner.keyboard.set_quick_paste(None);
+            return;
+        }
+        match format_quick_paste_chip(&item.preview, QUICK_PASTE_MAX_CHARS) {
+            Some(label) => {
+                inner.pending_quick_paste.set(Some(item.id));
+                inner.keyboard.set_quick_paste(Some(&label));
+            }
+            None => {
+                inner.pending_quick_paste.set(None);
+                inner.keyboard.set_quick_paste(None);
+            }
+        }
+    }
+
+    fn trigger_quick_paste(&self) {
+        let inner = &self.0;
+        let Some(item_id) = inner.pending_quick_paste.get() else {
+            return;
+        };
+        let still_eligible = inner.keyboard.is_revealed()
+            && quick_paste_eligible(
+                inner.last_commands.get(),
+                inner.clipboard.enabled(),
+                inner.clipboard.locked(),
+                inner.has_candidates.get(),
+                true,
+            );
+        if !still_eligible {
+            self.sync_quick_paste();
+            return;
+        }
+        // pick() 내부의 동기 구독 알림 전에 먼저 처리 완료로 표시해 칩이 다시 깜빡이지 않게 한다
+        inner.dismissed_clipboard_id.set(Some(item_id));
+        inner.pending_quick_paste.set(None);
+        inner.keyboard.set_quick_paste(None);
+        inner.clipboard.pick(item_id);
+        inner
+            .compositor
+            .send(Output::Command(Command::Paste));
     }
 
     fn read_every(&self, interval: Duration) {
@@ -824,6 +1010,7 @@ impl Osk {
             inner.compositor.show_candidates(true);
             self.read_every(READ_TYPING);
         }
+        self.sync_quick_paste();
         self.apply_input_region();
         let mode: OskMode = inner.config.get().mode.into();
         let (fill, centered) = insets_for(mode, inner.keyboard.heights().1);
@@ -849,6 +1036,9 @@ impl Osk {
     fn hide(&self) {
         let inner = &self.0;
         cancel(&inner.hide_timer);
+        inner.has_candidates.set(false);
+        inner.pending_quick_paste.set(None);
+        inner.keyboard.set_quick_paste(None);
         self.notify_visibility(false);
         if !inner.keyboard.is_revealed() {
             return;
@@ -1116,5 +1306,56 @@ mod tests {
         assert_eq!(compute_resized_scale(1.0, 1472, f64::NAN, 0.0), 1.0);
         assert_eq!(compute_resized_scale(1.0, 1472, 5000.0, 0.0), bunt_keyboard::MAX_SCALE);
         assert_eq!(compute_resized_scale(1.0, 1472, -5000.0, 0.0), bunt_keyboard::MIN_SCALE);
+    }
+
+    #[test]
+    fn quick_paste_is_strictly_fail_closed_for_passwords_terminals_lock_and_composition() {
+        let normal = Some(Commands {
+            cut: true,
+            copy: true,
+            paste: true,
+        });
+        let password = Some(Commands {
+            cut: false,
+            copy: false,
+            paste: true,
+        });
+        let terminal = Some(Commands {
+            cut: false,
+            copy: true,
+            paste: true,
+        });
+        // 일반 텍스트 칸 + 클립보드 활성 + 미잠금 + 후보 없음 + 텍스트 항목 -> 허용
+        assert!(quick_paste_eligible(normal, true, false, false, true));
+        // 컴포지터 edit_commands 수신 전 -> 차단 (fail-closed)
+        assert!(!quick_paste_eligible(None, true, false, false, true));
+        // 암호 칸 / 터미널 -> 차단
+        assert!(!quick_paste_eligible(password, true, false, false, true));
+        assert!(!quick_paste_eligible(terminal, true, false, false, true));
+        // 클립보드 기록 비활성 / 화면 잠금 / IME 후보 조합 중 / 이미지·파일 항목 -> 차단
+        assert!(!quick_paste_eligible(normal, false, false, false, true));
+        assert!(!quick_paste_eligible(normal, true, true, false, true));
+        assert!(!quick_paste_eligible(normal, true, false, true, true));
+        assert!(!quick_paste_eligible(normal, true, false, false, false));
+    }
+
+    #[test]
+    fn quick_paste_chip_formats_single_line_and_truncates_utf8_safely() {
+        assert_eq!(format_quick_paste_chip("  \n\t ", 18), None);
+        assert_eq!(
+            format_quick_paste_chip("hello\n  world\u{7}", 18).as_deref(),
+            Some("📋 hello world")
+        );
+        // 양방향 서식 문자·제로 폭 문자는 제거된다
+        assert_eq!(
+            format_quick_paste_chip("\u{202E}abc\u{200B}def\u{FEFF}", 18).as_deref(),
+            Some("📋 abcdef")
+        );
+        let cjk = "这是一段很长的剪贴板测试文本内容用于验证截断";
+        let formatted = format_quick_paste_chip(cjk, 8).unwrap();
+        assert!(formatted.starts_with("📋 "));
+        assert!(formatted.ends_with('…'));
+        // "📋 " (2 chars) + 7 CJK chars + "…" (1 char) = 10 chars total
+        assert_eq!(formatted.chars().count(), 10);
     }
 }

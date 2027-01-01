@@ -39,3 +39,4 @@ keyboard-mode-docked = Docked Keyboard
 keyboard-mode-split = Split Keyboard
 keyboard-size = Keyboard Size
 keyboard-resize = Resize Keyboard
+keyboard-quick-paste = Quick Paste
