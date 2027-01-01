@@ -2128,3 +2128,75 @@ window.touch button.force-quit-close {
 popover.drop-in > contents {
   animation: menu-drop-in var(--duration) ease-out;
 }
+
+/* Tablet OSK v2: zero-shift satellite shortcut wing and live tuner drawer */
+.osk-satellite-wing,
+.osk-tuner-panel {
+  border-radius: var(--radius-xl);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: var(--shadow-menu), 0 0 0 1px var(--glass-outline);
+  color: var(--label);
+}
+
+.osk-wing-title,
+.osk-tuner-title {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  color: var(--label-secondary);
+}
+
+button.osk-wing-chip {
+  min-height: 32px;
+  padding: 2px 10px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--control-bg);
+  box-shadow: none;
+  color: var(--label);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+button.osk-wing-chip:hover {
+  background: var(--hover);
+}
+
+button.osk-wing-chip:active {
+  background: var(--pressed);
+}
+
+button.osk-tuner-seg {
+  min-height: 28px;
+  padding: 2px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--control-bg);
+  box-shadow: none;
+  color: var(--label);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+}
+
+button.osk-tuner-seg:hover {
+  background: var(--hover);
+}
+
+button.osk-tuner-seg.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 700;
+}
+
+.osk-tuner-label {
+  font-size: var(--text-footnote);
+  color: var(--label-secondary);
+}
+
+.osk-tuner-val {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  color: var(--label);
+}
+

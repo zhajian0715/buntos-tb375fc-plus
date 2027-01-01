@@ -75,6 +75,8 @@ mod notification_policy;
 mod input_mode;
 // 화면 키보드 창 (터치 모드에서 글 칸을 누르면 뜬다)
 mod osk;
+// 태블릿 UX v2 선언적 설정 (tablet-ux.toml)
+mod tablet_ux_config;
 // 하루 한 번 업데이트 확인과 알림
 mod updates;
 

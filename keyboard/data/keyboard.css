@@ -204,3 +204,104 @@
   opacity: 1.0;
   background: var(--osk-key-function);
 }
+
+/* Tablet UX v2: 工具栏激活态、Prototype B 护掌列与下沿触屏摇杆条 */
+.osk-tool-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.osk-palm-guard {
+  padding: 2px;
+}
+
+.osk-palm-key {
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 2px;
+  border-radius: var(--radius-md);
+  background: var(--osk-key-function);
+  border: none;
+  box-shadow: var(--osk-key-shadow);
+  color: var(--label);
+  font-family: var(--font-family);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.osk-palm-key:active {
+  background: var(--osk-key);
+}
+
+.osk-nav-strip {
+  min-height: 48px;
+  padding: 2px 6px 4px;
+}
+
+.osk-nav-key {
+  min-height: 34px;
+  min-width: 38px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--osk-key-function);
+  border: none;
+  box-shadow: var(--osk-key-shadow);
+  color: var(--label);
+  font-family: var(--font-family);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+}
+
+.osk-nav-key:active,
+.osk-nav-key.on {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.osk-nav-mode-btn {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 6px;
+}
+
+.osk-nav-puck {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 22px;
+  background: var(--osk-key-function);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+.osk-nav-puck.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.osk-nav-puck.scroll-mode {
+  background: color-mix(in srgb, var(--accent) 22%, var(--osk-key-function));
+}
+
+.osk-nav-hint {
+  font-size: 9px;
+  color: var(--label-secondary);
+  opacity: 0.25;
+}
+
+.osk-nav-puck.active .osk-nav-hint {
+  opacity: 0.7;
+}
+
+.osk-nav-puck.dir-up .hint-up,
+.osk-nav-puck.dir-down .hint-down,
+.osk-nav-puck.dir-left .hint-left,
+.osk-nav-puck.dir-right .hint-right {
+  opacity: 1.0;
+  color: var(--accent);
+  font-weight: 800;
+}
+
+.osk-nav-nub {
+  font-size: 16px;
+  color: var(--accent);
+}

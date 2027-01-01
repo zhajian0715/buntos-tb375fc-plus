@@ -29,6 +29,7 @@ use crate::{
     board::{Board, Output},
     candidates::{CandidateView, Candidates},
     fcitx::{candidate_language, console_keys_of, script_of},
+    joystick::NavPuck,
     layout::{self, Action, COLUMNS, Commands, Face, Icon, Key, Script, Slot, Special, Strip},
 };
 
@@ -73,6 +74,16 @@ const MAX_SCALED_ROW: i32 = 108;
 pub(crate) const BAR_HEIGHT: i32 = 48;
 /// 셸 창 전용 상단 도구 막대 높이 (크기/모드/드래그/숨기기)
 pub const TOOLBAR_HEIGHT: i32 = 36;
+/// 셸 창 전용 하단 触屏摇杆控制条高度
+pub const NAV_STRIP_HEIGHT: i32 = 48;
+
+/// 单手键盘贴边侧（控制 Prototype B 护掌列与摇杆镜像方向）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandSide {
+    Left,
+    #[default]
+    Right,
+}
 /// 연속 크기 조절 범위 및 S/M/L 프리셋
 pub const MIN_SCALE: f64 = 0.75;
 pub const MAX_SCALE: f64 = 1.35;
@@ -229,13 +240,34 @@ struct Touch {
 /// 셸 창 전용 상단 도구 막대 (잠금·로그인 화면의 Embedded에는 만들지 않는다)
 struct Toolbar {
     container: gtk::Box,
+    wing_btn: gtk::Button,
+    tuner_btn: gtk::Button,
     size_btn: gtk::Button,
     mode_btn: gtk::Button,
+    hand_btn: gtk::Button,
     drag_handle: gtk::Box,
     drag_pill: gtk::Box,
     quick_paste_btn: gtk::Button,
     quick_paste_text: gtk::Label,
     hide_btn: gtk::Button,
+}
+
+/// Prototype B 外侧护掌缓冲区（Esc / Tab / 123 / Shift，仅在 셸 窗口模式显示，锁屏严格隔离）
+struct PalmGuard {
+    left_col: gtk::Box,
+    right_col: gtk::Box,
+    left_buttons: [gtk::Button; 4],
+    right_buttons: [gtk::Button; 4],
+}
+
+/// 셸 창 전용 하단 触屏摇杆控制条（Esc / Tab / Ctrl + NavPuck，锁屏严格隔离）
+struct NavStrip {
+    container: gtk::Box,
+    keys_box: gtk::Box,
+    esc_btn: gtk::Button,
+    tab_btn: gtk::Button,
+    ctrl_btn: gtk::Button,
+    puck: NavPuck,
 }
 
 type DragCallbacks = (Rc<dyn Fn()>, Rc<dyn Fn(f64, f64)>, Rc<dyn Fn()>);
@@ -252,6 +284,8 @@ struct Inner {
     revealer: gtk::Revealer,
     panel: gtk::Box,
     toolbar: Option<Toolbar>,
+    palm_guard: Option<PalmGuard>,
+    nav_strip: Option<NavStrip>,
     resize_grip: Option<gtk::Label>,
     grid: gtk::Grid,
     /// 단축 줄 (Window). 칸은 키 격자와 같은 46칸(분체 모드에서는 64칸)이다
@@ -280,6 +314,9 @@ struct Inner {
     scale: Cell<f64>,
     screen_height: Cell<i32>,
     row: Cell<i32>,
+    row_override: Cell<Option<i32>>,
+    palm_guard_px: Cell<i32>,
+    hand: Cell<HandSide>,
     on_next_source: RefCell<Option<Rc<dyn Fn()>>>,
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
     on_concealed: RefCell<Option<Rc<dyn Fn()>>>,
@@ -290,6 +327,10 @@ struct Inner {
     on_resize: RefCell<Option<ResizeCallbacks>>,
     on_quick_paste: RefCell<Option<Rc<dyn Fn()>>>,
     on_expand_changed: RefCell<Option<Rc<dyn Fn(bool)>>>,
+    on_wing_toggle: RefCell<Option<Rc<dyn Fn()>>>,
+    on_tuner_toggle: RefCell<Option<Rc<dyn Fn()>>>,
+    on_hand_swap: RefCell<Option<Rc<dyn Fn()>>>,
+    on_scroll_axis: RefCell<Option<Rc<dyn Fn(i32, i32)>>>,
 }
 
 /// 화면 키보드 하나
@@ -323,6 +364,22 @@ impl Keyboard {
             .build();
         // 셸 창 전용 상단 도구 막대(기본 숨김, enable_shell_controls() 호출 시 표시). Embedded에는 두지 않는다
         let toolbar = is_window.then(|| {
+            let wing_btn = gtk::Button::builder()
+                .label("⚡")
+                .css_classes(["osk-tool-btn", "osk-wing-btn"])
+                .focusable(false)
+                .tooltip_text("快捷面板（零位移外挂翼）")
+                .build();
+            wing_btn.update_property(&[gtk::accessible::Property::Label("快捷面板")]);
+
+            let tuner_btn = gtk::Button::builder()
+                .label("🎛")
+                .css_classes(["osk-tool-btn", "osk-tuner-btn"])
+                .focusable(false)
+                .tooltip_text("形态与尺寸实时调节")
+                .build();
+            tuner_btn.update_property(&[gtk::accessible::Property::Label("键盘实时调节")]);
+
             let size_btn = gtk::Button::builder()
                 .label("M")
                 .css_classes(["osk-tool-btn"])
@@ -340,6 +397,14 @@ impl Keyboard {
             mode_btn.update_property(&[gtk::accessible::Property::Label(
                 &tr.get("keyboard-mode-docked"),
             )]);
+
+            let hand_btn = gtk::Button::builder()
+                .label("⇄")
+                .css_classes(["osk-tool-btn"])
+                .focusable(false)
+                .tooltip_text("切换左右单手镜像")
+                .build();
+            hand_btn.update_property(&[gtk::accessible::Property::Label("左右手镜像切换")]);
 
             let drag_pill = gtk::Box::builder()
                 .css_classes(["osk-drag-pill"])
@@ -395,17 +460,23 @@ impl Keyboard {
                 .visible(false)
                 .build();
             container.set_size_request(-1, TOOLBAR_HEIGHT);
-            container.append(&size_btn);
+            container.append(&wing_btn);
+            container.append(&tuner_btn);
             container.append(&mode_btn);
+            container.append(&size_btn);
             container.append(&drag_handle);
             container.append(&quick_paste_btn);
+            container.append(&hand_btn);
             container.append(&hide_btn);
             panel.append(&container);
 
             Toolbar {
                 container,
+                wing_btn,
+                tuner_btn,
                 size_btn,
                 mode_btn,
+                hand_btn,
                 drag_handle,
                 drag_pill,
                 quick_paste_btn,
@@ -425,9 +496,97 @@ impl Keyboard {
         });
         // 후보를 펼치는 판은 글자판과 같은 자리에 겹친다. 글자판의 크기를 따르고 판의 높이는 그대로다
         let candidates = CandidateView::new();
-        let keys = gtk::Overlay::builder().child(&grid).build();
+        let keys = gtk::Overlay::builder().child(&grid).hexpand(true).build();
         keys.add_overlay(candidates.panel());
-        panel.append(&keys);
+        let palm_guard = if is_window {
+            let mk_col = || {
+                let col = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(4)
+                    .homogeneous(true)
+                    .css_classes(["osk-palm-guard"])
+                    .visible(false)
+                    .build();
+                let labels = ["Esc", "Tab", "123", "⇧"];
+                let buttons: [gtk::Button; 4] = std::array::from_fn(|i| {
+                    let btn = gtk::Button::builder()
+                        .label(labels[i])
+                        .css_classes(["osk-palm-key"])
+                        .focusable(false)
+                        .vexpand(true)
+                        .build();
+                    col.append(&btn);
+                    btn
+                });
+                (col, buttons)
+            };
+            let (left_col, left_buttons) = mk_col();
+            let (right_col, right_buttons) = mk_col();
+            let body_row = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(2)
+                .hexpand(true)
+                .build();
+            body_row.append(&left_col);
+            body_row.append(&keys);
+            body_row.append(&right_col);
+            panel.append(&body_row);
+            Some(PalmGuard {
+                left_col,
+                right_col,
+                left_buttons,
+                right_buttons,
+            })
+        } else {
+            panel.append(&keys);
+            None
+        };
+        let nav_strip = is_window.then(|| {
+            let esc_btn = gtk::Button::builder()
+                .label("Esc")
+                .css_classes(["osk-nav-key"])
+                .focusable(false)
+                .build();
+            let tab_btn = gtk::Button::builder()
+                .label("Tab")
+                .css_classes(["osk-nav-key"])
+                .focusable(false)
+                .build();
+            let ctrl_btn = gtk::Button::builder()
+                .label("Ctrl")
+                .css_classes(["osk-nav-key"])
+                .focusable(false)
+                .build();
+            let keys_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(4)
+                .hexpand(true)
+                .valign(gtk::Align::Center)
+                .build();
+            keys_box.append(&esc_btn);
+            keys_box.append(&tab_btn);
+            keys_box.append(&ctrl_btn);
+            let puck = NavPuck::new();
+            let container = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .css_classes(["osk-nav-strip"])
+                .hexpand(true)
+                .visible(false)
+                .build();
+            container.set_size_request(-1, NAV_STRIP_HEIGHT);
+            container.append(&keys_box);
+            container.append(puck.widget());
+            panel.append(&container);
+            NavStrip {
+                container,
+                keys_box,
+                esc_btn,
+                tab_btn,
+                ctrl_btn,
+                puck,
+            }
+        });
 
         let (revealer_child, resize_grip): (gtk::Widget, Option<gtk::Label>) = if is_window {
             let grip = gtk::Label::builder()
@@ -491,6 +650,8 @@ impl Keyboard {
             revealer,
             panel,
             toolbar,
+            palm_guard,
+            nav_strip,
             resize_grip,
             grid,
             bar,
@@ -510,6 +671,9 @@ impl Keyboard {
             scale: Cell::new(SCALE_MEDIUM),
             screen_height: Cell::new(0),
             row: Cell::new(MIN_ROW),
+            row_override: Cell::new(None),
+            palm_guard_px: Cell::new(0),
+            hand: Cell::new(HandSide::Right),
             on_next_source: RefCell::default(),
             on_hide: RefCell::default(),
             on_concealed: RefCell::default(),
@@ -520,6 +684,10 @@ impl Keyboard {
             on_resize: RefCell::default(),
             on_quick_paste: RefCell::default(),
             on_expand_changed: RefCell::default(),
+            on_wing_toggle: RefCell::default(),
+            on_tuner_toggle: RefCell::default(),
+            on_hand_swap: RefCell::default(),
+            on_scroll_axis: RefCell::default(),
         }));
         keyboard.listen();
         keyboard.0.rebuild();
@@ -536,7 +704,7 @@ impl Keyboard {
         WeakKeyboard(Rc::downgrade(&self.0))
     }
 
-    /// 셸 창 전용 상단 도구 막대(크기/모드/드래그/숨기기)와 플로팅 크기 조절 손잡이를 켠다.
+    /// 셸 창 전용 상단 도구 막대(크기/모드/드래그/숨기기)와 플로팅 크기 조절 손잡이, 触屏摇杆控制条를 켠다.
     /// 잠금·로그인 화면(Embedded)에서는 아무 일도 하지 않는다
     pub fn enable_shell_controls(&self) {
         if self.0.toolbar.is_none() || self.0.shell_controls.replace(true) {
@@ -545,8 +713,116 @@ impl Keyboard {
         if let Some(toolbar) = &self.0.toolbar {
             toolbar.container.set_visible(true);
         }
+        if let Some(nav) = &self.0.nav_strip {
+            nav.container.set_visible(true);
+        }
         self.0.sync_mode_chrome();
+        self.0.sync_palm_guard();
+        self.0.sync_hand_layout();
         self.0.resize();
+    }
+
+    /// 覆盖行高（单手紧凑模式 `34..=50 px`，传入 `None` 恢复屏幕比例计算）。Embedded 忽略
+    pub fn set_row_height_override(&self, px: Option<i32>) {
+        if self.0.room.is_none() {
+            return;
+        }
+        let clean = px.map(|h| h.clamp(34, 50));
+        if self.0.row_override.replace(clean) != clean {
+            let row = self.0.effective_row_height();
+            if self.0.row.replace(row) != row {
+                self.0.resize();
+                self.0.rebuild();
+            }
+            self.0.candidates.reflow_sheet();
+        }
+    }
+
+    /// 设置 Prototype B 外侧护掌缓冲区宽度（0–76 px，0 为关闭）。Embedded 忽略
+    pub fn set_palm_guard_px(&self, px: i32) {
+        if self.0.palm_guard.is_none() {
+            return;
+        }
+        let clamped = px.clamp(0, 76);
+        if self.0.palm_guard_px.replace(clamped) != clamped {
+            self.0.sync_palm_guard();
+        }
+    }
+
+    /// 设置单手贴边侧（控制护掌列与下沿摇杆的左右镜像）。Embedded 忽略
+    pub fn set_hand_side(&self, hand: HandSide) {
+        if self.0.room.is_none() {
+            return;
+        }
+        if self.0.hand.replace(hand) != hand {
+            self.0.sync_palm_guard();
+            self.0.sync_hand_layout();
+        }
+    }
+
+    /// 设置触屏摇杆最高巡航频率（8–26 Hz）
+    pub fn set_joystick_max_hz(&self, max_hz: f32) {
+        if let Some(nav) = &self.0.nav_strip {
+            nav.puck.set_max_hz(max_hz);
+        }
+    }
+
+    /// 设置主面板不透明度（0.55–0.98）
+    pub fn set_panel_opacity(&self, opacity: f64) {
+        if self.0.room.is_none() {
+            return;
+        }
+        let op = if opacity.is_finite() {
+            opacity.clamp(0.55, 0.98)
+        } else {
+            0.94
+        };
+        self.0.panel.set_opacity(op);
+    }
+
+    /// 同步工具栏 ⚡ 快捷翼按钮激活态
+    pub fn set_wing_active(&self, active: bool) {
+        if let Some(toolbar) = &self.0.toolbar {
+            if active {
+                toolbar.wing_btn.add_css_class("active");
+            } else {
+                toolbar.wing_btn.remove_css_class("active");
+            }
+        }
+    }
+
+    /// 同步工具栏 🎛 实时调节面板按钮激活态
+    pub fn set_tuner_active(&self, active: bool) {
+        if let Some(toolbar) = &self.0.toolbar {
+            if active {
+                toolbar.tuner_btn.add_css_class("active");
+            } else {
+                toolbar.tuner_btn.remove_css_class("active");
+            }
+        }
+    }
+
+    /// 更新模式按钮短标签（如 B·护掌 / A·单手 / C·双手 / 经典底栏）
+    pub fn set_mode_label(&self, label: &str) {
+        if let Some(toolbar) = &self.0.toolbar {
+            toolbar.mode_btn.set_label(label);
+        }
+    }
+
+    pub fn connect_wing_toggle(&self, f: impl Fn() + 'static) {
+        self.0.on_wing_toggle.replace(Some(Rc::new(f)));
+    }
+
+    pub fn connect_tuner_toggle(&self, f: impl Fn() + 'static) {
+        self.0.on_tuner_toggle.replace(Some(Rc::new(f)));
+    }
+
+    pub fn connect_hand_swap(&self, f: impl Fn() + 'static) {
+        self.0.on_hand_swap.replace(Some(Rc::new(f)));
+    }
+
+    pub fn connect_scroll_axis(&self, f: impl Fn(i32, i32) + 'static) {
+        self.0.on_scroll_axis.replace(Some(Rc::new(f)));
     }
 
     /// 표시 형태(Docked/Floating/Split)를 바꾼다. 잠금·로그인 화면(Embedded)에서는 항상 Docked를 유지한다
@@ -644,7 +920,7 @@ impl Keyboard {
     /// 화면 높이(논리 픽셀)에 맞춰 키 높이를 정한다
     pub fn set_screen_height(&self, height: i32) {
         self.0.screen_height.set(height);
-        let row = scaled_row_height(height, self.0.scale.get());
+        let row = self.0.effective_row_height();
         if self.0.row.replace(row) != row {
             self.0.resize();
             self.0.rebuild();
@@ -680,14 +956,19 @@ impl Keyboard {
     pub fn heights(&self) -> (i32, i32) {
         let row = self.0.row.get();
         if self.0.room.is_some() {
-            let extra = if self.0.shell_controls.get() {
+            let extra_top = if self.0.shell_controls.get() {
                 TOOLBAR_HEIGHT
             } else {
                 0
             };
+            let extra_bottom = if self.0.shell_controls.get() {
+                NAV_STRIP_HEIGHT
+            } else {
+                0
+            };
             (
-                preview_room_with_extra(row, extra),
-                panel_with_bar_height(row) + extra,
+                preview_room_with_extra(row, extra_top),
+                panel_with_bar_height(row) + extra_top + extra_bottom,
             )
         } else {
             (0, panel_height(row))
@@ -922,7 +1203,84 @@ impl Keyboard {
         if let Some(bar) = &self.0.bar {
             self.listen_to_presses(bar.upcast_ref());
         }
+        if let Some(palm) = &self.0.palm_guard {
+            for buttons in [&palm.left_buttons, &palm.right_buttons] {
+                let actions = [
+                    Action::Key(Special::Escape),
+                    Action::Key(Special::Tab),
+                    Action::Turn(layout::Page::Numbers),
+                    Action::Shift,
+                ];
+                for (btn, action) in buttons.iter().zip(actions) {
+                    let weak = Rc::downgrade(&self.0);
+                    btn.connect_clicked(move |_| {
+                        if let Some(inner) = weak.upgrade() {
+                            if action == Action::Turn(layout::Page::Numbers)
+                                && inner.board.borrow().page() != layout::Page::Letters
+                            {
+                                inner.apply(Action::Turn(layout::Page::Letters));
+                            } else {
+                                inner.apply(action);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(nav) = &self.0.nav_strip {
+            let weak = Rc::downgrade(&self.0);
+            nav.esc_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.apply(Action::Key(Special::Escape));
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            nav.tab_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.apply(Action::Key(Special::Tab));
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            nav.ctrl_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.apply(Action::Ctrl);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            nav.puck.connect_step(move |dir| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.sink.send(Output::Key(dir.to_special()));
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            nav.puck.connect_scroll(move |dx, dy| {
+                if let Some(inner) = weak.upgrade() {
+                    let cb = inner.on_scroll_axis.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb(dx, dy);
+                    }
+                }
+            });
+        }
         if let Some(toolbar) = &self.0.toolbar {
+            let weak = Rc::downgrade(&self.0);
+            toolbar.wing_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_wing_toggle);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.tuner_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_tuner_toggle);
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.hand_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    call(&inner.on_hand_swap);
+                }
+            });
             let weak = Rc::downgrade(&self.0);
             toolbar.size_btn.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
@@ -1460,6 +1818,9 @@ impl Inner {
         for touch in self.touches.take() {
             stop(touch.repeat);
         }
+        if let Some(nav) = &self.nav_strip {
+            nav.puck.reset();
+        }
         self.show_pressed();
     }
 
@@ -1607,6 +1968,7 @@ impl Inner {
         if let Some(grip) = &self.resize_grip {
             grip.set_visible(controls && mode == OskMode::Floating);
         }
+        self.sync_palm_guard();
     }
 
     /// 격자 좌표에서 그 자리 키의 칸. 격자는 46칸(분체 모드에서는 64칸) × 4줄의 같은 크기 칸이므로 셈으로 안다. 키를 다시 만든
@@ -1682,19 +2044,66 @@ impl Inner {
             .map(|key| key.key.clone())
     }
 
+    fn effective_row_height(&self) -> i32 {
+        if let Some(override_px) = self.row_override.get() {
+            return override_px.clamp(34, 50);
+        }
+        let screen_h = self.screen_height.get();
+        if screen_h > 0 {
+            scaled_row_height(screen_h, self.scale.get())
+        } else {
+            ((f64::from(MIN_ROW) * self.scale.get()).round() as i32)
+                .clamp(MIN_SCALED_ROW, MAX_SCALED_ROW)
+        }
+    }
+
+    fn sync_palm_guard(&self) {
+        let Some(palm) = &self.palm_guard else {
+            return;
+        };
+        let px = self.palm_guard_px.get();
+        let show = self.shell_controls.get() && px > 0 && self.mode.get() == OskMode::Floating;
+        let hand = self.hand.get();
+        palm.left_col.set_size_request(px, -1);
+        palm.right_col.set_size_request(px, -1);
+        palm.left_col.set_visible(show && hand == HandSide::Left);
+        palm.right_col.set_visible(show && hand == HandSide::Right);
+    }
+
+    fn sync_hand_layout(&self) {
+        let Some(nav) = &self.nav_strip else {
+            return;
+        };
+        match self.hand.get() {
+            HandSide::Right => {
+                nav.container.reorder_child_after(nav.puck.widget(), Some(&nav.keys_box));
+            }
+            HandSide::Left => {
+                nav.container.reorder_child_after(&nav.keys_box, Some(nav.puck.widget()));
+            }
+        }
+    }
+
     /// 띠와 판의 크기를 줄 높이에 맞춘다. 셸의 창은 크기가 그대로여야 미끄러지는 동안 창 크기가 바뀌지 않는다
     fn resize(&self) {
         let row = self.row.get();
         if let Some(room) = &self.room {
-            let extra = if self.shell_controls.get() {
+            let extra_top = if self.shell_controls.get() {
                 TOOLBAR_HEIGHT
             } else {
                 0
             };
-            let top_room = preview_room_with_extra(row, extra);
+            let extra_bottom = if self.shell_controls.get() {
+                NAV_STRIP_HEIGHT
+            } else {
+                0
+            };
+            let top_room = preview_room_with_extra(row, extra_top);
             room.set_size_request(-1, top_room);
-            self.root
-                .set_size_request(-1, top_room + panel_with_bar_height(row) + extra);
+            self.root.set_size_request(
+                -1,
+                top_room + panel_with_bar_height(row) + extra_top + extra_bottom,
+            );
         }
     }
 

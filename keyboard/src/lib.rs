@@ -21,6 +21,7 @@ mod compositor;
 mod embed;
 pub mod fcitx;
 pub mod focus;
+pub mod joystick;
 pub mod layout;
 pub mod mode;
 pub mod rules;
@@ -34,12 +35,17 @@ pub use compositor::{
     WindowAction,
 };
 pub use embed::embed;
+pub use joystick::{
+    DEFAULT_JOYSTICK_MAX_HZ, JoystickConfig, JoystickDirection, JoystickEvent, JoystickMode,
+    JoystickState, MAX_JOYSTICK_MAX_HZ, MIN_JOYSTICK_MAX_HZ, NavPuck, clamp_joystick_max_hz,
+};
 pub use layout::{Command, Commands, Script};
 pub use mode::InputMode;
 pub use sink::{EditableKeys, KeySink};
 pub use view::{
-    Keyboard, MAX_SCALE, MIN_SCALE, Room, SCALE_LARGE, SCALE_MEDIUM, SCALE_SMALL, TOOLBAR_HEIGHT,
-    WeakKeyboard, clamp_scale, next_scale_preset, scale_preset_label, scaled_row_height,
+    HandSide, Keyboard, MAX_SCALE, MIN_SCALE, NAV_STRIP_HEIGHT, Room, SCALE_LARGE, SCALE_MEDIUM,
+    SCALE_SMALL, TOOLBAR_HEIGHT, WeakKeyboard, clamp_scale, next_scale_preset, scale_preset_label,
+    scaled_row_height,
 };
 
 #[cfg(test)]
