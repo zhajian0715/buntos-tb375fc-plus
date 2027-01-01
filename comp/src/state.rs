@@ -2892,10 +2892,18 @@ impl SelectionHandler for BuntState {
     ) {
         if ty == SelectionTarget::Clipboard {
             let selection = source.and_then(|src| {
-                let pid = src
-                    .client()
-                    .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                    .map(|cred| cred.pid)?;
+                let client = src.client()?;
+                let pid = client
+                    .get_data::<ClientState>()
+                    .map(|data| data.spawned_pid.load(std::sync::atomic::Ordering::Acquire))
+                    .filter(|&pid| pid != 0)
+                    .and_then(|pid| i32::try_from(pid).ok())
+                    .or_else(|| {
+                        client
+                            .get_credentials(&self.display_handle)
+                            .ok()
+                            .map(|cred| cred.pid)
+                    })?;
                 let token = src.mime_types().iter().find_map(|mime| {
                     mime.strip_prefix("application/x-buntos-quick-paste-")
                         .and_then(|s| s.parse::<u32>().ok())

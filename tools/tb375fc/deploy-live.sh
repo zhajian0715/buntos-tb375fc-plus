@@ -251,6 +251,11 @@ resolve_session_path() {
   printf '%s' "$sp"
 }
 
+resolve_as_user() {
+  local check_path="$1" name="$2"
+  su - "$TARGET_USER" -c 'PATH="$1" command -v "$2" 2>/dev/null || true' _ "$check_path" "$name"
+}
+
 verify_wrapper() {
   local name="$1"
   local wrapper="/usr/local/bin/${name}"
@@ -271,21 +276,27 @@ verify_wrapper() {
     echo "Unable to determine target user session PATH for ${TARGET_USER}!" >&2
     exit 1
   fi
-  resolved="$(PATH="$session_path" command -v "$name" || true)"
+  resolved="$(resolve_as_user "$session_path" "$name")"
   if [ "$resolved" != "$wrapper" ]; then
     echo "Wrapper ${wrapper} does not take precedence in ${TARGET_USER} session PATH (${session_path}); resolved=${resolved:-none}!" >&2
     exit 1
   fi
   local comp_pid comp_path comp_resolved
   comp_pid="$(pgrep -u "$(id -u "$TARGET_USER")" -x bunt-comp | head -n1 || true)"
-  if [ -n "$comp_pid" ] && [ -r "/proc/${comp_pid}/environ" ]; then
+  if [ -n "$comp_pid" ]; then
+    if [ ! -r "/proc/${comp_pid}/environ" ]; then
+      echo "Live bunt-comp PID ${comp_pid} environ is unreadable; refusing to assume wrapper PATH precedence!" >&2
+      exit 1
+    fi
     comp_path="$(tr '\0' '\n' < "/proc/${comp_pid}/environ" | sed -n 's/^PATH=//p' | head -n1 || true)"
-    if [ -n "$comp_path" ]; then
-      comp_resolved="$(PATH="$comp_path" command -v "$name" || true)"
-      if [ "$comp_resolved" != "$wrapper" ]; then
-        echo "Wrapper ${wrapper} does not take precedence in live bunt-comp PATH (${comp_path}); resolved=${comp_resolved:-none}!" >&2
-        exit 1
-      fi
+    if [ -z "$comp_path" ]; then
+      echo "Live bunt-comp PID ${comp_pid} has no PATH in environ; refusing to assume wrapper PATH precedence!" >&2
+      exit 1
+    fi
+    comp_resolved="$(resolve_as_user "$comp_path" "$name")"
+    if [ "$comp_resolved" != "$wrapper" ]; then
+      echo "Wrapper ${wrapper} does not take precedence in live bunt-comp PATH (${comp_path}); resolved=${comp_resolved:-none}!" >&2
+      exit 1
     fi
   fi
   bash -n "$wrapper" || { echo "Wrapper ${wrapper} has invalid shell syntax!" >&2; exit 1; }
@@ -294,7 +305,7 @@ verify_wrapper() {
   python3 - "$name" "$wrapper" "$stock" "$target" "$actual_sha" <<'PY'
 import sys
 name, wrapper, stock, target, actual_sha = sys.argv[1:6]
-actual = open(wrapper, "r", encoding="utf-8").read()
+actual = open(wrapper, "rb").read()
 label = "shell" if name == "bunt-shell" else "settings"
 canonical_plain = (
     "#!/bin/sh\n"
@@ -306,7 +317,7 @@ canonical_plain = (
     f'    exec {target} "$@"\n'
     "fi\n"
     f'exec {stock} "$@"\n'
-)
+).encode("utf-8")
 canonical_gsk = (
     "#!/bin/sh\n"
     f"# Revert to the packaged {label} on a system update.\n"
@@ -320,11 +331,11 @@ canonical_gsk = (
     f'    exec {target} "$@"\n'
     "fi\n"
     f'exec {stock} "$@"\n'
-)
+).encode("utf-8")
 allowed = (canonical_plain, canonical_gsk) if name == "bunt-shell" else (canonical_plain,)
 if actual not in allowed:
     raise SystemExit(
-        f"Wrapper {wrapper} does not match exact canonical SHA-256 guard for {stock} ({actual_sha}) -> {target}; refusing to deploy!"
+        f"Wrapper {wrapper} does not match byte-exact canonical SHA-256 guard for {stock} ({actual_sha}) -> {target}; refusing to deploy!"
     )
 PY
 }
@@ -390,6 +401,7 @@ GREETER_ENABLED_BY_US=0
 ROOT_USER_MGR_TOUCHED=0
 ROOT_WP_STOPPED=0
 ROOT_FC_STOPPED=0
+PREV_TMUX_RESTORE="${GEN_DIR}/prev-tmux-restore.conf"
 TMUX_CONF_EXISTED=0
 TMUX_SOURCED=0
 GREETD_STOPPED=0
@@ -497,12 +509,12 @@ rollback_generation() {
       rm -f "$rev_manifest" || true
       rollback_failures=$((rollback_failures + 1))
     else
-      while IFS=$'\t' read -r kind dst; do
-        if [ -z "$kind" ] && [ -z "$dst" ]; then
-          continue
-        fi
-        if [ -z "$dst" ]; then
-          echo "ERROR: malformed rollback manifest entry with empty destination (kind=${kind})" >&2
+      while IFS= read -r manifest_line || [ -n "$manifest_line" ]; do
+        [ -z "$manifest_line" ] && continue
+        local kind="" dst="" extra=""
+        IFS=$'\t' read -r kind dst extra <<< "$manifest_line"
+        if [ -n "$extra" ] || [ -z "$dst" ]; then
+          echo "ERROR: malformed rollback manifest record: '${manifest_line}'" >&2
           rollback_failures=$((rollback_failures + 1))
           continue
         fi
@@ -578,39 +590,13 @@ rollback_generation() {
     fi
   fi
   if [ "$TMUX_SOURCED" -eq 1 ]; then
-    if [ "$TMUX_CONF_EXISTED" -eq 1 ]; then
-      if [ -f "${TARGET_HOME}/.tmux.conf" ]; then
-        su - "$TARGET_USER" -c "tmux source-file '${TARGET_HOME}/.tmux.conf'" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+    if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
+      if [ -s "$PREV_TMUX_RESTORE" ]; then
+        su - "$TARGET_USER" -c "tmux source-file '${PREV_TMUX_RESTORE}'" >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
       else
-        echo "ERROR: restored ${TARGET_HOME}/.tmux.conf is missing; cannot revert live tmux config" >&2
+        echo "ERROR: pre-deployment tmux snapshot ${PREV_TMUX_RESTORE} is missing or empty; cannot revert live tmux state" >&2
         rollback_failures=$((rollback_failures + 1))
       fi
-    elif su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
-      su - "$TARGET_USER" -c '
-        tmux set -gu mouse \; \
-          set -gu history-limit \; \
-          set -sgu escape-time \; \
-          set -gu default-terminal \; \
-          set -gu terminal-overrides \; \
-          set -gu set-clipboard \; \
-          set -gu base-index \; \
-          setw -gu pane-base-index \; \
-          set -gu renumber-windows \; \
-          setw -gu mode-keys \; \
-          set -gu status-position \; \
-          set -gu status-style \; \
-          set -gu status-left \; \
-          set -gu status-left-length \; \
-          set -gu status-right \; \
-          set -gu window-status-current-style \; \
-          unbind -n WheelUpPane \; \
-          unbind -n WheelDownPane \; \
-          unbind -T copy-mode-vi v \; \
-          unbind -T copy-mode-vi y \; \
-          unbind -T copy-mode-vi Enter \; \
-          unbind -T copy-mode-vi MouseDragEnd1Pane \; \
-          unbind -T copy-mode MouseDragEnd1Pane
-      ' >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
     fi
   fi
   if [ "$GSETTINGS_CHANGED" -eq 1 ]; then
@@ -637,49 +623,103 @@ rollback_generation() {
   if [ "$AB_RESTARTED" -eq 1 ]; then
     systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
   fi
-  # Runtime session recovery against the restored binaries (MED-3).
-  if [ "$COMP_RELOADED" -eq 1 ] || [ "$GREETD_STOPPED" -eq 1 ]; then
+  # Helper: recover the target user's Wayland session via greetd auto-relogin against restored binaries (MED-3).
+  recover_user_session_via_greetd() {
+    local rb_orig_sha rb_orig_cfg rb_tmp_cfg rb_comp_pid="" rb_shell_pid=""
+    rb_orig_sha="$(sha256sum /etc/greetd/config.toml 2>/dev/null | awk '{print $1}' || true)"
+    rb_orig_cfg="$(mktemp /etc/greetd/.config.toml.rb-orig.XXXXXX 2>/dev/null || true)"
+    if [ -z "$rb_orig_sha" ] || [ -z "$rb_orig_cfg" ] || ! cp -a /etc/greetd/config.toml "$rb_orig_cfg"; then
+      rm -f "$rb_orig_cfg" || true
+      echo "ERROR: failed to snapshot /etc/greetd/config.toml for user-session rollback recovery" >&2
+      return 1
+    fi
+    ORIG_GREETD_CFG="$rb_orig_cfg"
+    ORIG_GREETD_SHA="$rb_orig_sha"
+    rb_tmp_cfg="$(mktemp /etc/greetd/.config.toml.rb-relogin.XXXXXX 2>/dev/null || true)"
+    if [ -z "$rb_tmp_cfg" ] || ! cat "$ORIG_GREETD_CFG" > "$rb_tmp_cfg"; then
+      rm -f "$rb_tmp_cfg" || true
+      restore_greetd || true
+      return 1
+    fi
+    printf '\n[initial_session]\ncommand = "/usr/libexec/buntos/session"\nuser = "%s"\n' "$TARGET_USER" >> "$rb_tmp_cfg"
+    chmod 0644 "$rb_tmp_cfg"
+    if ! mv -f "$rb_tmp_cfg" /etc/greetd/config.toml; then
+      rm -f "$rb_tmp_cfg" || true
+      restore_greetd || true
+      return 1
+    fi
     rm -f /run/greetd.run || true
     if ! systemctl restart greetd.service >/dev/null 2>&1 || ! systemctl is-active --quiet greetd.service; then
-      echo "ERROR: failed to recover greetd.service against restored compositor binary" >&2
-      rollback_failures=$((rollback_failures + 1))
-    else
-      local rb_comp_pid="" rb_comp_sha=""
-      for _ in $(seq 1 40); do
-        sleep 0.25
-        rb_comp_pid="$(pgrep -x bunt-comp | head -n1 || true)"
-        if [ -n "$rb_comp_pid" ] && [ -r "/proc/${rb_comp_pid}/exe" ]; then
+      restore_greetd || true
+      echo "ERROR: failed to restart greetd.service for user-session rollback recovery" >&2
+      return 1
+    fi
+    for _ in $(seq 1 40); do
+      sleep 0.25
+      local c_pid s_pid
+      c_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
+      if [ -n "$c_pid" ]; then
+        s_pid="$(pgrep -u "$TARGET_UID" -P "$c_pid" -f 'bunt-shell' | head -n1 || true)"
+        if [ -n "$s_pid" ]; then
+          rb_comp_pid="$c_pid"
+          rb_shell_pid="$s_pid"
           break
         fi
-      done
-      if [ -z "$rb_comp_pid" ]; then
-        echo "ERROR: bunt-comp did not recover after greetd restart during rollback" >&2
-        rollback_failures=$((rollback_failures + 1))
-      elif [ -n "$OLD_COMP_EXE_SHA" ]; then
-        rb_comp_sha="$(sha256sum "/proc/${rb_comp_pid}/exe" 2>/dev/null | awk '{print $1}' || true)"
-        if [ "$rb_comp_sha" != "$OLD_COMP_EXE_SHA" ]; then
-          echo "ERROR: recovered bunt-comp PID ${rb_comp_pid} exe SHA mismatch (${rb_comp_sha:-none} != ${OLD_COMP_EXE_SHA})" >&2
-          rollback_failures=$((rollback_failures + 1))
-        fi
       fi
-      # If target user's desktop session auto-recovered, also verify restored bunt-shell identity.
-      local rb_user_comp
-      rb_user_comp="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
-      if [ -n "$rb_user_comp" ]; then
-        local rb_user_shell=""
-        for _ in $(seq 1 20); do
-          rb_user_shell="$(pgrep -u "$TARGET_UID" -P "$rb_user_comp" -f 'bunt-shell' | head -n1 || true)"
-          [ -n "$rb_user_shell" ] && break
-          sleep 0.2
+    done
+    if ! restore_greetd; then
+      return 1
+    fi
+    if [ -z "$rb_comp_pid" ] || [ -z "$rb_shell_pid" ]; then
+      echo "ERROR: user session (${TARGET_USER}) bunt-comp / bunt-shell did not recover during rollback" >&2
+      return 1
+    fi
+    if [ -n "$OLD_COMP_EXE_SHA" ]; then
+      local rb_comp_sha
+      rb_comp_sha="$(sha256sum "/proc/${rb_comp_pid}/exe" 2>/dev/null | awk '{print $1}' || true)"
+      if [ "$rb_comp_sha" != "$OLD_COMP_EXE_SHA" ]; then
+        echo "ERROR: recovered bunt-comp PID ${rb_comp_pid} exe SHA mismatch (${rb_comp_sha:-none} != ${OLD_COMP_EXE_SHA})" >&2
+        return 1
+      fi
+    fi
+    if [ -n "$OLD_SHELL_EXE_SHA" ]; then
+      local rb_shell_sha
+      rb_shell_sha="$(sha256sum "/proc/${rb_shell_pid}/exe" 2>/dev/null | awk '{print $1}' || true)"
+      if [ "$rb_shell_sha" != "$OLD_SHELL_EXE_SHA" ]; then
+        echo "ERROR: recovered bunt-shell PID ${rb_shell_pid} exe SHA mismatch (${rb_shell_sha:-none} != ${OLD_SHELL_EXE_SHA})" >&2
+        return 1
+      fi
+    fi
+    return 0
+  }
+
+  # Runtime session recovery against the restored binaries (MED-3).
+  if [ "$COMP_RELOADED" -eq 1 ] || [ "$GREETD_STOPPED" -eq 1 ]; then
+    if [ "$COMP_WAS_RUNNING" -eq 1 ]; then
+      if ! recover_user_session_via_greetd; then
+        rollback_failures=$((rollback_failures + 1))
+      fi
+    else
+      rm -f /run/greetd.run || true
+      if ! systemctl restart greetd.service >/dev/null 2>&1 || ! systemctl is-active --quiet greetd.service; then
+        echo "ERROR: failed to recover greetd.service against restored compositor binary" >&2
+        rollback_failures=$((rollback_failures + 1))
+      else
+        local rb_comp_pid="" rb_comp_sha=""
+        for _ in $(seq 1 40); do
+          sleep 0.25
+          rb_comp_pid="$(pgrep -x bunt-comp | head -n1 || true)"
+          if [ -n "$rb_comp_pid" ] && [ -r "/proc/${rb_comp_pid}/exe" ]; then
+            break
+          fi
         done
-        if [ -z "$rb_user_shell" ]; then
-          echo "ERROR: bunt-shell did not recover under user bunt-comp PID ${rb_user_comp}" >&2
+        if [ -z "$rb_comp_pid" ]; then
+          echo "ERROR: bunt-comp did not recover after greetd restart during rollback" >&2
           rollback_failures=$((rollback_failures + 1))
-        elif [ -n "$OLD_SHELL_EXE_SHA" ]; then
-          local rb_shell_sha
-          rb_shell_sha="$(sha256sum "/proc/${rb_user_shell}/exe" 2>/dev/null | awk '{print $1}' || true)"
-          if [ "$rb_shell_sha" != "$OLD_SHELL_EXE_SHA" ]; then
-            echo "ERROR: recovered bunt-shell PID ${rb_user_shell} exe SHA mismatch (${rb_shell_sha:-none} != ${OLD_SHELL_EXE_SHA})" >&2
+        elif [ -n "$OLD_COMP_EXE_SHA" ]; then
+          rb_comp_sha="$(sha256sum "/proc/${rb_comp_pid}/exe" 2>/dev/null | awk '{print $1}' || true)"
+          if [ "$rb_comp_sha" != "$OLD_COMP_EXE_SHA" ]; then
+            echo "ERROR: recovered bunt-comp PID ${rb_comp_pid} exe SHA mismatch (${rb_comp_sha:-none} != ${OLD_COMP_EXE_SHA})" >&2
             rollback_failures=$((rollback_failures + 1))
           fi
         fi
@@ -688,14 +728,9 @@ rollback_generation() {
   elif [ "$SHELL_RESTARTED" -eq 1 ]; then
     local rb_comp_pid rb_shell_pid rb_new_shell=""
     rb_comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
-    if [ -z "$rb_comp_pid" ]; then
-      echo "ERROR: bunt-comp is not running during shell-only rollback; cannot recover bunt-shell" >&2
-      rollback_failures=$((rollback_failures + 1))
-    else
-      rb_shell_pid="$(pgrep -u "$TARGET_UID" -P "$rb_comp_pid" -f 'bunt-shell' | head -n1 || true)"
-      if [ -n "$rb_shell_pid" ]; then
-        kill -TERM "$rb_shell_pid" >/dev/null 2>&1 || true
-      fi
+    rb_shell_pid="$( [ -n "$rb_comp_pid" ] && pgrep -u "$TARGET_UID" -P "$rb_comp_pid" -f 'bunt-shell' | head -n1 || true )"
+    if [ -n "$rb_comp_pid" ] && [ -n "$rb_shell_pid" ]; then
+      kill -TERM "$rb_shell_pid" >/dev/null 2>&1 || true
       for _ in $(seq 1 25); do
         sleep 0.2
         local cand
@@ -705,10 +740,9 @@ rollback_generation() {
           break
         fi
       done
-      if [ -z "$rb_new_shell" ]; then
-        echo "ERROR: bunt-shell did not recover against restored binary during rollback" >&2
-        rollback_failures=$((rollback_failures + 1))
-      elif [ -n "$OLD_SHELL_EXE_SHA" ]; then
+    fi
+    if [ -n "$rb_new_shell" ]; then
+      if [ -n "$OLD_SHELL_EXE_SHA" ]; then
         local rb_shell_sha
         rb_shell_sha="$(sha256sum "/proc/${rb_new_shell}/exe" 2>/dev/null | awk '{print $1}' || true)"
         if [ "$rb_shell_sha" != "$OLD_SHELL_EXE_SHA" ]; then
@@ -716,9 +750,15 @@ rollback_generation() {
           rollback_failures=$((rollback_failures + 1))
         fi
       fi
+    else
+      # Replacement shell failed to spawn (bunt-comp does not retry shell_exited(None)) or compositor exited:
+      # recover the full user session against the restored binaries via greetd.
+      if ! recover_user_session_via_greetd; then
+        rollback_failures=$((rollback_failures + 1))
+      fi
     fi
   fi
-  if [ "$AUX_SERVICES_RESTARTED" -eq 1 ]; then
+  if [ "$AUX_SERVICES_RESTARTED" -eq 1 ] || [ "$COMP_RELOADED" -eq 1 ] || [ "$GREETD_STOPPED" -eq 1 ] || [ "$SHELL_RESTARTED" -eq 1 ]; then
     if [ "$SNIP_WAS_ACTIVE" -eq 1 ]; then
       systemctl --user -M "${TARGET_USER}@" restart tb-snip-pin.service >/dev/null 2>&1 \
         && systemctl --user -M "${TARGET_USER}@" is-active --quiet tb-snip-pin.service \
@@ -805,10 +845,14 @@ if [ -n "$OLD_COMP_PID" ]; then
   COMP_WAS_RUNNING=1
   OLD_SHELL_PID="$(pgrep -u "$TARGET_UID" -P "$OLD_COMP_PID" -f 'bunt-shell' | head -n1 || true)"
 fi
-if [ -f /usr/bin/bunt-comp ]; then
+if [ -n "$OLD_COMP_PID" ] && [ -r "/proc/${OLD_COMP_PID}/exe" ]; then
+  OLD_COMP_EXE_SHA="$(sha256sum "/proc/${OLD_COMP_PID}/exe" | awk '{print $1}')"
+elif [ -f /usr/bin/bunt-comp ]; then
   OLD_COMP_EXE_SHA="$(sha256sum /usr/bin/bunt-comp | awk '{print $1}')"
 fi
-if [ -f /usr/local/libexec/tb375fc/bunt-shell ]; then
+if [ -n "$OLD_SHELL_PID" ] && [ -r "/proc/${OLD_SHELL_PID}/exe" ]; then
+  OLD_SHELL_EXE_SHA="$(sha256sum "/proc/${OLD_SHELL_PID}/exe" | awk '{print $1}')"
+elif [ -f /usr/local/libexec/tb375fc/bunt-shell ]; then
   OLD_SHELL_EXE_SHA="$(sha256sum /usr/local/libexec/tb375fc/bunt-shell | awk '{print $1}')"
 fi
 
@@ -913,8 +957,59 @@ if [ -f "${TARGET_HOME}/.tmux.conf" ]; then
 fi
 atomic_install "${REMOTE_STAGE}/tools/tmux.conf" "${TARGET_HOME}/.tmux.conf" 0644 "$TARGET_USER" "$TARGET_GID"
 
-# Hot-source tmux.conf if a user tmux server is active (journaled for rollback).
+# Snapshot live tmux state before hot-sourcing tmux.conf so rollback restores exact prior options & bindings (MED-2).
 if su - "$TARGET_USER" -c "tmux list-sessions >/dev/null 2>&1"; then
+  python3 - "$TARGET_USER" "$PREV_TMUX_RESTORE" <<'PY'
+import subprocess, sys
+user, out_path = sys.argv[1:3]
+def run_tmux(args):
+    res = subprocess.run(
+        ["su", "-", user, "-c", "tmux " + " ".join(args)],
+        capture_output=True, text=True, check=False,
+    )
+    return res.stdout if res.returncode == 0 else ""
+
+global_opts = [
+    ("set -g", "mouse"), ("set -g", "history-limit"), ("set -s", "escape-time"),
+    ("set -g", "default-terminal"), ("set -g", "terminal-overrides"),
+    ("set -g", "set-clipboard"), ("set -g", "base-index"),
+    ("setw -g", "pane-base-index"), ("set -g", "renumber-windows"),
+    ("setw -g", "mode-keys"), ("set -g", "status-position"),
+    ("set -g", "status-style"), ("set -g", "status-left"),
+    ("set -g", "status-left-length"), ("set -g", "status-right"),
+    ("set -g", "window-status-current-style"),
+]
+lines = []
+for cmd, opt in global_opts:
+    flag = "-sg" if cmd == "set -s" else ("-wg" if cmd == "setw -g" else "-g")
+    cur = run_tmux(["show-options", flag, opt]).strip()
+    if cur:
+        val = cur[len(opt):].strip()
+        lines.append(f"{cmd} {opt} {val}")
+    else:
+        uflag = "-sgu" if cmd == "set -s" else ("-gu" if cmd == "setw -g" else "-gu")
+        ucmd = "setw" if cmd == "setw -g" else "set"
+        lines.append(f"{ucmd} {uflag} {opt}")
+
+key_specs = [
+    ("root", "WheelUpPane"),
+    ("root", "WheelDownPane"),
+    ("copy-mode-vi", "v"),
+    ("copy-mode-vi", "y"),
+    ("copy-mode-vi", "Enter"),
+    ("copy-mode-vi", "MouseDragEnd1Pane"),
+    ("copy-mode", "MouseDragEnd1Pane"),
+]
+for table, key in key_specs:
+    out = run_tmux(["list-keys", "-T", table, key]).strip()
+    if out:
+        lines.extend(out.splitlines())
+    else:
+        lines.append(f"unbind-key -T {table} {key}")
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+PY
   TMUX_SOURCED=1
   su - "$TARGET_USER" -c "tmux source-file '${TARGET_HOME}/.tmux.conf'" >/dev/null 2>&1 || true
 fi
@@ -1059,7 +1154,7 @@ verify_sha /usr/local/libexec/tb375fc/bunt-settings "$EXPECTED_SETTINGS_SHA"
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
 verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
 
-# Verify effective target-user session PATH resolution for both wrapper-launched apps (HIGH-3).
+# Verify effective target-user session & live compositor PATH resolution for both wrapper-launched apps (HIGH-3).
 session_path="$(systemctl --user -M "${TARGET_USER}@" show-environment 2>/dev/null | sed -n 's/^PATH=//p' | head -n1 || true)"
 if [ -z "$session_path" ]; then
   session_path="$(su - "$TARGET_USER" -c 'printf %s "$PATH"' 2>/dev/null || true)"
@@ -1068,11 +1163,31 @@ if [ -z "$session_path" ]; then
   echo "ERROR: unable to determine target user session PATH for ${TARGET_USER}" >&2
   exit 1
 fi
+post_comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
+post_comp_path=""
+if [ -n "$post_comp_pid" ]; then
+  if [ ! -r "/proc/${post_comp_pid}/environ" ]; then
+    echo "ERROR: live bunt-comp PID ${post_comp_pid} environ is unreadable during post-deploy verification" >&2
+    exit 1
+  fi
+  post_comp_path="$(tr '\0' '\n' < "/proc/${post_comp_pid}/environ" | sed -n 's/^PATH=//p' | head -n1 || true)"
+  if [ -z "$post_comp_path" ]; then
+    echo "ERROR: live bunt-comp PID ${post_comp_pid} has no PATH in environ during post-deploy verification" >&2
+    exit 1
+  fi
+fi
 for app in bunt-shell bunt-settings; do
-  resolved_app="$(PATH="$session_path" command -v "$app" || true)"
+  resolved_app="$(su - "$TARGET_USER" -c 'PATH="$1" command -v "$2" 2>/dev/null || true' _ "$session_path" "$app")"
   if [ "$resolved_app" != "/usr/local/bin/${app}" ] || [ ! -x "/usr/local/libexec/tb375fc/${app}" ]; then
     echo "ERROR: effective launcher resolution failed for ${app} in ${TARGET_USER} session PATH (${session_path}); resolved=${resolved_app:-none}" >&2
     exit 1
+  fi
+  if [ -n "$post_comp_path" ]; then
+    comp_resolved_app="$(su - "$TARGET_USER" -c 'PATH="$1" command -v "$2" 2>/dev/null || true' _ "$post_comp_path" "$app")"
+    if [ "$comp_resolved_app" != "/usr/local/bin/${app}" ]; then
+      echo "ERROR: effective launcher resolution failed for ${app} in live bunt-comp PATH (${post_comp_path}); resolved=${comp_resolved_app:-none}" >&2
+      exit 1
+    fi
   fi
 done
 

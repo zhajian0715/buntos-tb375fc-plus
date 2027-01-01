@@ -297,23 +297,20 @@ enum QuickPasteContentSafety {
     ExplicitNonNormal,
 }
 
-/// ContentPurpose::Normal(0, 0)을 암호 칸이 아닌 일반 글 칸으로 신뢰할 수 있는 네이티브 비브라우저 앱 allowlist (fail-closed).
-/// 미등록 앱·커스텀 app_id·브라우저·임베디드 WebView는 명시적 비암호 특수 목적(Email/Url 등)을 알리지 않으면 거부한다.
+/// ContentPurpose::Normal(0, 0)을 암호 칸이 아닌 일반 글 칸으로 신뢰할 수 있는 검토된 네이티브 비브라우저 앱 allowlist (fail-closed).
+/// 와일드카드·접두사 허용 없이 명시적으로 검토된 app_id만 허용하며, 미등록 앱·브라우저·WebView는 명시적 비암호 특수 목적(Email/Url 등)을 알리지 않으면 거부한다.
 fn is_known_safe_normal_client(app_id: &str) -> bool {
     let lower = app_id.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    if lower.starts_with("org.buntos.")
-        && !lower.contains("browser")
-        && !lower.contains("web")
-    {
-        return true;
-    }
-    if lower.starts_with("libreoffice-") {
-        return true;
-    }
     const SAFE_NATIVE: &[&str] = &[
+        "org.buntos.notes",
+        "org.buntos.files",
+        "org.buntos.settings",
+        "org.buntos.calculator",
+        "org.buntos.calendar",
+        "org.buntos.contacts",
         "org.gnome.texteditor",
         "org.gnome.gedit",
         "org.gnome.nautilus",
@@ -330,6 +327,9 @@ fn is_known_safe_normal_client(app_id: &str) -> bool {
         "featherpad",
         "kate",
         "kwrite",
+        "libreoffice-writer",
+        "libreoffice-calc",
+        "libreoffice-impress",
     ];
     SAFE_NATIVE.contains(&lower.as_str())
 }
@@ -958,10 +958,19 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                 generation,
                 selection_token,
             } => {
-                let requester_pid = resource
-                    .client()
-                    .and_then(|c| c.get_credentials(&state.display_handle).ok())
-                    .map(|cred| cred.pid);
+                // 특권 셸은 socketpair(WAYLAND_SOCKET)로 붙으므로 SO_PEERCRED가 컴포지터 PID를 가리킨다.
+                // state.rs의 ClientState.spawned_pid를 우선 사용해 실제 셸 PID와 클립보드 선택 소유자 PID를 일치시킨다.
+                let requester_pid = resource.client().and_then(|c| {
+                    c.get_data::<ClientState>()
+                        .map(|data| data.spawned_pid.load(std::sync::atomic::Ordering::Acquire))
+                        .filter(|&pid| pid != 0)
+                        .and_then(|pid| i32::try_from(pid).ok())
+                        .or_else(|| {
+                            c.get_credentials(&state.display_handle)
+                                .ok()
+                                .map(|cred| cred.pid)
+                        })
+                });
                 if let Err(refused) =
                     state.on_screen_quick_paste(generation, selection_token, requester_pid)
                 {
@@ -1937,7 +1946,12 @@ mod tests {
             WEnum::Value(ContentPurpose::Normal),
             "org.buntos.Notes"
         ));
-        // 미등록 커스텀 앱·임베디드 WebView·브라우저의 모호한 Normal(0,0) 칸은 fail-closed 거부
+        // 미등록 커스텀 앱·미검토 org.buntos 앱·임베디드 WebView·브라우저의 모호한 Normal(0,0) 칸은 fail-closed 거부
+        assert!(!is_safe_quick_paste_for_client(
+            none,
+            WEnum::Value(ContentPurpose::Normal),
+            "org.buntos.UnreviewedApp"
+        ));
         assert!(!is_safe_quick_paste_for_client(
             none,
             WEnum::Value(ContentPurpose::Normal),
