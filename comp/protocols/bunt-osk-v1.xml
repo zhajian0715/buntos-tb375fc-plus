@@ -16,7 +16,7 @@
     프로그램이 모두 볼 수 있다(BecomeMonitor, dbus-monitor).
   </description>
 
-  <interface name="bunt_osk_v1" version="3">
+  <interface name="bunt_osk_v1" version="4">
     <description summary="화면 키보드의 키를 누르고 글 입력 상태와 입력기의 후보를 받는다"/>
 
     <request name="destroy" type="destructor">
@@ -154,6 +154,109 @@
       </description>
       <arg name="eligible" type="uint" summary="허용되면 1, 아니면 0"/>
       <arg name="generation" type="uint" summary="현재 포커스 세대 번호 (거부 시 0)"/>
+    </event>
+
+    <!-- 판 4: 태블릿 단축 키 조합·안전 조각 입력·가상 스크롤·창 타일링·가장자리 제스처·그립/스타일러스/커서 힌트 -->
+
+    <enum name="modifier" since="4">
+      <description summary="press_chord 요청에 실어 보낼 수정 키 비트마스크 값"/>
+      <entry name="shift" value="1" summary="Shift"/>
+      <entry name="ctrl" value="2" summary="Control"/>
+      <entry name="alt" value="4" summary="Alt"/>
+      <entry name="super" value="8" summary="Super (Meta)"/>
+    </enum>
+
+    <enum name="window_action_kind" since="4">
+      <description summary="화면 키보드 또는 퀵 런처가 요청할 창 배치 동작"/>
+      <entry name="tile_left" value="0" summary="현재 창을 왼쪽 반 화면으로 배치"/>
+      <entry name="tile_right" value="1" summary="현재 창을 오른쪽 반 화면으로 배치"/>
+      <entry name="maximize" value="2" summary="현재 창 최대화"/>
+      <entry name="restore" value="3" summary="현재 창 원래 크기로 복원"/>
+    </enum>
+
+    <enum name="edge_side" since="4">
+      <description summary="좌우 가장자리 안쪽 스와이프가 시작된 방향"/>
+      <entry name="left" value="0" summary="왼쪽 가장자리"/>
+      <entry name="right" value="1" summary="오른쪽 가장자리"/>
+    </enum>
+
+    <enum name="edge_pull_kind" since="4">
+      <description summary="좌우 가장자리 안쪽 당기기 동작의 종류"/>
+      <entry name="short_osk" value="0" summary="짧게 당겨 한손 키보드 호출"/>
+      <entry name="long_radial" value="1" summary="길게 당겨 퀵 런처 방사형 메뉴 호출"/>
+    </enum>
+
+    <enum name="grip_side" since="4">
+      <description summary="최근 터치 분포로 추정한 태블릿 파지 방향"/>
+      <entry name="unknown" value="0" summary="알 수 없음"/>
+      <entry name="left" value="1" summary="왼손 파지 추정"/>
+      <entry name="right" value="2" summary="오른손 파지 추정"/>
+      <entry name="both" value="3" summary="양손 파지 추정"/>
+    </enum>
+
+    <request name="press_chord" since="4">
+      <description summary="수정 키 조합과 키 하나를 눌렀다 뗀다">
+        인쇄 가능한 ASCII 문자 또는 허용된 기능 키(BackSpace, Return, Escape, Tab, 방향키, Home, End,
+        Page_Up, Page_Down, Delete, Insert, F1~F12, Hangul_Hanja)와 modifier 비트마스크 조합을 앱에 보낸다.
+        잠금 상태·가상 터미널 전환(Ctrl+Alt+F1~F12)·세션 종료(Ctrl+Alt+BackSpace/Delete) 조합은 컴포지터가 거부한다.
+      </description>
+      <arg name="mods" type="uint" summary="수정 키 비트마스크 (1=Shift, 2=Ctrl, 4=Alt, 8=Super)"/>
+      <arg name="key" type="string" summary="키 이름 또는 ASCII 문자"/>
+    </request>
+
+    <request name="commit_text" since="4">
+      <description summary="활성 안전 글 입력 칸에 짧은 텍스트 조각을 확정 입력한다 (fail-closed)">
+        잠금 해제·글 입력 활성·비암호 칸·비조합(preedit=0)·focus_context 세대 번호 일치를 모두 만족할 때만
+        text-input-v3 commit_string으로 확정한다. 조건 불일치 또는 제어 문자·길이 초과(256바이트) 시 조용히 거부한다.
+      </description>
+      <arg name="generation" type="uint" summary="focus_context 이벤트로 받은 포커스 세대 번호"/>
+      <arg name="text" type="string" summary="확정 입력할 UTF-8 텍스트 조각"/>
+    </request>
+
+    <request name="scroll_axis" since="4">
+      <description summary="조이스틱 스크롤 모드에서 가상 휠 축 이벤트를 보낸다">
+        포인터가 활성 앱 창 위에 없으면 활성 창 중앙으로 옮긴 뒤 부드러운 v120 축 이벤트를 보낸다.
+      </description>
+      <arg name="dx_v120" type="int" summary="가로 스크롤 v120 단위 (-1200..1200)"/>
+      <arg name="dy_v120" type="int" summary="세로 스크롤 v120 단위 (-1200..1200)"/>
+    </request>
+
+    <request name="window_action" since="4">
+      <description summary="활성 창에 타일링·최대화·복원 동작을 적용한다"/>
+      <arg name="action" type="uint" enum="window_action_kind" summary="창 배치 동작"/>
+    </request>
+
+    <event name="edge_pull" since="4">
+      <description summary="화면 하단 55% 좌우 가장자리에서 안쪽으로 당기는 제스처가 인식되었다"/>
+      <arg name="side" type="uint" enum="edge_side" summary="시작한 가장자리"/>
+      <arg name="kind" type="uint" enum="edge_pull_kind" summary="짧은 당기기(키보드) 또는 긴 당기기(퀵 런처)"/>
+      <arg name="y_px" type="int" summary="제스처 시작 y 논리 좌표"/>
+    </event>
+
+    <event name="grip_hint" since="4">
+      <description summary="최근 터치 분포로 추정한 파지 방향이 바뀌었다"/>
+      <arg name="side" type="uint" enum="grip_side" summary="추정 파지 방향"/>
+    </event>
+
+    <event name="input_device_hint" since="4">
+      <description summary="활성 입력 장치가 스타일러스인지 손가락 터치인지 알린다"/>
+      <arg name="stylus" type="uint" summary="스타일러스 활성이면 1, 터치 복귀면 0"/>
+    </event>
+
+    <event name="cursor_rect" since="4">
+      <description summary="활성 글 커서의 전역 논리 좌표를 알린다 (자동 회피용, 미상 시 width=0, height=0)"/>
+      <arg name="x" type="int" summary="전역 x 논리 좌표"/>
+      <arg name="y" type="int" summary="전역 y 논리 좌표"/>
+      <arg name="width" type="int" summary="커서 너비"/>
+      <arg name="height" type="int" summary="커서 높이"/>
+    </event>
+
+    <event name="focus_context" since="4">
+      <description summary="현재 키보드 포커스 창의 앱 식별자와 세대 번호를 알린다"/>
+      <arg name="generation" type="uint" summary="포커스 세대 번호 (잠금·무포커스 시 0)"/>
+      <arg name="app_id" type="string" summary="활성 창의 app_id"/>
+      <arg name="is_terminal" type="uint" summary="터미널이면 1, 아니면 0"/>
+      <arg name="is_secret" type="uint" summary="암호 칸이면 1, 아니면 0"/>
     </event>
   </interface>
 </protocol>

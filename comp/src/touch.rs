@@ -191,6 +191,139 @@ impl EdgeSwipe {
     }
 }
 
+/// 좌우 가장자리 안쪽 당기기 제스처의 시작 띠 너비 (논리 픽셀, ~4.1mm)
+const SIDE_EDGE_BAND: f64 = 22.0;
+/// 좌우 가장자리 당기기 제스처가 허용되는 세로 시작 비율 (상단 45%는 앱에 양보, 하단 55%만 허용)
+const SIDE_EDGE_TOP_FRACTION: f64 = 0.45;
+/// 긴 당기기(방사형 퀵 런처)로 승격되는 안쪽 이동 거리 (논리 픽셀, ~25mm)
+const SIDE_LONG_PULL_DISTANCE: f64 = 135.0;
+
+/// 화면 하단 55% 좌우 가장자리에서 안쪽으로 당기는 제스처 상태 기계
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SideEdgePull {
+    pub side: crate::osk::SideEdge,
+    pub slot: TouchSlot,
+    start: Point<f64, Logical>,
+    started_at: u32,
+    moved: bool,
+    claimed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SidePullVerdict {
+    Undecided,
+    RecognizedShort,
+    RecognizedLong,
+    Failed,
+}
+
+impl SideEdgePull {
+    /// 하단 55% 좌우 가장자리 띠 안에서 눌렸을 때만 추적을 시작한다 (하단 Dock 띠는 제외)
+    pub fn begin(
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        time: u32,
+        screen: Rectangle<i32, Logical>,
+    ) -> Option<Self> {
+        let screen = screen.to_f64();
+        if !screen.contains(pos) {
+            return None;
+        }
+        let top_guard = screen.loc.y + screen.size.h * SIDE_EDGE_TOP_FRACTION;
+        let bottom_guard = screen.loc.y + screen.size.h - BOTTOM_BAND;
+        if pos.y < top_guard || pos.y >= bottom_guard {
+            return None;
+        }
+        let right = screen.loc.x + screen.size.w;
+        let side = if pos.x < screen.loc.x + SIDE_EDGE_BAND {
+            crate::osk::SideEdge::Left
+        } else if pos.x >= right - SIDE_EDGE_BAND {
+            crate::osk::SideEdge::Right
+        } else {
+            return None;
+        };
+        Some(Self {
+            side,
+            slot,
+            start: pos,
+            started_at: time,
+            moved: false,
+            claimed: false,
+        })
+    }
+
+    fn inward_distance(&self, pos: Point<f64, Logical>) -> f64 {
+        match self.side {
+            crate::osk::SideEdge::Left => pos.x - self.start.x,
+            crate::osk::SideEdge::Right => self.start.x - pos.x,
+        }
+    }
+
+    pub fn update(&mut self, pos: Point<f64, Logical>, time: u32) -> SidePullVerdict {
+        let inward = self.inward_distance(pos);
+        if self.claimed {
+            if inward >= SIDE_LONG_PULL_DISTANCE {
+                return SidePullVerdict::RecognizedLong;
+            }
+            return SidePullVerdict::Undecided;
+        }
+        let sideways = (pos.y - self.start.y).abs();
+        let elapsed = time.wrapping_sub(self.started_at);
+        if (sideways > SLOP && sideways > inward) || inward < -SLOP {
+            return SidePullVerdict::Failed;
+        }
+        if !self.moved && elapsed >= REST_LIMIT_MS {
+            return SidePullVerdict::Failed;
+        }
+        if inward >= SLOP {
+            self.moved = true;
+        }
+        if inward >= SIDE_LONG_PULL_DISTANCE {
+            self.claimed = true;
+            return SidePullVerdict::RecognizedLong;
+        }
+        if inward >= SWIPE_DISTANCE
+            || (self.moved && elapsed > 0 && inward / f64::from(elapsed) >= SWIPE_VELOCITY)
+        {
+            self.claimed = true;
+            return SidePullVerdict::RecognizedShort;
+        }
+        SidePullVerdict::Undecided
+    }
+
+    pub fn start_y_px(&self) -> i32 {
+        self.start.y.round() as i32
+    }
+}
+
+/// 화면 너비 대비 최근 터치 분포로 1단계 파지 방향을 추정한다 (외곽 32% 기준)
+fn classify_grip_side(
+    screen: Rectangle<i32, Logical>,
+    points: &[Point<f64, Logical>],
+) -> Option<crate::osk::GripSide> {
+    if screen.size.w <= 0 || points.is_empty() {
+        return None;
+    }
+    let left_edge = f64::from(screen.loc.x);
+    let width = f64::from(screen.size.w);
+    let mut left_outer = false;
+    let mut right_outer = false;
+    for p in points {
+        let frac = (p.x - left_edge) / width;
+        if frac <= 0.32 {
+            left_outer = true;
+        } else if frac >= 0.68 {
+            right_outer = true;
+        }
+    }
+    match (left_outer, right_outer) {
+        (true, true) => Some(crate::osk::GripSide::Both),
+        (true, false) => Some(crate::osk::GripSide::Left),
+        (false, true) => Some(crate::osk::GripSide::Right),
+        (false, false) => None,
+    }
+}
+
 /// 한 VBlank 구간에 몰려 들어온 원시 터치 표본을 담는 고정 크기 이력 (힙 할당 없음)
 const RESAMPLE_HISTORY_CAP: usize = 8;
 /// VBlank 주기에 맞춘 인과 선형 보간 지연의 하한·상한 (120Hz 8.333ms 기준 6.249ms, 60Hz에서는 8ms로 제한)
@@ -543,6 +676,7 @@ pub struct Touch {
     devices: Vec<String>,
     fingers: Vec<Finger>,
     swipe: Option<EdgeSwipe>,
+    side_pull: Option<SideEdgePull>,
     /// 손가락으로 꺼내 둔 막대 (Bar::index 순서)
     held: [bool; 2],
     /// 손가락을 쓴 뒤로 포인터를 움직이지 않았다. 그동안 포인터 자리로는 막대를 꺼내거나 붙들지 않는다
@@ -1271,6 +1405,14 @@ impl BuntState {
         if swipe_invalid {
             self.touch.swipe = None;
         }
+        if self.touch.side_pull.is_some_and(|pull| {
+            self.touch
+                .fingers
+                .iter()
+                .any(|f| f.slot == pull.slot && f.mapping.is_none())
+        }) {
+            self.touch.side_pull = None;
+        }
     }
 
     /// 버퍼에 남아 있던 최신 원시 터치 좌표를 즉시 내보내고 리샘플러를 비운다 (손가락 떼기, 둘째 손가락 터치, 창·끌기 그랩 전환 전)
@@ -1320,7 +1462,10 @@ impl BuntState {
     }
 
     fn touch_resampler_eligible(&self, slot: TouchSlot) -> bool {
-        if self.touch.fingers.len() != 1 || self.touch.swipe.is_some() {
+        if self.touch.fingers.len() != 1
+            || self.touch.swipe.is_some()
+            || self.touch.side_pull.is_some()
+        {
             return false;
         }
         let finger = &self.touch.fingers[0];
@@ -1569,6 +1714,56 @@ impl BuntState {
         }
         if self.touch.fingers.is_empty() && self.screenshot_area.is_none() {
             self.touch.swipe = self.begin_edge_swipe(finger.slot, finger.start, time);
+            let on_shell = finger.focus.as_ref().is_some_and(|(surface, _)| {
+                self.display_handle
+                    .get_client(surface.id())
+                    .ok()
+                    .is_some_and(|client| {
+                        client
+                            .get_data::<crate::state::ClientState>()
+                            .is_some_and(|d| d.privileged)
+                    })
+            });
+            if self.touch.swipe.is_none()
+                && !on_shell
+                && !self.session_lock.is_locked()
+                && !self.cross_screen.is_active()
+            {
+                self.touch.side_pull = self.begin_side_edge_pull(finger.slot, finger.start, time);
+            }
+        } else {
+            self.touch.side_pull = None;
+        }
+        let screen = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|output| self.space.output_geometry(output));
+        if !self.session_lock.is_locked()
+            && let Some(screen) = screen
+        {
+            let on_shell = finger.focus.as_ref().is_some_and(|(surface, _)| {
+                self.display_handle
+                    .get_client(surface.id())
+                    .ok()
+                    .is_some_and(|client| {
+                        client
+                            .get_data::<crate::state::ClientState>()
+                            .is_some_and(|d| d.privileged)
+                    })
+            });
+            if !on_shell {
+                let mut pts: Vec<Point<f64, Logical>> = self
+                    .touch
+                    .fingers
+                    .iter()
+                    .map(|f| f.position)
+                    .collect();
+                pts.push(finger.start);
+                if let Some(grip) = classify_grip_side(screen, &pts) {
+                    self.note_grip_hint(grip);
+                }
+            }
         }
     }
 
@@ -1595,6 +1790,7 @@ impl BuntState {
         if self.touch.fingers[index].mapping != current_mapping {
             self.clear_touch_resampler();
             self.touch.swipe = None;
+            self.touch.side_pull = None;
             let finger = &mut self.touch.fingers[index];
             finger.mapping = current_mapping.clone();
             finger.start = pos;
@@ -1620,7 +1816,22 @@ impl BuntState {
                 self.screenshot_touch_motion(pos);
                 return;
             }
-            Route::Gesture | Route::Cancelled | Route::Ignored => return,
+            Route::Gesture => {
+                if let Some(pull) = self
+                    .touch
+                    .side_pull
+                    .as_mut()
+                    .filter(|p| p.slot == slot && p.claimed)
+                    && pull.update(pos, time) == SidePullVerdict::RecognizedLong
+                {
+                    let side = pull.side;
+                    let y_px = pull.start_y_px();
+                    self.touch.side_pull = None;
+                    self.emit_edge_pull(side, crate::osk::EdgePullKind::LongRadial, y_px);
+                }
+                return;
+            }
+            Route::Cancelled | Route::Ignored => return,
         }
         let verdict = self
             .touch
@@ -1631,11 +1842,32 @@ impl BuntState {
         match verdict {
             Some((bar, Swipe::Recognized)) => {
                 self.touch.swipe = None;
+                self.touch.side_pull = None;
                 self.claim_swipe(index, bar);
                 return;
             }
             Some((_, Swipe::Failed)) => self.touch.swipe = None,
             Some((_, Swipe::Undecided)) | None => {}
+        }
+        let side_verdict = self
+            .touch
+            .side_pull
+            .as_mut()
+            .filter(|pull| pull.slot == slot)
+            .map(|pull| (pull.side, pull.start_y_px(), pull.update(pos, time)));
+        match side_verdict {
+            Some((_, _, SidePullVerdict::RecognizedShort)) => {
+                self.claim_side_pull(index);
+                return;
+            }
+            Some((side, y_px, SidePullVerdict::RecognizedLong)) => {
+                self.touch.side_pull = None;
+                self.claim_side_pull(index);
+                self.emit_edge_pull(side, crate::osk::EdgePullKind::LongRadial, y_px);
+                return;
+            }
+            Some((_, _, SidePullVerdict::Failed)) => self.touch.side_pull = None,
+            Some((_, _, SidePullVerdict::Undecided)) | None => {}
         }
         self.pointer_leaves_on_drag(index, pos, time);
         if self.touch_resampler_eligible(slot)
@@ -1733,6 +1965,18 @@ impl BuntState {
             return;
         };
         let finger = self.touch.fingers.remove(index);
+        if let Some(pull) = self
+            .touch
+            .side_pull
+            .take_if(|pull| pull.slot == slot)
+            && pull.claimed
+        {
+            self.emit_edge_pull(
+                pull.side,
+                crate::osk::EdgePullKind::ShortOsk,
+                pull.start_y_px(),
+            );
+        }
         self.forget_swipe(slot);
         // 포인터는 마지막 손가락을 뗀 자리에 둔다 (pointer_leaves_after_touch)
         if self.touch.fingers.is_empty() && self.touch.follow.is_some() {
@@ -1779,6 +2023,9 @@ impl BuntState {
         if self.touch.swipe.is_some_and(|swipe| swipe.slot == slot) {
             self.touch.swipe = None;
         }
+        if self.touch.side_pull.is_some_and(|pull| pull.slot == slot) {
+            self.touch.side_pull = None;
+        }
     }
 
     /// 뗐거나 장치가 거둔 손가락을 마무리한다: smithay에 떼기를 보내고(앱에서 거둔 손가락은 표면이 비어 아무에게도 가지
@@ -1823,6 +2070,18 @@ impl BuntState {
         tracing::info!("an edge swipe reveals the hidden {bar:?}");
         self.update_bars(None);
         self.queue_redraw_all();
+    }
+
+    /// 좌우 가장자리 당기기 제스처를 확정해 앱의 터치를 wl_touch.cancel로 거둔다
+    fn claim_side_pull(&mut self, index: usize) {
+        let focus = self.touch.fingers[index]
+            .focus
+            .as_ref()
+            .map(|(surface, _)| surface.clone());
+        if let Some(surface) = focus {
+            self.cancel_fingers(|other| other.id().same_client_as(&surface.id()));
+        }
+        self.touch.fingers[index].route = Route::Gesture;
     }
 
     /// 앱이 받던 손가락 가운데 받던 표면이 `which`에 맞는 것을 앱에서 거둔다(wl_touch.cancel). 거둔 손가락은 뗄 때까지
@@ -2037,6 +2296,17 @@ impl BuntState {
         EdgeSwipe::begin(slot, pos, time, screen, |bar| {
             self.bar_hidden(bar) && !(keyboard && bar == Bar::Dock)
         })
+    }
+
+    fn begin_side_edge_pull(
+        &self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        time: u32,
+    ) -> Option<SideEdgePull> {
+        let output = self.space.outputs().next()?;
+        let screen = self.space.output_geometry(output)?;
+        SideEdgePull::begin(slot, pos, time, screen)
     }
 
     /// 앱이 손가락으로 누른 serial로 창 옮기기를 청했다(xdg_toplevel.move, state.rs). 그 손가락이 아직 닿아 있으면
@@ -3122,5 +3392,50 @@ mod tests {
             world.pump();
             assert_eq!(world.take(a), []);
         }
+    }
+
+    #[test]
+    fn side_edge_pull_only_active_in_lower_55_percent_and_distinguishes_short_vs_long() {
+        let scr = Rectangle::new((0, 0).into(), (1472, 920).into());
+        // Upper 45% (y < 414) must be ignored
+        assert!(SideEdgePull::begin(slot(0), (5.0, 200.0).into(), 0, scr).is_none());
+        assert!(SideEdgePull::begin(slot(0), (1468.0, 410.0).into(), 0, scr).is_none());
+        // Bottom Dock band (y >= 900) must be ignored
+        assert!(SideEdgePull::begin(slot(0), (5.0, 905.0).into(), 0, scr).is_none());
+        // Center of screen must be ignored
+        assert!(SideEdgePull::begin(slot(0), (300.0, 600.0).into(), 0, scr).is_none());
+
+        // Left edge short pull -> RecognizedShort, then continuing inward -> RecognizedLong
+        let mut left = SideEdgePull::begin(slot(0), (6.0, 650.0).into(), 100, scr)
+            .expect("lower-left bezel starts pull");
+        assert_eq!(left.side, crate::osk::SideEdge::Left);
+        assert_eq!(left.update((20.0, 652.0).into(), 150), SidePullVerdict::Undecided);
+        assert_eq!(left.update((56.0, 654.0).into(), 220), SidePullVerdict::RecognizedShort);
+        assert_eq!(left.update((100.0, 655.0).into(), 260), SidePullVerdict::Undecided);
+        assert_eq!(left.update((148.0, 655.0).into(), 300), SidePullVerdict::RecognizedLong);
+
+        // Right edge vertical scroll fails cleanly
+        let mut right = SideEdgePull::begin(slot(1), (1466.0, 700.0).into(), 100, scr)
+            .expect("lower-right bezel starts pull");
+        assert_eq!(right.side, crate::osk::SideEdge::Right);
+        assert_eq!(right.update((1462.0, 730.0).into(), 160), SidePullVerdict::Failed);
+    }
+
+    #[test]
+    fn grip_side_classification_detects_left_right_and_both() {
+        let scr = Rectangle::new((0, 0).into(), (1472, 920).into());
+        assert_eq!(
+            classify_grip_side(scr, &[(120.0, 600.0).into()]),
+            Some(crate::osk::GripSide::Left)
+        );
+        assert_eq!(
+            classify_grip_side(scr, &[(1360.0, 600.0).into()]),
+            Some(crate::osk::GripSide::Right)
+        );
+        assert_eq!(
+            classify_grip_side(scr, &[(100.0, 600.0).into(), (1380.0, 620.0).into()]),
+            Some(crate::osk::GripSide::Both)
+        );
+        assert_eq!(classify_grip_side(scr, &[(736.0, 500.0).into()]), None);
     }
 }

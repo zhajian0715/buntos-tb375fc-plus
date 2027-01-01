@@ -1053,6 +1053,11 @@ impl Osk {
                         .set(if eligible { generation } else { 0 });
                     dirty_quick_paste = true;
                 }
+                TextInputEvent::EdgePull { .. }
+                | TextInputEvent::GripHint(_)
+                | TextInputEvent::InputDeviceHint { .. }
+                | TextInputEvent::CursorRect(_)
+                | TextInputEvent::FocusContext { .. } => {}
             }
         }
         if dirty_quick_paste {

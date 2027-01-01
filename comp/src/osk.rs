@@ -34,10 +34,13 @@
 use std::time::{Duration, Instant};
 
 use smithay::{
-    backend::input::KeyState,
+    backend::input::{Axis, AxisSource, KeyState},
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{LayerSurface, layer_map_for_output},
-    input::keyboard::{FilterResult, Keycode, Keysym, xkb},
+    input::{
+        keyboard::{FilterResult, Keycode, Keysym, xkb},
+        pointer::AxisFrame,
+    },
     output::Output,
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
@@ -63,7 +66,7 @@ use smithay::{
 };
 
 use crate::{
-    shortcuts::{self, Hit, Place},
+    shortcuts::{self, Hit, Place, TileAction},
     state::{BuntState, ClientState},
 };
 
@@ -96,7 +99,13 @@ mod protocol {
 /// 셸의 화면 키보드 레이어 이름 (shell/src/osk.rs, agent/src/atspi.rs의 KEYBOARD_WINDOW)
 pub const KEYBOARD_NAMESPACE: &str = "bunt-osk";
 /// bunt_osk_v1의 판
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+/// commit_text 요청의 최대 UTF-8 바이트 길이
+const MAX_COMMIT_TEXT_BYTES: usize = 256;
+/// scroll_axis 요청의 단일 이벤트 최대 v120 값 (10 눈금)
+const MAX_SCROLL_V120: i32 = 1200;
+/// 1 휠 눈금(120 v120)당 논리 픽셀 스크롤 크기 (agent.rs의 NOTCH와 같음)
+const SCROLL_NOTCH_PX: f64 = 15.0;
 /// evdev 키 코드 + 8 (xkb 키 코드)의 범위 (agent.rs와 같다)
 const KEYCODES: std::ops::RangeInclusive<u32> = 8..=255;
 /// 손가락이나 포인터가 이보다 덜 움직였으면 누르기다. 더 움직였으면 끌기나 스크롤이다 (touch.rs의 SLOP과 같은 값)
@@ -401,6 +410,202 @@ enum KeysRefused {
     NotOnLayout(char),
     /// 지금 칸에 내놓지 않은 명령. 셸이 아직 소식을 받지 못했을 수 있다
     NotOffered(EditCommand),
+    /// 보안 정책으로 금지된 키 조합 (VT 전환, 세션 종료 등) 또는 알 수 없는 수정 키
+    ForbiddenChord,
+    /// 안전하지 않은 텍스트 조각 또는 포커스 세대/입력 상태 불일치
+    InvalidCommitText,
+}
+
+/// 좌우 가장자리 안쪽 당기기 방향 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideEdge {
+    Left,
+    Right,
+}
+
+impl SideEdge {
+    fn to_protocol(self) -> bunt_osk_v1::EdgeSide {
+        match self {
+            Self::Left => bunt_osk_v1::EdgeSide::Left,
+            Self::Right => bunt_osk_v1::EdgeSide::Right,
+        }
+    }
+}
+
+/// 좌우 가장자리 당기기 종류 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EdgePullKind {
+    ShortOsk,
+    LongRadial,
+}
+
+impl EdgePullKind {
+    fn to_protocol(self) -> bunt_osk_v1::EdgePullKind {
+        match self {
+            Self::ShortOsk => bunt_osk_v1::EdgePullKind::ShortOsk,
+            Self::LongRadial => bunt_osk_v1::EdgePullKind::LongRadial,
+        }
+    }
+}
+
+/// 최근 터치 분포로 추정한 태블릿 파지 방향 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GripSide {
+    #[default]
+    Unknown,
+    Left,
+    Right,
+    Both,
+}
+
+impl GripSide {
+    fn to_protocol(self) -> bunt_osk_v1::GripSide {
+        match self {
+            Self::Unknown => bunt_osk_v1::GripSide::Unknown,
+            Self::Left => bunt_osk_v1::GripSide::Left,
+            Self::Right => bunt_osk_v1::GripSide::Right,
+            Self::Both => bunt_osk_v1::GripSide::Both,
+        }
+    }
+}
+
+/// press_chord에 허용되는 키 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChordKey {
+    Char(char),
+    BackSpace,
+    Return,
+    Escape,
+    Tab,
+    Left,
+    Down,
+    Up,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Insert,
+    Hanja,
+    Function(u8),
+}
+
+impl ChordKey {
+    fn keysym(self) -> Keysym {
+        match self {
+            Self::Char(ch) => xkb::utf32_to_keysym(u32::from(ch)),
+            Self::BackSpace => Keysym::BackSpace,
+            Self::Return => Keysym::Return,
+            Self::Escape => Keysym::Escape,
+            Self::Tab => Keysym::Tab,
+            Self::Left => Keysym::Left,
+            Self::Down => Keysym::Down,
+            Self::Up => Keysym::Up,
+            Self::Right => Keysym::Right,
+            Self::Home => Keysym::Home,
+            Self::End => Keysym::End,
+            Self::PageUp => Keysym::Page_Up,
+            Self::PageDown => Keysym::Page_Down,
+            Self::Delete => Keysym::Delete,
+            Self::Insert => Keysym::Insert,
+            Self::Hanja => Keysym::Hangul_Hanja,
+            Self::Function(n) => match n {
+                1 => Keysym::F1,
+                2 => Keysym::F2,
+                3 => Keysym::F3,
+                4 => Keysym::F4,
+                5 => Keysym::F5,
+                6 => Keysym::F6,
+                7 => Keysym::F7,
+                8 => Keysym::F8,
+                9 => Keysym::F9,
+                10 => Keysym::F10,
+                11 => Keysym::F11,
+                _ => Keysym::F12,
+            },
+        }
+    }
+
+    fn character(self) -> char {
+        match self {
+            Self::Char(ch) => ch,
+            Self::BackSpace => '\u{8}',
+            Self::Return => '\r',
+            Self::Escape => '\u{1b}',
+            Self::Tab => '\t',
+            _ => '\u{0}',
+        }
+    }
+}
+
+pub(crate) fn parse_chord_key(text: &str) -> Result<ChordKey, String> {
+    match text {
+        "BackSpace" => Ok(ChordKey::BackSpace),
+        "Return" => Ok(ChordKey::Return),
+        "Escape" => Ok(ChordKey::Escape),
+        "Tab" => Ok(ChordKey::Tab),
+        "Left" => Ok(ChordKey::Left),
+        "Down" => Ok(ChordKey::Down),
+        "Up" => Ok(ChordKey::Up),
+        "Right" => Ok(ChordKey::Right),
+        "Home" => Ok(ChordKey::Home),
+        "End" => Ok(ChordKey::End),
+        "Page_Up" => Ok(ChordKey::PageUp),
+        "Page_Down" => Ok(ChordKey::PageDown),
+        "Delete" => Ok(ChordKey::Delete),
+        "Insert" => Ok(ChordKey::Insert),
+        "Hangul_Hanja" => Ok(ChordKey::Hanja),
+        "space" => Ok(ChordKey::Char(' ')),
+        "F1" => Ok(ChordKey::Function(1)),
+        "F2" => Ok(ChordKey::Function(2)),
+        "F3" => Ok(ChordKey::Function(3)),
+        "F4" => Ok(ChordKey::Function(4)),
+        "F5" => Ok(ChordKey::Function(5)),
+        "F6" => Ok(ChordKey::Function(6)),
+        "F7" => Ok(ChordKey::Function(7)),
+        "F8" => Ok(ChordKey::Function(8)),
+        "F9" => Ok(ChordKey::Function(9)),
+        "F10" => Ok(ChordKey::Function(10)),
+        "F11" => Ok(ChordKey::Function(11)),
+        "F12" => Ok(ChordKey::Function(12)),
+        _ => {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if (' '..='~').contains(&ch) => Ok(ChordKey::Char(ch)),
+                _ => Err(format!("{text:?} is not a valid chord key")),
+            }
+        }
+    }
+}
+
+const MOD_SHIFT: u32 = 1;
+const MOD_CTRL: u32 = 2;
+const MOD_ALT: u32 = 4;
+const MOD_SUPER: u32 = 8;
+const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER;
+
+/// VT 전환(Ctrl+Alt+F1..F12), 세션 종료(Ctrl+Alt+BackSpace/Delete), 알 수 없는 수정 키 비트를 차단한다
+fn is_forbidden_chord(mods: u32, key: ChordKey) -> bool {
+    if mods & !MOD_ALLOWED_MASK != 0 {
+        return true;
+    }
+    let ctrl_alt = (mods & MOD_CTRL != 0) && (mods & MOD_ALT != 0);
+    if !ctrl_alt {
+        return false;
+    }
+    matches!(
+        key,
+        ChordKey::BackSpace | ChordKey::Delete | ChordKey::Function(_)
+    )
+}
+
+/// commit_text에 허용할 안전한 텍스트 조각 검증 (비어 있지 않고, 256바이트 이하, 제어 문자 금지; \t/\n 허용)
+fn validate_commit_text(text: &str) -> bool {
+    if text.is_empty() || text.len() > MAX_COMMIT_TEXT_BYTES {
+        return false;
+    }
+    text.chars().all(|ch| !ch.is_control() || ch == '\t' || ch == '\n')
 }
 
 /// 화면 키보드 표시 형태 (bunt_osk_v1 v3)
@@ -491,6 +696,14 @@ pub struct OskState {
     /// 셸이 알린 화면 키보드 표시 형태와 블러 여부 (연결이 끊기면 기본값으로 돌아간다)
     presentation: OskPresentation,
     presentation_owner: Option<BuntOskV1>,
+    /// 마지막으로 알린 글 커서 전역 논리 사각형 (v4 cursor_rect)
+    published_cursor_rect: Option<Rectangle<i32, Logical>>,
+    /// 마지막으로 알린 포커스 문맥 (세대, app_id, 터미널 여부, 암호 칸 여부) (v4 focus_context)
+    published_focus_context: (u32, String, bool, bool),
+    /// 최근 터치 분포로 추정한 파지 방향 (v4 grip_hint)
+    grip_side: GripSide,
+    /// 최근 입력이 스타일러스인지 (v4 input_device_hint)
+    stylus_active: bool,
 }
 
 impl OskState {
@@ -516,6 +729,10 @@ impl OskState {
             last_shown_at: std::cell::Cell::new(None),
             presentation: OskPresentation::default(),
             presentation_owner: None,
+            published_cursor_rect: None,
+            published_focus_context: (0, String::new(), false, false),
+            grip_side: GripSide::Unknown,
+            stylus_active: false,
         }
     }
 
@@ -926,6 +1143,16 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                         state.osk.published_quick_paste.0,
                         state.osk.published_quick_paste.1,
                     );
+                    send_focus_context(
+                        resource,
+                        state.osk.published_focus_context.0,
+                        &state.osk.published_focus_context.1,
+                        state.osk.published_focus_context.2,
+                        state.osk.published_focus_context.3,
+                    );
+                    send_cursor_rect(resource, state.osk.published_cursor_rect);
+                    send_grip_hint(resource, state.osk.grip_side);
+                    send_input_device_hint(resource, state.osk.stylus_active);
                     resource.text_input(u32::from(state.osk.published));
                     state.osk.watchers.push(resource.clone());
                 }
@@ -977,6 +1204,39 @@ impl Dispatch<BuntOskV1, ()> for BuntState {
                     tracing::debug!("on-screen keyboard: dropped quick_paste: {refused:?}");
                 }
             }
+            bunt_osk_v1::Request::PressChord { mods, key } => {
+                match parse_chord_key(&key) {
+                    Ok(chord_key) => {
+                        if let Err(refused) = state.on_screen_chord(mods, chord_key) {
+                            tracing::debug!(
+                                "on-screen keyboard: dropped chord {mods:#x}+{chord_key:?}: {refused:?}"
+                            );
+                        }
+                    }
+                    Err(err) => tracing::warn!("on-screen keyboard: {err}"),
+                }
+            }
+            bunt_osk_v1::Request::CommitText { generation, text } => {
+                if let Err(refused) = state.on_screen_commit_text(generation, &text) {
+                    tracing::debug!("on-screen keyboard: dropped commit_text: {refused:?}");
+                }
+            }
+            bunt_osk_v1::Request::ScrollAxis { dx_v120, dy_v120 } => {
+                state.on_screen_scroll_axis(dx_v120, dy_v120);
+            }
+            bunt_osk_v1::Request::WindowAction { action } => {
+                let tile_action = match action {
+                    WEnum::Value(bunt_osk_v1::WindowActionKind::TileLeft) => TileAction::Left,
+                    WEnum::Value(bunt_osk_v1::WindowActionKind::TileRight) => TileAction::Right,
+                    WEnum::Value(bunt_osk_v1::WindowActionKind::Maximize) => TileAction::Maximize,
+                    WEnum::Value(bunt_osk_v1::WindowActionKind::Restore) => TileAction::Restore,
+                    WEnum::Unknown(raw) => {
+                        tracing::warn!("on-screen keyboard: unknown window action {raw}");
+                        return;
+                    }
+                };
+                state.on_screen_window_action(tile_action);
+            }
             bunt_osk_v1::Request::Destroy => {}
         }
     }
@@ -1013,6 +1273,51 @@ fn send_preedit(watcher: &BuntOskV1, active: bool) {
 fn send_quick_paste_eligible(watcher: &BuntOskV1, eligible: bool, generation: u32) {
     if watcher.version() >= bunt_osk_v1::EVT_QUICK_PASTE_ELIGIBLE_SINCE {
         watcher.quick_paste_eligible(u32::from(eligible), if eligible { generation } else { 0 });
+    }
+}
+
+fn send_cursor_rect(watcher: &BuntOskV1, rect: Option<Rectangle<i32, Logical>>) {
+    if watcher.version() >= bunt_osk_v1::EVT_CURSOR_RECT_SINCE {
+        if let Some(r) = rect {
+            watcher.cursor_rect(r.loc.x, r.loc.y, r.size.w, r.size.h);
+        } else {
+            watcher.cursor_rect(0, 0, 0, 0);
+        }
+    }
+}
+
+fn send_focus_context(
+    watcher: &BuntOskV1,
+    generation: u32,
+    app_id: &str,
+    is_terminal: bool,
+    is_secret: bool,
+) {
+    if watcher.version() >= bunt_osk_v1::EVT_FOCUS_CONTEXT_SINCE {
+        watcher.focus_context(
+            generation,
+            app_id.to_string(),
+            u32::from(is_terminal),
+            u32::from(is_secret),
+        );
+    }
+}
+
+fn send_grip_hint(watcher: &BuntOskV1, side: GripSide) {
+    if watcher.version() >= bunt_osk_v1::EVT_GRIP_HINT_SINCE {
+        watcher.grip_hint(side.to_protocol());
+    }
+}
+
+fn send_input_device_hint(watcher: &BuntOskV1, stylus: bool) {
+    if watcher.version() >= bunt_osk_v1::EVT_INPUT_DEVICE_HINT_SINCE {
+        watcher.input_device_hint(u32::from(stylus));
+    }
+}
+
+fn send_edge_pull(watcher: &BuntOskV1, side: SideEdge, kind: EdgePullKind, y_px: i32) {
+    if watcher.version() >= bunt_osk_v1::EVT_EDGE_PULL_SINCE {
+        watcher.edge_pull(side.to_protocol(), kind.to_protocol(), y_px);
     }
 }
 
@@ -1173,6 +1478,190 @@ impl BuntState {
         self.on_screen_command(EditCommand::Paste)
     }
 
+    /// 수정 키 조합(press_chord) 실행: 잠금 상태·VT 전환·세션 종료 조합을 차단하고
+    /// 요청된 수정 키를 누른 채 키를 눌렀다 뗀 뒤 역순으로 수정 키를 놓는다
+    fn on_screen_chord(&mut self, mods: u32, key: ChordKey) -> Result<(), KeysRefused> {
+        if self.session_lock.is_locked() {
+            return Err(KeysRefused::Locked);
+        }
+        if is_forbidden_chord(mods, key) {
+            return Err(KeysRefused::ForbiddenChord);
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return Ok(());
+        };
+        let planned = keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().unwrap();
+            let layout = xkb.active_layout().0;
+            let keymap = unsafe { xkb.keymap() };
+            let keysym = key.keysym();
+            let (code, needs_shift) = if let Some(code) = find_key(keymap, layout, keysym, 0) {
+                (code, false)
+            } else if matches!(key, ChordKey::Char(_)) {
+                match find_key(keymap, layout, keysym, 1) {
+                    Some(code) => (code, true),
+                    None => return Err(key.character()),
+                }
+            } else {
+                return Err(key.character());
+            };
+            let mut mod_codes = Vec::new();
+            let want_shift = needs_shift || (mods & MOD_SHIFT != 0);
+            for (wanted, sym) in [
+                (mods & MOD_CTRL != 0, Keysym::Control_L),
+                (mods & MOD_ALT != 0, Keysym::Alt_L),
+                (mods & MOD_SUPER != 0, Keysym::Super_L),
+                (want_shift, Keysym::Shift_L),
+            ] {
+                if wanted {
+                    let mod_code = find_key(keymap, layout, sym, 0).ok_or(key.character())?;
+                    mod_codes.push(mod_code);
+                }
+            }
+            Ok((code, mod_codes))
+        });
+        let (code, mod_codes) = planned.map_err(KeysRefused::NotOnLayout)?;
+        self.note_on_screen_typing();
+        self.stop_key_repeat();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        let send = |state: &mut BuntState, keycode: Keycode, key_state: KeyState| {
+            keyboard.input::<(), _>(
+                state,
+                keycode,
+                key_state,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
+        };
+        for &mod_code in &mod_codes {
+            send(self, mod_code, KeyState::Pressed);
+        }
+        send(self, code, KeyState::Pressed);
+        send(self, code, KeyState::Released);
+        for &mod_code in mod_codes.iter().rev() {
+            send(self, mod_code, KeyState::Released);
+        }
+        Ok(())
+    }
+
+    /// 활성 안전 글 입력 칸에 짧은 텍스트 조각을 확정 입력한다 (fail-closed)
+    fn on_screen_commit_text(&mut self, generation: u32, text: &str) -> Result<(), KeysRefused> {
+        if self.session_lock.is_locked() {
+            return Err(KeysRefused::Locked);
+        }
+        let current_focus = self.current_focus_identity();
+        if current_focus != self.osk.last_focus_identity {
+            self.osk.last_focus_identity = current_focus;
+            self.osk.bump_focus_generation();
+        }
+        if generation == 0
+            || generation != self.osk.focus_generation
+            || !self.text_input_active()
+            || self.secret_field()
+            || self.preedit.is_active()
+            || !validate_commit_text(text)
+        {
+            return Err(KeysRefused::InvalidCommitText);
+        }
+        self.note_on_screen_typing();
+        self.stop_key_repeat();
+        if !self.commit_text(text) {
+            return Err(KeysRefused::InvalidCommitText);
+        }
+        Ok(())
+    }
+
+    /// 조이스틱 스크롤 모드에서 가상 휠 축 이벤트를 보낸다
+    fn on_screen_scroll_axis(&mut self, dx_v120: i32, dy_v120: i32) {
+        if self.session_lock.is_locked() {
+            return;
+        }
+        let dx = dx_v120.clamp(-MAX_SCROLL_V120, MAX_SCROLL_V120);
+        let dy = dy_v120.clamp(-MAX_SCROLL_V120, MAX_SCROLL_V120);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let time = self.start_time.elapsed().as_millis() as u32;
+        let pointer_on_app = pointer.current_focus().is_some_and(|surface| {
+            self.display_handle
+                .get_client(surface.id())
+                .ok()
+                .is_none_or(|client| !may_use(client.get_data::<ClientState>()))
+        });
+        if !pointer_on_app
+            && let Some(kb_focus) = self.keyboard_focus()
+            && let Some(window) = self.window_for_surface(&self.root_surface(&kb_focus))
+            && let Some(geo) = self.space.element_geometry(&window)
+        {
+            let center = Point::<f64, Logical>::from((
+                f64::from(geo.loc.x) + f64::from(geo.size.w) * 0.5,
+                f64::from(geo.loc.y) + f64::from(geo.size.h) * 0.5,
+            ));
+            self.pointer_moved(center, time);
+        }
+        let mut frame = AxisFrame::new(time).source(AxisSource::Wheel);
+        if dx != 0 {
+            frame = frame
+                .value(Axis::Horizontal, (f64::from(dx) / 120.0) * SCROLL_NOTCH_PX)
+                .v120(Axis::Horizontal, dx);
+        }
+        if dy != 0 {
+            frame = frame
+                .value(Axis::Vertical, (f64::from(dy) / 120.0) * SCROLL_NOTCH_PX)
+                .v120(Axis::Vertical, dy);
+        }
+        pointer.axis(self, frame);
+        pointer.frame(self);
+    }
+
+    /// 활성 창에 타일링·최대화·복원 동작을 적용한다
+    fn on_screen_window_action(&mut self, action: TileAction) {
+        if self.session_lock.is_locked() {
+            return;
+        }
+        self.apply_tile_action(action);
+    }
+
+    /// 좌우 가장자리 당기기 제스처가 인식되었음을 v4 워처에 알린다 (touch.rs)
+    pub(crate) fn emit_edge_pull(&mut self, side: SideEdge, kind: EdgePullKind, y_px: i32) {
+        if self.session_lock.is_locked() {
+            return;
+        }
+        let grip = match side {
+            SideEdge::Left => GripSide::Left,
+            SideEdge::Right => GripSide::Right,
+        };
+        self.note_grip_hint(grip);
+        for watcher in &self.osk.watchers {
+            send_edge_pull(watcher, side, kind, y_px);
+        }
+        let _ = self.display_handle.flush_clients();
+    }
+
+    /// 최근 터치 분포로 추정한 파지 방향이 바뀌면 v4 워처에 알린다
+    pub(crate) fn note_grip_hint(&mut self, side: GripSide) {
+        if self.osk.grip_side != side {
+            self.osk.grip_side = side;
+            for watcher in &self.osk.watchers {
+                send_grip_hint(watcher, side);
+            }
+        }
+    }
+
+    /// 스타일러스와 손가락 터치 전환을 v4 워처에 알린다
+    pub(crate) fn note_input_device_stylus(&mut self, stylus: bool) {
+        if self.osk.stylus_active != stylus {
+            self.osk.stylus_active = stylus;
+            for watcher in &self.osk.watchers {
+                send_input_device_hint(watcher, stylus);
+            }
+        }
+    }
+
     fn current_focus_identity(&self) -> Option<(ObjectId, Option<ObjectId>)> {
         let mut ti_id = None;
         self.seat
@@ -1275,6 +1764,39 @@ impl BuntState {
             self.osk.published_quick_paste = quick_paste_state;
             for watcher in &self.osk.watchers {
                 send_quick_paste_eligible(watcher, quick_paste_state.0, quick_paste_state.1);
+            }
+        }
+        let focus_ctx = if locked {
+            (0u32, String::new(), false, false)
+        } else {
+            let app_id = self
+                .keyboard_focus()
+                .map(|surface| self.focus_info(&surface).app_id)
+                .unwrap_or_default();
+            let generation = if active { self.osk.focus_generation } else { 0 };
+            (generation, app_id, self.key_place().terminal, active && self.secret_field())
+        };
+        if focus_ctx != self.osk.published_focus_context {
+            self.osk.published_focus_context = focus_ctx;
+            for watcher in &self.osk.watchers {
+                send_focus_context(
+                    watcher,
+                    self.osk.published_focus_context.0,
+                    &self.osk.published_focus_context.1,
+                    self.osk.published_focus_context.2,
+                    self.osk.published_focus_context.3,
+                );
+            }
+        }
+        let cursor_rect = if active {
+            self.osk.last_cursor.as_ref().map(|(_, r)| *r)
+        } else {
+            None
+        };
+        if cursor_rect != self.osk.published_cursor_rect {
+            self.osk.published_cursor_rect = cursor_rect;
+            for watcher in &self.osk.watchers {
+                send_cursor_rect(watcher, cursor_rect);
             }
         }
         if active != self.osk.published {
@@ -2452,5 +2974,49 @@ mod tests {
         assert_eq!(docked_keyboard_top(OskMode::Docked, None), None);
         assert_eq!(docked_keyboard_top(OskMode::Floating, Some(516)), None);
         assert_eq!(docked_keyboard_top(OskMode::Split, Some(516)), None);
+    }
+
+    #[test]
+    fn v4_chord_key_parsing_and_security_blocklist() {
+        assert_eq!(parse_chord_key("c"), Ok(ChordKey::Char('c')));
+        assert_eq!(parse_chord_key("space"), Ok(ChordKey::Char(' ')));
+        assert_eq!(parse_chord_key("Home"), Ok(ChordKey::Home));
+        assert_eq!(parse_chord_key("End"), Ok(ChordKey::End));
+        assert_eq!(parse_chord_key("Page_Up"), Ok(ChordKey::PageUp));
+        assert_eq!(parse_chord_key("Page_Down"), Ok(ChordKey::PageDown));
+        assert_eq!(parse_chord_key("Delete"), Ok(ChordKey::Delete));
+        assert_eq!(parse_chord_key("F1"), Ok(ChordKey::Function(1)));
+        assert_eq!(parse_chord_key("F12"), Ok(ChordKey::Function(12)));
+        assert!(parse_chord_key("XF86Switch_VT_1").is_err());
+        assert!(parse_chord_key("").is_err());
+        assert!(parse_chord_key("ab").is_err());
+
+        let ctrl_alt = MOD_CTRL | MOD_ALT;
+        assert!(is_forbidden_chord(ctrl_alt, ChordKey::Function(1)));
+        assert!(is_forbidden_chord(ctrl_alt, ChordKey::Function(7)));
+        assert!(is_forbidden_chord(ctrl_alt, ChordKey::BackSpace));
+        assert!(is_forbidden_chord(ctrl_alt, ChordKey::Delete));
+        assert!(is_forbidden_chord(0x100, ChordKey::Char('a')));
+        // Normal chords must remain allowed
+        assert!(!is_forbidden_chord(MOD_CTRL | MOD_SHIFT, ChordKey::Char('p')));
+        assert!(!is_forbidden_chord(MOD_CTRL, ChordKey::Char('c')));
+        assert!(!is_forbidden_chord(MOD_ALT, ChordKey::Left));
+        assert!(!is_forbidden_chord(0, ChordKey::Function(5)));
+    }
+
+    #[test]
+    fn v4_commit_text_validation_rejects_control_and_oversized() {
+        assert!(validate_commit_text("git status"));
+        assert!(validate_commit_text("() => {}"));
+        assert!(validate_commit_text("你好世界"));
+        assert!(validate_commit_text("line1\nline2\tindented"));
+        assert!(!validate_commit_text(""));
+        assert!(!validate_commit_text("bad\0null"));
+        assert!(!validate_commit_text("bad\rcarriage"));
+        assert!(!validate_commit_text("bad\x1besc"));
+        let too_long = "a".repeat(MAX_COMMIT_TEXT_BYTES + 1);
+        assert!(!validate_commit_text(&too_long));
+        let exact = "a".repeat(MAX_COMMIT_TEXT_BYTES);
+        assert!(validate_commit_text(&exact));
     }
 }

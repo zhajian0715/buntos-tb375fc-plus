@@ -29,7 +29,10 @@ mod view;
 
 pub use board::Output;
 pub use candidates::Candidates;
-pub use compositor::{CompositorKeyboard, OskMode, TextInputEvent};
+pub use compositor::{
+    ChordModifiers, CompositorKeyboard, EdgePullKind, EdgeSide, GripSide, OskMode, TextInputEvent,
+    WindowAction,
+};
 pub use embed::embed;
 pub use layout::{Command, Commands, Script};
 pub use mode::InputMode;

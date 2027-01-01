@@ -48,7 +48,71 @@ mod protocol {
 }
 
 /// 이 크레이트가 아는 판
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+
+/// press_chord에 실어 보낼 수정 키 조합 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChordModifiers(u32);
+
+impl ChordModifiers {
+    pub const EMPTY: Self = Self(0);
+    pub const SHIFT: Self = Self(1);
+    pub const CTRL: Self = Self(2);
+    pub const ALT: Self = Self(4);
+    pub const SUPER: Self = Self(8);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// 화면 키보드·퀵 런처가 요청할 창 배치 동작 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    TileLeft,
+    TileRight,
+    Maximize,
+    Restore,
+}
+
+impl WindowAction {
+    fn to_protocol(self) -> bunt_osk_v1::WindowActionKind {
+        match self {
+            Self::TileLeft => bunt_osk_v1::WindowActionKind::TileLeft,
+            Self::TileRight => bunt_osk_v1::WindowActionKind::TileRight,
+            Self::Maximize => bunt_osk_v1::WindowActionKind::Maximize,
+            Self::Restore => bunt_osk_v1::WindowActionKind::Restore,
+        }
+    }
+}
+
+/// 좌우 가장자리 방향 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeSide {
+    Left,
+    Right,
+}
+
+/// 좌우 가장자리 안쪽 당기기 종류 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgePullKind {
+    ShortOsk,
+    LongRadial,
+}
+
+/// 추정 파지 방향 (bunt_osk_v1 v4)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GripSide {
+    #[default]
+    Unknown,
+    Left,
+    Right,
+    Both,
+}
 
 /// 화면 키보드의 표시 형태 (bunt_osk_v1 v3)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +151,25 @@ pub enum TextInputEvent {
     Preedit(bool),
     /// 현재 입력 칸이 빠른 붙여넣기 칩을 허용하는지 및 포커스 세대 번호 (v3, fail-closed)
     QuickPasteEligible { eligible: bool, generation: u32 },
+    /// 하단 55% 좌우 가장자리 안쪽 당기기 제스처 (v4)
+    EdgePull {
+        side: EdgeSide,
+        kind: EdgePullKind,
+        y_px: i32,
+    },
+    /// 최근 터치 분포로 추정한 파지 방향 (v4)
+    GripHint(GripSide),
+    /// 스타일러스와 손가락 터치 전환 (v4)
+    InputDeviceHint { stylus: bool },
+    /// 활성 글 커서 전역 논리 사각형 (v4, 미상 시 None)
+    CursorRect(Option<(i32, i32, i32, i32)>),
+    /// 현재 키보드 포커스 창의 문맥과 세대 번호 (v4)
+    FocusContext {
+        generation: u32,
+        app_id: String,
+        is_terminal: bool,
+        is_secret: bool,
+    },
 }
 
 /// 컴포지터의 화면 키보드. 복제해도 같은 연결을 가리킨다. 버릴 때 destroy를 보내지 않는다: 연결은 GTK의 것이라
@@ -192,6 +275,43 @@ impl CompositorKeyboard {
         }
     }
 
+    /// 컴포지터가 v4 태블릿 확장(chord, commit_text, scroll_axis, window_action)을 지원하는지
+    pub fn supports_v4(&self) -> bool {
+        self.0.osk.version() >= bunt_osk_v1::REQ_PRESS_CHORD_SINCE
+    }
+
+    /// 수정 키 조합(press_chord)을 보낸다 (v4)
+    pub fn press_chord(&self, mods: ChordModifiers, key: &str) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_PRESS_CHORD_SINCE {
+            self.0.osk.press_chord(mods.bits(), key.to_string());
+            self.flush();
+        }
+    }
+
+    /// 활성 안전 글 입력 칸에 짧은 텍스트 조각을 확정 입력한다 (v4, fail-closed)
+    pub fn commit_text(&self, generation: u32, text: &str) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_COMMIT_TEXT_SINCE {
+            self.0.osk.commit_text(generation, text.to_string());
+            self.flush();
+        }
+    }
+
+    /// 조이스틱 스크롤 모드에서 가상 휠 축 이벤트를 보낸다 (v4)
+    pub fn scroll_axis(&self, dx_v120: i32, dy_v120: i32) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_SCROLL_AXIS_SINCE {
+            self.0.osk.scroll_axis(dx_v120, dy_v120);
+            self.flush();
+        }
+    }
+
+    /// 활성 창에 타일링·최대화·복원 동작을 요청한다 (v4)
+    pub fn window_action(&self, action: WindowAction) {
+        if self.0.osk.version() >= bunt_osk_v1::REQ_WINDOW_ACTION_SINCE {
+            self.0.osk.window_action(action.to_protocol());
+            self.flush();
+        }
+    }
+
     fn flush(&self) {
         if let Err(err) = self.0.connection.flush() {
             eprintln!("bunt-keyboard: the on-screen keyboard protocol: {err}");
@@ -266,6 +386,59 @@ impl Dispatch<BuntOskV1, ()> for Events {
             } => TextInputEvent::QuickPasteEligible {
                 eligible: eligible != 0,
                 generation,
+            },
+            bunt_osk_v1::Event::EdgePull { side, kind, y_px } => {
+                let side = match side {
+                    wayland_client::WEnum::Value(bunt_osk_v1::EdgeSide::Left) => EdgeSide::Left,
+                    wayland_client::WEnum::Value(bunt_osk_v1::EdgeSide::Right) => EdgeSide::Right,
+                    wayland_client::WEnum::Unknown(_) => return,
+                };
+                let kind = match kind {
+                    wayland_client::WEnum::Value(bunt_osk_v1::EdgePullKind::ShortOsk) => {
+                        EdgePullKind::ShortOsk
+                    }
+                    wayland_client::WEnum::Value(bunt_osk_v1::EdgePullKind::LongRadial) => {
+                        EdgePullKind::LongRadial
+                    }
+                    wayland_client::WEnum::Unknown(_) => return,
+                };
+                TextInputEvent::EdgePull { side, kind, y_px }
+            }
+            bunt_osk_v1::Event::GripHint { side } => {
+                let side = match side {
+                    wayland_client::WEnum::Value(bunt_osk_v1::GripSide::Unknown) => {
+                        GripSide::Unknown
+                    }
+                    wayland_client::WEnum::Value(bunt_osk_v1::GripSide::Left) => GripSide::Left,
+                    wayland_client::WEnum::Value(bunt_osk_v1::GripSide::Right) => GripSide::Right,
+                    wayland_client::WEnum::Value(bunt_osk_v1::GripSide::Both) => GripSide::Both,
+                    wayland_client::WEnum::Unknown(_) => return,
+                };
+                TextInputEvent::GripHint(side)
+            }
+            bunt_osk_v1::Event::InputDeviceHint { stylus } => TextInputEvent::InputDeviceHint {
+                stylus: stylus != 0,
+            },
+            bunt_osk_v1::Event::CursorRect {
+                x,
+                y,
+                width,
+                height,
+            } => TextInputEvent::CursorRect(if width > 0 && height > 0 {
+                Some((x, y, width, height))
+            } else {
+                None
+            }),
+            bunt_osk_v1::Event::FocusContext {
+                generation,
+                app_id,
+                is_terminal,
+                is_secret,
+            } => TextInputEvent::FocusContext {
+                generation,
+                app_id,
+                is_terminal: is_terminal != 0,
+                is_secret: is_secret != 0,
             },
         });
     }
@@ -375,6 +548,49 @@ mod tests {
                         .unwrap()
                         .push(format!("quick_paste {generation} {selection_token}"));
                 }
+                served::Request::PressChord { mods, key } => {
+                    state
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .push(format!("chord {mods} {key}"));
+                }
+                served::Request::CommitText { generation, text } => {
+                    state
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .push(format!("commit {generation} {text}"));
+                }
+                served::Request::ScrollAxis { dx_v120, dy_v120 } => {
+                    state
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .push(format!("scroll {dx_v120} {dy_v120}"));
+                }
+                served::Request::WindowAction { action } => {
+                    let name = match action {
+                        wayland_server::WEnum::Value(served::WindowActionKind::TileLeft) => {
+                            "tile_left"
+                        }
+                        wayland_server::WEnum::Value(served::WindowActionKind::TileRight) => {
+                            "tile_right"
+                        }
+                        wayland_server::WEnum::Value(served::WindowActionKind::Maximize) => {
+                            "maximize"
+                        }
+                        wayland_server::WEnum::Value(served::WindowActionKind::Restore) => {
+                            "restore"
+                        }
+                        wayland_server::WEnum::Unknown(_) => "unknown",
+                    };
+                    state
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .push(format!("win {name}"));
+                }
                 served::Request::Destroy => {}
             }
         }
@@ -452,6 +668,65 @@ mod tests {
                                             watcher.quick_paste_eligible(
                                                 u32::from(*eligible),
                                                 *generation,
+                                            );
+                                        }
+                                    }
+                                    TextInputEvent::EdgePull { side, kind, y_px } => {
+                                        if watcher.version() >= served::EVT_EDGE_PULL_SINCE {
+                                            watcher.edge_pull(
+                                                match side {
+                                                    EdgeSide::Left => served::EdgeSide::Left,
+                                                    EdgeSide::Right => served::EdgeSide::Right,
+                                                },
+                                                match kind {
+                                                    EdgePullKind::ShortOsk => {
+                                                        served::EdgePullKind::ShortOsk
+                                                    }
+                                                    EdgePullKind::LongRadial => {
+                                                        served::EdgePullKind::LongRadial
+                                                    }
+                                                },
+                                                *y_px,
+                                            );
+                                        }
+                                    }
+                                    TextInputEvent::GripHint(side) => {
+                                        if watcher.version() >= served::EVT_GRIP_HINT_SINCE {
+                                            watcher.grip_hint(match side {
+                                                GripSide::Unknown => served::GripSide::Unknown,
+                                                GripSide::Left => served::GripSide::Left,
+                                                GripSide::Right => served::GripSide::Right,
+                                                GripSide::Both => served::GripSide::Both,
+                                            });
+                                        }
+                                    }
+                                    TextInputEvent::InputDeviceHint { stylus } => {
+                                        if watcher.version() >= served::EVT_INPUT_DEVICE_HINT_SINCE
+                                        {
+                                            watcher.input_device_hint(u32::from(*stylus));
+                                        }
+                                    }
+                                    TextInputEvent::CursorRect(rect) => {
+                                        if watcher.version() >= served::EVT_CURSOR_RECT_SINCE {
+                                            if let Some((x, y, w, h)) = rect {
+                                                watcher.cursor_rect(*x, *y, *w, *h);
+                                            } else {
+                                                watcher.cursor_rect(0, 0, 0, 0);
+                                            }
+                                        }
+                                    }
+                                    TextInputEvent::FocusContext {
+                                        generation,
+                                        app_id,
+                                        is_terminal,
+                                        is_secret,
+                                    } => {
+                                        if watcher.version() >= served::EVT_FOCUS_CONTEXT_SINCE {
+                                            watcher.focus_context(
+                                                *generation,
+                                                app_id.clone(),
+                                                u32::from(*is_terminal),
+                                                u32::from(*is_secret),
                                             );
                                         }
                                     }
@@ -685,5 +960,70 @@ mod tests {
         keyboard.send(Output::Char('a'));
         read_socket(&keyboard);
         assert_eq!(server.wait_for_keys(1), ["a"]);
+    }
+
+    #[test]
+    fn v4_requests_and_events_round_trip() {
+        let Some((server, connection)) = connect(Some(4)) else {
+            return;
+        };
+        let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        assert!(keyboard.supports_v4());
+        keyboard.watch_text_input();
+        keyboard.press_chord(ChordModifiers::CTRL.union(ChordModifiers::SHIFT), "p");
+        keyboard.commit_text(11, "git status");
+        keyboard.scroll_axis(0, 120);
+        keyboard.window_action(WindowAction::TileLeft);
+        server.announce(TextInputEvent::EdgePull {
+            side: EdgeSide::Right,
+            kind: EdgePullKind::ShortOsk,
+            y_px: 640,
+        });
+        server.announce(TextInputEvent::GripHint(GripSide::Right));
+        server.announce(TextInputEvent::InputDeviceHint { stylus: true });
+        server.announce(TextInputEvent::CursorRect(Some((120, 400, 2, 24))));
+        server.announce(TextInputEvent::FocusContext {
+            generation: 11,
+            app_id: "code".to_string(),
+            is_terminal: false,
+            is_secret: false,
+        });
+        read_socket(&keyboard);
+        assert_eq!(
+            server.wait_for_keys(4),
+            ["chord 3 p", "commit 11 git status", "scroll 0 120", "win tile_left"]
+        );
+        let evs = keyboard.take_text_input();
+        assert!(evs.contains(&TextInputEvent::EdgePull {
+            side: EdgeSide::Right,
+            kind: EdgePullKind::ShortOsk,
+            y_px: 640,
+        }));
+        assert!(evs.contains(&TextInputEvent::GripHint(GripSide::Right)));
+        assert!(evs.contains(&TextInputEvent::InputDeviceHint { stylus: true }));
+        assert!(evs.contains(&TextInputEvent::CursorRect(Some((120, 400, 2, 24)))));
+        assert!(evs.contains(&TextInputEvent::FocusContext {
+            generation: 11,
+            app_id: "code".to_string(),
+            is_terminal: false,
+            is_secret: false,
+        }));
+    }
+
+    #[test]
+    fn a_v3_compositor_gets_no_v4_requests() {
+        let Some((server, connection)) = connect(Some(3)) else {
+            return;
+        };
+        let keyboard = CompositorKeyboard::bind(connection).expect("the shell sees the global");
+        assert!(keyboard.supports_presentation());
+        assert!(!keyboard.supports_v4());
+        keyboard.press_chord(ChordModifiers::CTRL, "s");
+        keyboard.commit_text(1, "hello");
+        keyboard.scroll_axis(0, 120);
+        keyboard.window_action(WindowAction::Maximize);
+        keyboard.send(Output::Char('z'));
+        read_socket(&keyboard);
+        assert_eq!(server.wait_for_keys(1), ["z"]);
     }
 }

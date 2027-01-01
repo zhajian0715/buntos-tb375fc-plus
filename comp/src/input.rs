@@ -194,6 +194,7 @@ impl BuntState {
                 if self.input_devices.touched() {
                     self.queue_redraw_all();
                 }
+                self.note_input_device_stylus(false);
                 self.on_touch_down::<I>(event);
             }
             InputEvent::TouchMotion { event } => {
@@ -209,6 +210,11 @@ impl BuntState {
                 self.on_touch_cancel::<I>(event)
             }
             InputEvent::TouchFrame { event } => self.on_touch_frame::<I>(event),
+            InputEvent::TabletToolProximity { .. }
+            | InputEvent::TabletToolTip { .. }
+            | InputEvent::TabletToolAxis { .. } => {
+                self.note_input_device_stylus(true);
+            }
             // 터치 화면이 붙고 빠지면 seat의 터치를 열고 닫는다. 빠지면 닿아 있던 손가락의 떼기가 오지 않는다
             InputEvent::DeviceAdded { device }
                 if device.has_capability(DeviceCapability::Touch) =>

@@ -918,7 +918,7 @@ impl BuntState {
 
     /// 포커스를 가진 앱의 켜진 글 입력(text-input-v3)에 입력기처럼 글을 확정한다. 한 번의 done에는
     /// 마지막 commit_string만 들으므로 조각마다 done을 보낸다. 켜진 글 입력이 없으면 false
-    fn commit_text(&mut self, text: &str) -> bool {
+    pub(crate) fn commit_text(&mut self, text: &str) -> bool {
         if !self.text_input_active() {
             return false;
         }
