@@ -2136,6 +2136,7 @@ popover.drop-in > contents {
 /* Tablet OSK v2: zero-shift satellite shortcut wing and live tuner drawer */
 .osk-satellite-wing,
 .osk-tuner-panel {
+  padding: 8px 10px;
   border-radius: var(--radius-xl);
   background: var(--glass-strong);
   border: 1px solid var(--glass-highlight);
@@ -2171,8 +2172,8 @@ button.osk-wing-chip:active {
 }
 
 button.osk-tuner-seg {
-  min-height: 28px;
-  padding: 2px 8px;
+  min-height: 26px;
+  padding: 2px 5px;
   border: none;
   border-radius: var(--radius-sm);
   background: var(--control-bg);
@@ -2325,8 +2326,8 @@ button.tablet-ux-radial-item:active {
 }
 
 .tablet-ux-radial-footer {
-  padding: 4px 8px;
-  border-radius: var(--radius-capsule);
+  padding: 6px 8px;
+  border-radius: var(--radius-lg);
   background: var(--glass-strong);
   border: 1px solid var(--glass-highlight);
   box-shadow: var(--shadow-menu), 0 0 0 1px var(--glass-outline);
@@ -2334,14 +2335,20 @@ button.tablet-ux-radial-item:active {
 
 button.tablet-ux-footer-btn {
   min-height: 28px;
-  padding: 2px 10px;
+  padding: 2px 7px;
   border: none;
-  border-radius: var(--radius-capsule);
+  border-radius: var(--radius-sm);
   background: var(--control-bg);
   box-shadow: none;
   color: var(--label);
   font-size: var(--text-footnote);
   font-weight: 600;
+}
+
+button.tablet-ux-footer-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 700;
 }
 
 button.tablet-ux-footer-btn:hover {

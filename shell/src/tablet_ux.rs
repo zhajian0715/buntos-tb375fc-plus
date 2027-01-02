@@ -57,8 +57,148 @@ const FAN_SWEEP_DEG: f64 = 170.0;
 const FAN_MAX_SECTORS: usize = 6;
 const FAN_W: i32 = 200; // (132 + 44 + 2 * 12)
 const FAN_H: i32 = 288; // 2 * (132 + 12)
-const FAN_FOOTER_H: i32 = 40;
+const FAN_FOOTER_H: i32 = 76;
 const FAN_FOOTER_GAP: i32 = 6;
+const FLING_MIN_DIST_PX: f64 = 38.0;
+const FLING_MIN_VELOCITY_PX_PER_MS: f64 = 0.80;
+
+/// Six quick snap targets around the screen perimeter for both `EdgePill` and `FloatingOrb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandleSnapPreset {
+    LeftTop,
+    LeftMid,
+    LeftBottom,
+    RightTop,
+    RightMid,
+    RightBottom,
+}
+
+impl HandleSnapPreset {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::LeftTop,
+        Self::LeftMid,
+        Self::LeftBottom,
+        Self::RightTop,
+        Self::RightMid,
+        Self::RightBottom,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::LeftTop => "↖左上",
+            Self::LeftMid => "←左中",
+            Self::LeftBottom => "↙左下",
+            Self::RightTop => "↗右上",
+            Self::RightMid => "→右中",
+            Self::RightBottom => "↘右下",
+        }
+    }
+
+    /// Returns `(side, orb_x_ratio, y_ratio)` matching `PersistentControlConfig` bounds.
+    pub(crate) const fn target(self) -> (HandAnchor, f64, f64) {
+        match self {
+            Self::LeftTop => (HandAnchor::Left, 0.04, 0.16),
+            Self::LeftMid => (HandAnchor::Left, 0.04, 0.52),
+            Self::LeftBottom => (HandAnchor::Left, 0.04, 0.86),
+            Self::RightTop => (HandAnchor::Right, 0.96, 0.16),
+            Self::RightMid => (HandAnchor::Right, 0.96, 0.52),
+            Self::RightBottom => (HandAnchor::Right, 0.96, 0.86),
+        }
+    }
+
+    /// Returns `true` when the active handle position `(morph, side, orb_x_ratio, y_ratio)` is near this preset.
+    pub(crate) fn matches(self, morph: PersistentMorph, side: HandAnchor, orb_x: f64, y_ratio: f64) -> bool {
+        let (ts, _, ty) = self.target();
+        let active_side = match morph {
+            PersistentMorph::FloatingOrb => {
+                if orb_x < 0.5 {
+                    HandAnchor::Left
+                } else {
+                    HandAnchor::Right
+                }
+            }
+            _ => side,
+        };
+        active_side == ts && (y_ratio - ty).abs() <= 0.14
+    }
+}
+
+/// Resolve the final `(side, orb_x_ratio, y_ratio)` after releasing a floating-orb drag.
+///
+/// - Fast fling (`dist >= 38 px` and `speed >= 0.80 px/ms`) projects straight to the flung
+///   perimeter edge/corner so the user can flick the orb across the 12.7" screen in one short stroke.
+/// - Normal drag snaps cleanly to the nearest left/right bezel (`0.04` or `0.96`) while keeping
+///   the exact vertical `raw_y` where released.
+pub(crate) fn resolve_orb_release_snap(
+    raw_x: f64,
+    raw_y: f64,
+    dx: f64,
+    dy: f64,
+    elapsed_ms: f64,
+) -> (HandAnchor, f64, f64) {
+    let clamped_x = raw_x.clamp(0.04, 0.96);
+    let clamped_y = raw_y.clamp(0.15, 0.88);
+    let dist = dx.hypot(dy);
+    let is_fling = elapsed_ms > 0.0
+        && elapsed_ms.is_finite()
+        && dist.is_finite()
+        && dist >= FLING_MIN_DIST_PX
+        && (dist / elapsed_ms) >= FLING_MIN_VELOCITY_PX_PER_MS;
+
+    if is_fling {
+        let side = if dx.abs() >= dy.abs() * 0.45 {
+            if dx < 0.0 {
+                HandAnchor::Left
+            } else {
+                HandAnchor::Right
+            }
+        } else if clamped_x < 0.5 {
+            HandAnchor::Left
+        } else {
+            HandAnchor::Right
+        };
+        let snap_x = match side {
+            HandAnchor::Left => 0.04,
+            HandAnchor::Right => 0.96,
+        };
+        let snap_y = if dy.abs() >= dx.abs() * 0.55 {
+            if dy < 0.0 {
+                0.16
+            } else {
+                0.86
+            }
+        } else {
+            clamped_y
+        };
+        (side, snap_x, snap_y)
+    } else {
+        let side = if clamped_x < 0.5 {
+            HandAnchor::Left
+        } else {
+            HandAnchor::Right
+        };
+        let snap_x = match side {
+            HandAnchor::Left => 0.04,
+            HandAnchor::Right => 0.96,
+        };
+        (side, snap_x, clamped_y)
+    }
+}
+
+/// Resolve vertical fling target for `EdgePill` when flicked rapidly up or down along the bezel.
+pub(crate) fn resolve_pill_vertical_release(raw_y: f64, dy: f64, elapsed_ms: f64) -> f64 {
+    let clamped_y = raw_y.clamp(0.15, 0.88);
+    if elapsed_ms > 0.0
+        && elapsed_ms.is_finite()
+        && dy.is_finite()
+        && dy.abs() >= FLING_MIN_DIST_PX
+        && (dy.abs() / elapsed_ms) >= FLING_MIN_VELOCITY_PX_PER_MS
+    {
+        if dy < 0.0 { 0.16 } else { 0.86 }
+    } else {
+        clamped_y
+    }
+}
 const FAN_STROKE_OUTER_SLOP: f64 = 28.0;
 const FAN_TAP_OUTER_SLOP: f64 = 12.0;
 const MARGIN_X: i32 = 10;
@@ -119,7 +259,7 @@ pub(crate) fn compute_radial_fan_geometry(
 ) -> RadialFanGeometry {
     let (sw, sh) = (screen.0.max(320), screen.1.max(320));
     let w = FAN_W.min((sw - 2 * MARGIN_X).max(160));
-    let h = FAN_H.min((sh - MARGIN_TOP - MARGIN_BOTTOM - FAN_FOOTER_H - FAN_FOOTER_GAP).max(180));
+    let h = FAN_H.min((sh - MARGIN_TOP - MARGIN_BOTTOM - FAN_FOOTER_H - FAN_FOOTER_GAP).max(160));
     // Derive inner/outer radii from available bounds so short displays never clip sectors
     let scale_h = (f64::from(h) - 2.0 * FAN_PADDING) / (2.0 * (FAN_OUTER_R + 4.0));
     let scale_w = (f64::from(w) - 2.0 * FAN_PADDING) / (FAN_OUTER_R + 4.0 + FAN_INNER_R);
@@ -554,6 +694,8 @@ struct RadialUi {
     sector_labels: [gtk::Label; FAN_MAX_SECTORS],
     hub_label: gtk::Label,
     footer: gtk::Box,
+    snap_btns: [(HandleSnapPreset, gtk::Button); 6],
+    side_swap_btn: gtk::Button,
     overflow_box: gtk::Box,
     morph_btn: gtk::Button,
     close_btn: gtk::Button,
@@ -584,6 +726,7 @@ struct Inner {
     footer_rect: Cell<Option<Rect>>,
     drag_origin: Cell<(f64, f64)>,
     drag_start_px: Cell<(f64, f64)>,
+    drag_begin_at: Cell<Option<Instant>>,
     drag_moved: Cell<bool>,
     hold_timer: RefCell<Option<glib::SourceId>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
@@ -695,6 +838,7 @@ impl TabletUx {
             footer_rect: Cell::new(None),
             drag_origin: Cell::new((0.0, 0.0)),
             drag_start_px: Cell::new((0.0, 0.0)),
+            drag_begin_at: Cell::new(None),
             drag_moved: Cell::new(false),
             hold_timer: RefCell::default(),
             reload_timer: RefCell::default(),
@@ -986,6 +1130,7 @@ impl TabletUx {
             }
             ux.0.active_sequence.replace(seq);
             ux.0.drag_start_px.set((start_x, start_y));
+            ux.0.drag_begin_at.set(Some(Instant::now()));
             ux.0.drag_moved.set(false);
             ux.0.stroke_moved.set(false);
 
@@ -1310,8 +1455,37 @@ impl TabletUx {
                     }
                 }
                 GestureMode::PillHandle | GestureMode::OrbHandle => {
+                    let elapsed_ms = ux
+                        .0
+                        .drag_begin_at
+                        .take()
+                        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                        .unwrap_or(0.0);
                     if !ux.0.drag_moved.get() {
                         ux.open_radial_from_handle_tap();
+                    } else if mode == GestureMode::OrbHandle {
+                        let (raw_x, raw_y) = {
+                            let cfg = ux.0.cfg.borrow();
+                            (cfg.persistent.orb_x_ratio, cfg.persistent.y_ratio)
+                        };
+                        let (side, snap_x, snap_y) =
+                            resolve_orb_release_snap(raw_x, raw_y, dx, dy, elapsed_ms);
+                        {
+                            let mut cfg = ux.0.cfg.borrow_mut();
+                            cfg.persistent.side = side;
+                            cfg.persistent.orb_x_ratio = snap_x;
+                            cfg.persistent.y_ratio = snap_y;
+                        }
+                        ux.sync_layout();
+                        ux.schedule_save();
+                    } else {
+                        let raw_y = ux.0.cfg.borrow().persistent.y_ratio;
+                        let snap_y = resolve_pill_vertical_release(raw_y, dy, elapsed_ms);
+                        if (snap_y - raw_y).abs() > 1e-4 {
+                            ux.0.cfg.borrow_mut().persistent.y_ratio = snap_y;
+                            ux.sync_layout();
+                            ux.schedule_save();
+                        }
                     }
                 }
             }
@@ -1327,6 +1501,25 @@ impl TabletUx {
 
         self.0.canvas.add_controller(drag);
 
+        // One-tap 6-zone perimeter jump buttons for FloatingOrb / EdgePill
+        for (preset, btn) in &self.0.radial_ui.snap_btns {
+            let preset = *preset;
+            let weak = Rc::downgrade(&self.0);
+            btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    TabletUx(inner).jump_handle_to(preset);
+                }
+            });
+        }
+
+        // Instant left <-> right side swap button
+        let weak = Rc::downgrade(&self.0);
+        self.0.radial_ui.side_swap_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                TabletUx(inner).swap_handle_side();
+            }
+        });
+
         // Radial morph toggle button (EdgePill <-> FloatingOrb)
         let weak = Rc::downgrade(&self.0);
         self.0.radial_ui.morph_btn.connect_clicked(move |_| {
@@ -1334,12 +1527,30 @@ impl TabletUx {
                 let ux = TabletUx(inner);
                 {
                     let mut cfg = ux.0.cfg.borrow_mut();
-                    cfg.persistent.morph = match cfg.persistent.morph {
+                    let next_morph = match cfg.persistent.morph {
                         PersistentMorph::EdgePill => PersistentMorph::FloatingOrb,
                         PersistentMorph::FloatingOrb | PersistentMorph::Hidden => {
                             PersistentMorph::EdgePill
                         }
                     };
+                    // Sync side <-> orb_x_ratio on morph switch so the handle appears right where expected
+                    match next_morph {
+                        PersistentMorph::FloatingOrb => {
+                            cfg.persistent.orb_x_ratio = match cfg.persistent.side {
+                                HandAnchor::Left => 0.04,
+                                HandAnchor::Right => 0.96,
+                            };
+                        }
+                        PersistentMorph::EdgePill => {
+                            cfg.persistent.side = if cfg.persistent.orb_x_ratio < 0.5 {
+                                HandAnchor::Left
+                            } else {
+                                HandAnchor::Right
+                            };
+                        }
+                        PersistentMorph::Hidden => {}
+                    }
+                    cfg.persistent.morph = next_morph;
                     cfg.save_persistent_section();
                 }
                 ux.rebuild_radial_items();
@@ -1516,6 +1727,56 @@ impl TabletUx {
         self.sync_layout();
     }
 
+    fn jump_handle_to(&self, preset: HandleSnapPreset) {
+        let (_sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
+        let (side, orb_x, y_ratio) = preset.target();
+        {
+            let mut cfg = self.0.cfg.borrow_mut();
+            cfg.persistent.side = side;
+            cfg.persistent.orb_x_ratio = orb_x;
+            cfg.persistent.y_ratio = y_ratio;
+            cfg.save_persistent_section();
+        }
+        if self.0.radial_open.get() {
+            let anchor_y = (f64::from(sh) * y_ratio).round() as i32;
+            self.0.radial_anchor.set((side, anchor_y));
+        }
+        self.sync_layout();
+        self.write_status();
+    }
+
+    fn swap_handle_side(&self) {
+        let (_sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
+        let (next_side, y_ratio) = {
+            let mut cfg = self.0.cfg.borrow_mut();
+            let current_side = match cfg.persistent.morph {
+                PersistentMorph::FloatingOrb => {
+                    if cfg.persistent.orb_x_ratio < 0.5 {
+                        HandAnchor::Left
+                    } else {
+                        HandAnchor::Right
+                    }
+                }
+                _ => cfg.persistent.side,
+            };
+            let next_side = current_side.toggled();
+            cfg.persistent.side = next_side;
+            cfg.persistent.orb_x_ratio = match next_side {
+                HandAnchor::Left => 0.04,
+                HandAnchor::Right => 0.96,
+            };
+            let yr = cfg.persistent.y_ratio;
+            cfg.save_persistent_section();
+            (next_side, yr)
+        };
+        if self.0.radial_open.get() {
+            let anchor_y = (f64::from(sh) * y_ratio).round() as i32;
+            self.0.radial_anchor.set((next_side, anchor_y));
+        }
+        self.sync_layout();
+        self.write_status();
+    }
+
     fn rebuild_radial_items(&self) {
         let inner = &self.0;
         let morph = inner.cfg.borrow().persistent.morph;
@@ -1667,6 +1928,13 @@ impl TabletUx {
             }));
 
             if inner.radial_tap_mode.get() {
+                for (preset, btn) in &inner.radial_ui.snap_btns {
+                    if preset.matches(morph, side, orb_x_ratio, y_ratio) {
+                        btn.add_css_class("active");
+                    } else {
+                        btn.remove_css_class("active");
+                    }
+                }
                 let max_fw = (sw - 2 * MARGIN_X).max(160);
                 // Clear stale clamped size request and show before measuring so GTK4
                 // computes real natural dimensions instead of returning (0, 0) while hidden.
@@ -1979,15 +2247,40 @@ fn build_radial_ui() -> RadialUi {
     fan_host.put(&hub_label, 0.0, 0.0);
 
     let footer = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
         .css_classes(["tablet-ux-radial-footer"])
         .visible(false)
+        .build();
+    let snap_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(3)
+        .homogeneous(true)
+        .build();
+    let snap_btns = HandleSnapPreset::ALL.map(|preset| {
+        let btn = gtk::Button::builder()
+            .label(preset.label())
+            .css_classes(["tablet-ux-footer-btn"])
+            .focusable(false)
+            .tooltip_text("一键移动悬浮球/贴边胶囊到此位置")
+            .build();
+        snap_row.append(&btn);
+        (preset, btn)
+    });
+    let ctrl_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
         .build();
     let overflow_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(4)
         .hexpand(true)
+        .build();
+    let side_swap_btn = gtk::Button::builder()
+        .label("⇄换侧")
+        .css_classes(["tablet-ux-footer-btn"])
+        .focusable(false)
+        .tooltip_text("在左右侧之间一键对调")
         .build();
     let morph_btn = gtk::Button::builder()
         .label("悬浮球")
@@ -1999,9 +2292,12 @@ fn build_radial_ui() -> RadialUi {
         .css_classes(["tablet-ux-footer-btn"])
         .focusable(false)
         .build();
-    footer.append(&overflow_box);
-    footer.append(&morph_btn);
-    footer.append(&close_btn);
+    ctrl_row.append(&overflow_box);
+    ctrl_row.append(&side_swap_btn);
+    ctrl_row.append(&morph_btn);
+    ctrl_row.append(&close_btn);
+    footer.append(&snap_row);
+    footer.append(&ctrl_row);
 
     RadialUi {
         fan_host,
@@ -2009,6 +2305,8 @@ fn build_radial_ui() -> RadialUi {
         sector_labels,
         hub_label,
         footer,
+        snap_btns,
+        side_swap_btn,
         overflow_box,
         morph_btn,
         close_btn,
@@ -2292,5 +2590,31 @@ mod tests {
         let clean = reconcile_disk_reload(&live, disk, false, false);
         assert!((clean.persistent.orb_x_ratio - 0.92).abs() < 1e-6);
         assert!((clean.keyboard.width_mm - 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn orb_and_pill_fling_and_magnetic_edge_snap_work_across_directions() {
+        // 1. Slow drag release near left-center snaps magnetically to Left bezel (0.04) keeping Y
+        let (side, sx, sy) = resolve_orb_release_snap(0.32, 0.48, -120.0, 10.0, 400.0);
+        assert_eq!(side, HandAnchor::Left);
+        assert!((sx - 0.04).abs() < 1e-6);
+        assert!((sy - 0.48).abs() < 1e-6);
+
+        // 2. Fast short leftward flick from right side (0.90) projects straight to Left bezel!
+        let (side_l, sx_l, sy_l) = resolve_orb_release_snap(0.86, 0.62, -72.0, -5.0, 55.0);
+        assert_eq!(side_l, HandAnchor::Left);
+        assert!((sx_l - 0.04).abs() < 1e-6);
+        assert!((sy_l - 0.62).abs() < 1e-6);
+
+        // 3. Fast diagonal up-right flick from bottom-left projects straight to RightTop (0.96, 0.16)
+        let (side_rt, sx_rt, sy_rt) = resolve_orb_release_snap(0.12, 0.80, 68.0, -64.0, 60.0);
+        assert_eq!(side_rt, HandAnchor::Right);
+        assert!((sx_rt - 0.96).abs() < 1e-6);
+        assert!((sy_rt - 0.16).abs() < 1e-6);
+
+        // 4. EdgePill fast upward flick jumps to top zone (0.16), slow drag preserves exact Y
+        assert!((resolve_pill_vertical_release(0.75, -80.0, 60.0) - 0.16).abs() < 1e-6);
+        assert!((resolve_pill_vertical_release(0.75, 80.0, 60.0) - 0.86).abs() < 1e-6);
+        assert!((resolve_pill_vertical_release(0.54, -80.0, 350.0) - 0.54).abs() < 1e-6);
     }
 }

@@ -136,6 +136,79 @@ const WING_HEIGHT_STACK: i32 = 112;
 const TUNER_WIDTH: i32 = 296;
 const TUNER_HEIGHT: i32 = 316;
 
+/// Quick one-tap snap positions for the floating keyboard pod (`(x_ratio, y_ratio, Option<HandAnchor>)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickSnapPreset {
+    LeftTop,
+    LeftBottom,
+    CenterBottom,
+    RightBottom,
+    RightTop,
+}
+
+impl QuickSnapPreset {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::LeftTop,
+        Self::LeftBottom,
+        Self::CenterBottom,
+        Self::RightBottom,
+        Self::RightTop,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::LeftTop => "↖左上",
+            Self::LeftBottom => "↙左下",
+            Self::CenterBottom => "⬇下中",
+            Self::RightBottom => "↘右下",
+            Self::RightTop => "↗右上",
+        }
+    }
+
+    pub(crate) const fn target(self) -> (f64, f64, Option<HandAnchor>) {
+        match self {
+            Self::LeftTop => (0.02, 0.14, Some(HandAnchor::Left)),
+            Self::LeftBottom => (0.02, 0.92, Some(HandAnchor::Left)),
+            Self::CenterBottom => (0.50, 0.92, None),
+            Self::RightBottom => (0.98, 0.92, Some(HandAnchor::Right)),
+            Self::RightTop => (0.98, 0.14, Some(HandAnchor::Right)),
+        }
+    }
+
+    pub(crate) fn matches(self, xr: f64, yr: f64) -> bool {
+        let (tx, ty, _) = self.target();
+        (xr - tx).abs() <= 0.12 && (yr - ty).abs() <= 0.16
+    }
+}
+
+/// Choose the floating keyboard quick-snap target that goes to the active grip side
+/// (or avoids an overlapping cursor/touch area when grip is दोनों/unknown).
+pub(crate) fn resolve_smart_grip_snap(
+    grip: GripSide,
+    current_hand: HandAnchor,
+    current_yr: f64,
+    cursor: Option<(i32, i32, i32, i32)>,
+    screen_h: i32,
+) -> QuickSnapPreset {
+    let hand = match grip {
+        GripSide::Left => HandAnchor::Left,
+        GripSide::Right => HandAnchor::Right,
+        GripSide::Both | GripSide::Unknown => current_hand.toggled(),
+    };
+    let prefer_top = if let Some((_, cy, _, ch)) = cursor {
+        let mid_y = cy + ch.max(16) / 2;
+        mid_y > (screen_h.max(320) * 3) / 5
+    } else {
+        current_yr < 0.42
+    };
+    match (hand, prefer_top) {
+        (HandAnchor::Left, false) => QuickSnapPreset::LeftBottom,
+        (HandAnchor::Left, true) => QuickSnapPreset::LeftTop,
+        (HandAnchor::Right, false) => QuickSnapPreset::RightBottom,
+        (HandAnchor::Right, true) => QuickSnapPreset::RightTop,
+    }
+}
+
 /// Logical pixel rectangle on the stationary full-screen Layer::Overlay surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rect {
@@ -603,6 +676,10 @@ struct TunerUi {
     container: gtk::Box,
     reset_btn: gtk::Button,
     proto_btns: [(PrototypePreset, gtk::Button); 4],
+    snap_btns: [(QuickSnapPreset, gtk::Button); 5],
+    smart_snap_btn: gtk::Button,
+    grip_auto_btn: gtk::Button,
+    dodge_auto_btn: gtk::Button,
     dir_btns: [(WingDirection, gtk::Button); 6],
     width_scale: gtk::Scale,
     width_val: gtk::Label,
@@ -1151,6 +1228,48 @@ impl Osk {
             });
         }
 
+        // Quick 5-zone snap buttons + smart grip snap in live tuner
+        for (preset, btn) in &self.0.tuner_ui.snap_btns {
+            let preset = *preset;
+            let weak = Rc::downgrade(&self.0);
+            btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Osk(inner).snap_to_preset(preset);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.smart_snap_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                Osk(inner).snap_to_detected_grip();
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.grip_auto_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                let osk = Osk(inner);
+                {
+                    let mut cfg = osk.0.tablet_cfg.borrow_mut();
+                    cfg.keyboard.grip_auto_side = !cfg.keyboard.grip_auto_side;
+                    cfg.save_keyboard_section();
+                }
+                osk.sync_tuner_controls();
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.dodge_auto_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                let osk = Osk(inner);
+                {
+                    let mut cfg = osk.0.tablet_cfg.borrow_mut();
+                    cfg.keyboard.cursor_auto_dodge = !cfg.keyboard.cursor_auto_dodge;
+                    cfg.save_keyboard_section();
+                }
+                osk.sync_tuner_controls();
+                osk.apply_presentation();
+            }
+        });
+
         // Wing direction buttons in live tuner (ZERO shift on main keyboard!)
         for (dir, btn) in &self.0.tuner_ui.dir_btns {
             let dir = *dir;
@@ -1307,6 +1426,36 @@ impl Osk {
                 btn.remove_css_class("active");
             }
         }
+        let (ax, ay) = if self.is_landscape() {
+            (kb.landscape_anchor_x, kb.landscape_anchor_y)
+        } else {
+            (kb.portrait_anchor_x, kb.portrait_anchor_y)
+        };
+        let is_floating = matches!(kb.prototype, PrototypePreset::ProtoB | PrototypePreset::ProtoA);
+        for (snap, btn) in &inner.tuner_ui.snap_btns {
+            if is_floating && snap.matches(ax, ay) {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        }
+        let grip_tag = match inner.last_grip.get() {
+            GripSide::Left => "🤚左握",
+            GripSide::Right => "🤚右握",
+            GripSide::Both => "🙌双握",
+            GripSide::Unknown => "🤚归位",
+        };
+        inner.tuner_ui.smart_snap_btn.set_label(grip_tag);
+        if kb.grip_auto_side {
+            inner.tuner_ui.grip_auto_btn.add_css_class("active");
+        } else {
+            inner.tuner_ui.grip_auto_btn.remove_css_class("active");
+        }
+        if kb.cursor_auto_dodge {
+            inner.tuner_ui.dodge_auto_btn.add_css_class("active");
+        } else {
+            inner.tuner_ui.dodge_auto_btn.remove_css_class("active");
+        }
         for (dir, btn) in &inner.tuner_ui.dir_btns {
             if *dir == kb.wing_direction {
                 btn.add_css_class("active");
@@ -1446,7 +1595,59 @@ impl Osk {
             cfg.save_keyboard_section();
         }
         self.sync_keyboard_from_config();
+        self.sync_tuner_controls();
         self.apply_presentation();
+    }
+
+    pub(crate) fn snap_to_preset(&self, preset: QuickSnapPreset) {
+        let is_landscape = self.is_landscape();
+        {
+            let mut cfg = self.0.tablet_cfg.borrow_mut();
+            if matches!(
+                cfg.keyboard.prototype,
+                PrototypePreset::Docked | PrototypePreset::ProtoC
+            ) {
+                cfg.keyboard.prototype = PrototypePreset::ProtoB;
+            }
+            let (xr, yr, hand_opt) = preset.target();
+            if let Some(hand) = hand_opt {
+                cfg.keyboard.hand = hand;
+            }
+            if is_landscape {
+                cfg.keyboard.landscape_anchor_x = xr;
+                cfg.keyboard.landscape_anchor_y = yr;
+            } else {
+                cfg.keyboard.portrait_anchor_x = xr;
+                cfg.keyboard.portrait_anchor_y = yr;
+            }
+            cfg.save_keyboard_section();
+        }
+        self.sync_keyboard_from_config();
+        self.sync_tuner_controls();
+        self.apply_presentation();
+    }
+
+    pub(crate) fn snap_to_detected_grip(&self) {
+        let metrics = MonitorMetrics::from_window(&self.0.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        let is_landscape = metrics.logical_w >= metrics.logical_h;
+        let (hand, yr) = {
+            let cfg = self.0.tablet_cfg.borrow();
+            let yr = if is_landscape {
+                cfg.keyboard.landscape_anchor_y
+            } else {
+                cfg.keyboard.portrait_anchor_y
+            };
+            (cfg.keyboard.hand, yr)
+        };
+        let preset = resolve_smart_grip_snap(
+            self.0.last_grip.get(),
+            hand,
+            yr,
+            self.0.cursor_rect.get(),
+            metrics.logical_h,
+        );
+        self.snap_to_preset(preset);
     }
 
     fn effective_mode(&self) -> OskMode {
@@ -2017,7 +2218,10 @@ impl Osk {
                     }
                 },
                 TextInputEvent::GripHint(side) => {
-                    self.0.last_grip.set(side);
+                    let prev_grip = self.0.last_grip.replace(side);
+                    if prev_grip != side && self.0.tuner_open.get() {
+                        self.sync_tuner_controls();
+                    }
                     if self.0.tablet_cfg.borrow().keyboard.grip_auto_side
                         && !self.0.keyboard.is_revealed()
                     {
@@ -2320,7 +2524,7 @@ fn build_wing_ui() -> WingUi {
 fn build_tuner_ui() -> TunerUi {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(4)
         .css_classes(["osk-tuner-panel"])
         .visible(false)
         .build();
@@ -2365,6 +2569,53 @@ fn build_tuner_ui() -> TunerUi {
     });
     container.append(&proto_row);
 
+    // Quick 5-zone snap row + one-tap detected-grip snap
+    let snap_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(3)
+        .homogeneous(true)
+        .build();
+    let snap_btns = QuickSnapPreset::ALL.map(|preset| {
+        let btn = gtk::Button::builder()
+            .label(preset.label())
+            .css_classes(["osk-tuner-seg"])
+            .focusable(false)
+            .tooltip_text("一键就位悬浮键盘")
+            .build();
+        snap_row.append(&btn);
+        (preset, btn)
+    });
+    let smart_snap_btn = gtk::Button::builder()
+        .label("🤚归位")
+        .css_classes(["osk-tuner-seg"])
+        .focusable(false)
+        .tooltip_text("按当前握持手侧与光标位置智能一键归位")
+        .build();
+    snap_row.append(&smart_snap_btn);
+    container.append(&snap_row);
+
+    // Opt-in automatic movement toggles (OFF by default so keyboard never jumps uninvited)
+    let auto_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .homogeneous(true)
+        .build();
+    let grip_auto_btn = gtk::Button::builder()
+        .label("自动跟手")
+        .css_classes(["osk-tuner-seg"])
+        .focusable(false)
+        .tooltip_text("开启后在唤起键盘前根据触摸侧自动切换左右手（默认关闭，位置锁定）")
+        .build();
+    let dodge_auto_btn = gtk::Button::builder()
+        .label("自动避让光标")
+        .css_classes(["osk-tuner-seg"])
+        .focusable(false)
+        .tooltip_text("开启后当输入光标被遮挡时自动上下避让（默认关闭，位置锁定）")
+        .build();
+    auto_row.append(&grip_auto_btn);
+    auto_row.append(&dodge_auto_btn);
+    container.append(&auto_row);
+
     let dir_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(3)
@@ -2388,6 +2639,18 @@ fn build_tuner_ui() -> TunerUi {
         (d, btn)
     });
     container.append(&dir_row);
+
+    let sliders_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(5)
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&sliders_box)
+        .build();
+    container.append(&scroller);
 
     let mk_slider = |name: &str, min: f64, max: f64, step: f64| {
         let row = gtk::Box::builder()
@@ -2413,7 +2676,7 @@ fn build_tuner_ui() -> TunerUi {
         row.append(&lbl);
         row.append(&scale);
         row.append(&val);
-        container.append(&row);
+        sliders_box.append(&row);
         (scale, val)
     };
 
@@ -2437,6 +2700,10 @@ fn build_tuner_ui() -> TunerUi {
         container,
         reset_btn,
         proto_btns,
+        snap_btns,
+        smart_snap_btn,
+        grip_auto_btn,
+        dodge_auto_btn,
         dir_btns,
         width_scale,
         width_val,
@@ -2740,6 +3007,49 @@ mod tests {
         assert_eq!(rects.len(), 4);
         assert_eq!(rects[2], (880, 590, 184, 300));
         assert_eq!(rects[3], (1072, 260, 296, 316));
+    }
+
+    #[test]
+    fn quick_snap_presets_and_smart_grip_snap_cover_corners_and_avoid_low_cursor() {
+        assert_eq!(
+            QuickSnapPreset::LeftBottom.target(),
+            (0.02, 0.92, Some(HandAnchor::Left))
+        );
+        assert_eq!(
+            QuickSnapPreset::RightTop.target(),
+            (0.98, 0.14, Some(HandAnchor::Right))
+        );
+        assert_eq!(QuickSnapPreset::CenterBottom.target(), (0.50, 0.92, None));
+        assert!(QuickSnapPreset::RightBottom.matches(0.96, 0.90));
+        assert!(!QuickSnapPreset::RightBottom.matches(0.04, 0.90));
+
+        // Left grip with upper-half cursor -> LeftBottom
+        assert_eq!(
+            resolve_smart_grip_snap(
+                GripSide::Left,
+                HandAnchor::Right,
+                0.92,
+                Some((200, 200, 2, 24)),
+                1227,
+            ),
+            QuickSnapPreset::LeftBottom
+        );
+        // Right grip with bottom-area cursor -> RightTop (avoids covering bottom editor line)
+        assert_eq!(
+            resolve_smart_grip_snap(
+                GripSide::Right,
+                HandAnchor::Right,
+                0.92,
+                Some((900, 1050, 2, 24)),
+                1227,
+            ),
+            QuickSnapPreset::RightTop
+        );
+        // Unknown grip toggles opposite hand while preserving top/bottom preference
+        assert_eq!(
+            resolve_smart_grip_snap(GripSide::Unknown, HandAnchor::Left, 0.20, None, 1227),
+            QuickSnapPreset::RightTop
+        );
     }
 
     #[test]

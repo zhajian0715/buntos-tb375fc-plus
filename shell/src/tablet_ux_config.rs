@@ -385,9 +385,9 @@ pub struct KeyboardUxConfig {
     pub joystick_max_hz: f64,
     #[serde(default = "default_opacity")]
     pub opacity: f64,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub cursor_auto_dodge: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub grip_auto_side: bool,
     #[serde(default = "default_true")]
     pub stylus_suppress_osk: bool,
@@ -414,8 +414,8 @@ impl Default for KeyboardUxConfig {
             palm_guard_mm: DEFAULT_PALM_GUARD_MM,
             joystick_max_hz: DEFAULT_JOYSTICK_HZ,
             opacity: DEFAULT_OPACITY,
-            cursor_auto_dodge: true,
-            grip_auto_side: true,
+            cursor_auto_dodge: false,
+            grip_auto_side: false,
             stylus_suppress_osk: true,
             landscape_anchor_x: default_anchor_x(),
             landscape_anchor_y: default_anchor_y(),
@@ -804,6 +804,9 @@ fn default_opacity() -> f64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_false() -> bool {
+    false
 }
 fn default_anchor_x() -> f64 {
     0.96
