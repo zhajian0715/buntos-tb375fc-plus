@@ -65,6 +65,12 @@ UPower 1.91.5는 PPS 충전기를 쓰는 동안 USB 포트의 `online` 값 2를 
 
 레시피에 넣지 않은 것: 터치 펌웨어, Wi-Fi 보정 파일, 스피커 앰프의 튜닝 파일(`/usr/lib/firmware/lenovo/tb375fc/`). 제조사와 기기의 파일이라 저장소에 넣지 않는다. 이미지를 구운 뒤 따로 넣는다.
 
+The TB375FC image keeps Debian MediaTek firmware, the Mali firmware in `firmware-misc-nonfree`,
+and Realtek, Broadcom, Marvell, TI and BlueZ firmware for external accessories. The board profile
+omits the Intel Wi-Fi, Atheros, AMD and Intel graphics, Intel miscellaneous and sound, Intel SOF,
+and Cirrus firmware packages from the common image. A USB Atheros adapter that requires firmware
+needs `firmware-atheros` installed separately.
+
 ## 만들기
 
 빌드 VM(`buntos-dev`)에서 한다. 커널 빌드 도구(`kernel/tb375fc/README.md`)에 더해 다음이 필요하다.
