@@ -268,6 +268,7 @@ pub(crate) fn compute_handle_rect(
 }
 
 /// Compute the radial workflow fan bounding rect anchored near `(anchor_side, anchor_y_px)`.
+#[cfg(test)]
 pub(crate) fn compute_radial_rect(
     screen: (i32, i32),
     anchor_side: HandAnchor,

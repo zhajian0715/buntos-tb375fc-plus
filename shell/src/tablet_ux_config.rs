@@ -463,6 +463,7 @@ impl KeyboardUxConfig {
     }
 
     /// Physical pod width in logical pixels on reference TB375FC 2.0x calibration.
+    #[cfg(test)]
     pub fn pod_width_px(&self, screen_w: i32) -> i32 {
         self.pod_width_px_for(MonitorMetrics {
             logical_w: screen_w.max(320),
@@ -482,6 +483,7 @@ impl KeyboardUxConfig {
     }
 
     /// Prototype B palm-guard column width in logical pixels on reference TB375FC 2.0x calibration.
+    #[cfg(test)]
     pub fn palm_guard_px(&self) -> i32 {
         self.palm_guard_px_for(MonitorMetrics::tb375fc_2x())
     }
