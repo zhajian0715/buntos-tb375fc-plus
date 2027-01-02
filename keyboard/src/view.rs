@@ -29,8 +29,11 @@ use crate::{
     board::{Board, Output},
     candidates::{CandidateView, Candidates},
     fcitx::{candidate_language, console_keys_of, script_of},
-    joystick::NavPuck,
-    layout::{self, Action, COLUMNS, Commands, Face, Icon, Key, Script, Slot, Special, Strip},
+    joystick::{JoystickMode, NavPuck},
+    layout::{
+        self, Action, COLUMNS, COMPACT_COLUMNS, Commands, Face, Icon, Key, Script, Slot, Special,
+        Strip,
+    },
 };
 
 const TRANSLATIONS: &Sources = &[
@@ -71,7 +74,7 @@ const MAX_ROW: i32 = 80;
 const MIN_SCALED_ROW: i32 = 36;
 const MAX_SCALED_ROW: i32 = 108;
 /// 단축 줄의 높이. 줄 전체가 단추의 누를 자리다. HIG의 누를 영역 44px보다 조금 크다
-pub(crate) const BAR_HEIGHT: i32 = 48;
+pub const BAR_HEIGHT: i32 = 48;
 /// 셸 창 전용 상단 도구 막대 높이 (크기/모드/드래그/숨기기)
 pub const TOOLBAR_HEIGHT: i32 = 36;
 /// 셸 창 전용 하단 触屏摇杆控制条高度
@@ -203,6 +206,13 @@ fn preview_room_with_extra(row: i32, extra_top: i32) -> i32 {
     (bubble as i32 - PANEL_PADDING - BAR_HEIGHT - extra_top - KEY_MARGIN).max(0)
 }
 
+/// 悬浮单手舱(Floating) 的顶部透明区高度：至少容纳 48px 按需候选条，保证候选出现/消失时主键盘 0 px 位移
+fn preview_room_floating(row: i32, extra_top: i32) -> i32 {
+    let key = (row - 2 * KEY_MARGIN) as f32;
+    let bubble = (key * PREVIEW_HEIGHT).ceil() + PREVIEW_GAP;
+    (bubble as i32 - PANEL_PADDING - extra_top - KEY_MARGIN).max(BAR_HEIGHT)
+}
+
 /// 키보드를 어디에 두는지
 pub enum Room {
     /// 키보드만 있는 창(셸의 bunt-osk): 판 위에 미리 보기 풍선이 뜰 투명한 띠를 둔다. 띠는 셸이 창의 입력 영역에서 뺀다.
@@ -244,15 +254,18 @@ struct Toolbar {
     tuner_btn: gtk::Button,
     size_btn: gtk::Button,
     mode_btn: gtk::Button,
+    hanja_btn: gtk::Button,
+    puck_mode_btn: gtk::Button,
     hand_btn: gtk::Button,
     drag_handle: gtk::Box,
     drag_pill: gtk::Box,
     quick_paste_btn: gtk::Button,
     quick_paste_text: gtk::Label,
     hide_btn: gtk::Button,
+    resize_grip: gtk::Label,
 }
 
-/// Prototype B 外侧护掌缓冲区（Esc / Tab / 123 / Shift，仅在 셸 窗口模式显示，锁屏严格隔离）
+/// Prototype B 外侧护掌缓冲区（Esc / Tab / Ctrl / ⌫，仅在 셸 窗口模式显示，锁屏严格隔离）
 struct PalmGuard {
     left_col: gtk::Box,
     right_col: gtk::Box,
@@ -288,8 +301,12 @@ struct Inner {
     nav_strip: Option<NavStrip>,
     resize_grip: Option<gtk::Label>,
     grid: gtk::Grid,
-    /// 단축 줄 (Window). 칸은 키 격자와 같은 46칸(분체 모드에서는 64칸)이다
+    /// 단축 줄 (Window). 칸은 키 격자와 같은 46칸(분체 64칸, 悬浮紧凑 40칸)이다
     bar: Option<gtk::Grid>,
+    /// 悬浮单手舱按需候选外罩（挂于 `host` 覆盖层，贴齐 `room` 底沿，候选显隐 0 px 位移）
+    floating_bar_box: Option<gtk::Box>,
+    /// 悬浮单手舱 Row-4 集成摇杆的格子范围 `(row, start_col, width)`，供 `slot_at` 排除非键区
+    nav_puck_span: Cell<Option<(usize, u8, u8)>>,
     /// 단축 줄에 내놓는 명령
     commands: Cell<Commands>,
     /// 입력기의 후보 (Window)
@@ -310,6 +327,8 @@ struct Inner {
     /// 이것이 없으면 겉으로 같다
     space_label: RefCell<Option<String>>,
     shell_controls: Cell<bool>,
+    target_width: Cell<i32>,
+    quick_paste_ready: Cell<bool>,
     mode: Cell<OskMode>,
     scale: Cell<f64>,
     screen_height: Cell<i32>,
@@ -399,6 +418,24 @@ impl Keyboard {
                 &tr.get("keyboard-mode-docked"),
             )]);
 
+            let hanja_btn = gtk::Button::builder()
+                .label("漢")
+                .css_classes(["osk-tool-btn"])
+                .focusable(false)
+                .visible(false)
+                .tooltip_text("한자")
+                .build();
+            hanja_btn.update_property(&[gtk::accessible::Property::Label("한자")]);
+
+            let puck_mode_btn = gtk::Button::builder()
+                .label("✥")
+                .css_classes(["osk-tool-btn", "osk-nav-mode-btn"])
+                .focusable(false)
+                .visible(false)
+                .tooltip_text("切换摇杆模式：光标 / 滚动")
+                .build();
+            puck_mode_btn.update_property(&[gtk::accessible::Property::Label("摇杆模式切换")]);
+
             let hand_btn = gtk::Button::builder()
                 .label("⇄")
                 .css_classes(["osk-tool-btn"])
@@ -453,6 +490,17 @@ impl Keyboard {
                 .build();
             hide_btn.update_property(&[gtk::accessible::Property::Label(&tr.get("keyboard-hide"))]);
 
+            let resize_grip = gtk::Label::builder()
+                .label("⤡")
+                .css_classes(["osk-tool-btn", "osk-resize-grip"])
+                .focusable(false)
+                .visible(false)
+                .tooltip_text(tr.get("keyboard-resize"))
+                .build();
+            resize_grip.update_property(&[gtk::accessible::Property::Label(
+                &tr.get("keyboard-resize"),
+            )]);
+
             let container = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(4)
@@ -467,8 +515,11 @@ impl Keyboard {
             container.append(&size_btn);
             container.append(&drag_handle);
             container.append(&quick_paste_btn);
+            container.append(&hanja_btn);
+            container.append(&puck_mode_btn);
             container.append(&hand_btn);
             container.append(&hide_btn);
+            container.append(&resize_grip);
             panel.append(&container);
 
             Toolbar {
@@ -477,12 +528,15 @@ impl Keyboard {
                 tuner_btn,
                 size_btn,
                 mode_btn,
+                hanja_btn,
+                puck_mode_btn,
                 hand_btn,
                 drag_handle,
                 drag_pill,
                 quick_paste_btn,
                 quick_paste_text,
                 hide_btn,
+                resize_grip,
             }
         });
         // 잠금·로그인 화면에는 단축 줄을 두지 않는다(모듈 설명)
@@ -508,7 +562,7 @@ impl Keyboard {
                     .css_classes(["osk-palm-guard"])
                     .visible(false)
                     .build();
-                let labels = ["Esc", "Tab", "123", "⇧"];
+                let labels = ["Esc", "Tab", "Ctrl", "⌫"];
                 let buttons: [gtk::Button; 4] = std::array::from_fn(|i| {
                     let btn = gtk::Button::builder()
                         .label(labels[i])
@@ -589,32 +643,14 @@ impl Keyboard {
             }
         });
 
-        let (revealer_child, resize_grip): (gtk::Widget, Option<gtk::Label>) = if is_window {
-            let grip = gtk::Label::builder()
-                .label("◢")
-                .css_classes(["osk-resize-grip"])
-                .halign(gtk::Align::End)
-                .valign(gtk::Align::End)
-                .focusable(false)
-                .visible(false)
-                .tooltip_text(tr.get("keyboard-resize"))
-                .build();
-            grip.update_property(&[gtk::accessible::Property::Label(
-                &tr.get("keyboard-resize"),
-            )]);
-            let panel_overlay = gtk::Overlay::builder().child(&panel).build();
-            panel_overlay.add_overlay(&grip);
-            (panel_overlay.upcast(), Some(grip))
-        } else {
-            (panel.clone().upcast(), None)
-        };
+        let resize_grip: Option<gtk::Label> = toolbar.as_ref().map(|t| t.resize_grip.clone());
 
         let revealer = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideUp)
             .transition_duration(SLIDE)
             .reveal_child(false)
             .valign(gtk::Align::End)
-            .child(&revealer_child)
+            .child(&panel)
             .build();
         let preview = gtk::Label::builder()
             .css_classes(["osk-preview"])
@@ -624,7 +660,7 @@ impl Keyboard {
             .visible(false)
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
-        let (root, room, host) = match room {
+        let (root, room, host, floating_bar_box) = match room {
             Room::Window => {
                 // 창은 크기가 그대로이고(띠와 판), 판은 창의 아래 끝에서 미끄러져 나온다
                 revealer.set_vexpand(true);
@@ -633,12 +669,26 @@ impl Keyboard {
                 column.append(&room);
                 column.append(&revealer);
                 let host = gtk::Overlay::builder().child(&column).build();
+                let floating_bar = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .css_classes(["osk-floating-candidates"])
+                    .halign(gtk::Align::Fill)
+                    .valign(gtk::Align::Start)
+                    .visible(false)
+                    .build();
+                floating_bar.set_size_request(-1, BAR_HEIGHT);
+                host.add_overlay(&floating_bar);
                 host.add_overlay(&preview);
-                (host.clone().upcast::<gtk::Widget>(), Some(room), host)
+                (
+                    host.clone().upcast::<gtk::Widget>(),
+                    Some(room),
+                    host,
+                    Some(floating_bar),
+                )
             }
             Room::Embedded(host) => {
                 host.add_overlay(&preview);
-                (revealer.clone().upcast::<gtk::Widget>(), None, host)
+                (revealer.clone().upcast::<gtk::Widget>(), None, host, None)
             }
         };
         root.update_property(&[gtk::accessible::Property::Label(&tr.get("keyboard-title"))]);
@@ -656,6 +706,8 @@ impl Keyboard {
             resize_grip,
             grid,
             bar,
+            floating_bar_box,
+            nav_puck_span: Cell::new(None),
             commands: Cell::default(),
             candidates,
             preedit_active: Cell::new(false),
@@ -668,6 +720,8 @@ impl Keyboard {
             console: Cell::new(true),
             space_label: RefCell::default(),
             shell_controls: Cell::new(false),
+            target_width: Cell::new(0),
+            quick_paste_ready: Cell::new(false),
             mode: Cell::new(OskMode::Docked),
             scale: Cell::new(SCALE_MEDIUM),
             screen_height: Cell::new(0),
@@ -748,10 +802,13 @@ impl Keyboard {
         let clamped = px.clamp(0, 160);
         if self.0.palm_guard_px.replace(clamped) != clamped {
             self.0.sync_palm_guard();
+            if self.0.mode.get() == OskMode::Floating && self.0.target_width.get() > 0 {
+                self.0.rebuild();
+            }
         }
     }
 
-    /// 设置单手贴边侧（控制护掌列与下沿摇杆的左右镜像）。Embedded 忽略
+    /// 设置单手贴边侧（控制护掌列与下沿/Row-4 摇杆的左右镜像）。Embedded 忽略
     pub fn set_hand_side(&self, hand: HandSide) {
         if self.0.room.is_none() {
             return;
@@ -759,6 +816,9 @@ impl Keyboard {
         if self.0.hand.replace(hand) != hand {
             self.0.sync_palm_guard();
             self.0.sync_hand_layout();
+            if self.0.mode.get() == OskMode::Floating {
+                self.0.rebuild();
+            }
         }
     }
 
@@ -962,6 +1022,13 @@ impl Keyboard {
             } else {
                 0
             };
+            if self.0.mode.get() == OskMode::Floating {
+                // 悬浮单手舱：顶部 room 至少 48px 承载按需候选条；底部无常驻 nav_strip（节省 96px）
+                return (
+                    preview_room_floating(row, extra_top),
+                    panel_height(row) + extra_top,
+                );
+            }
             let extra_bottom = if self.0.shell_controls.get() {
                 NAV_STRIP_HEIGHT
             } else {
@@ -980,6 +1047,7 @@ impl Keyboard {
     pub fn set_script(&self, script: Script) {
         if self.0.board.borrow_mut().set_script(script) {
             self.0.rebuild();
+            self.0.sync_hanja_btn();
         }
     }
 
@@ -1017,18 +1085,31 @@ impl Keyboard {
             return;
         };
         if !self.0.shell_controls.get() {
+            self.0.quick_paste_ready.set(false);
             toolbar.quick_paste_text.set_label("");
             toolbar.quick_paste_btn.set_visible(false);
             return;
         }
         match preview.filter(|text| !text.is_empty()) {
             Some(text) => {
+                self.0.quick_paste_ready.set(true);
                 toolbar.quick_paste_text.set_label(text);
-                toolbar.quick_paste_btn.set_visible(true);
             }
             None => {
+                self.0.quick_paste_ready.set(false);
                 toolbar.quick_paste_text.set_label("");
-                toolbar.quick_paste_btn.set_visible(false);
+            }
+        }
+        self.0.sync_floating_toolbar_budget();
+    }
+
+    /// 通知键盘当前宿主分配的目标逻辑宽度（用于悬浮工具栏窄宽响应式裁剪，确保收起/缩放手柄永不溢出）
+    pub fn set_target_width(&self, width: i32) {
+        let clean = width.max(0);
+        if self.0.target_width.replace(clean) != clean {
+            self.0.sync_floating_toolbar_budget();
+            if self.0.mode.get() == OskMode::Floating {
+                self.0.rebuild();
             }
         }
     }
@@ -1088,6 +1169,7 @@ impl Keyboard {
             .set_language(candidate_language(input_method));
         if changed {
             self.0.rebuild();
+            self.0.sync_hanja_btn();
         }
     }
 
@@ -1114,6 +1196,7 @@ impl Keyboard {
         if let Some(nav) = &self.0.nav_strip {
             nav.puck.set_scroll_supported(supported);
         }
+        self.0.sync_puck_mode_btn();
     }
 
     /// 배경화면 위(잠금·로그인 화면)에서는 어두운 모양을 쓴다. 셸의 창은 창의 dark 클래스를 따른다
@@ -1187,13 +1270,16 @@ impl Keyboard {
         self.0.revealer.reveals_child()
     }
 
-    /// 후보 펼침 판(글자판 위 오버레이)이 패널 안에서 시작하는 y 오프셋 (상단 도구 막대 + 단축 줄 높이)
+    /// 후보 펼침 판(글자판 위 오버레이)이 패널 안에서 시작하는 y 오프셋
     pub fn candidate_sheet_top(&self) -> i32 {
         let toolbar_h = self
             .0
             .toolbar
             .as_ref()
             .map_or(0, |t| t.container.height().max(0));
+        if self.0.mode.get() == OskMode::Floating {
+            return toolbar_h;
+        }
         let bar_h = self.0.bar.as_ref().map_or(0, |b| b.height().max(0));
         toolbar_h + bar_h
     }
@@ -1216,20 +1302,14 @@ impl Keyboard {
                 let actions = [
                     Action::Key(Special::Escape),
                     Action::Key(Special::Tab),
-                    Action::Turn(layout::Page::Numbers),
-                    Action::Shift,
+                    Action::Ctrl,
+                    Action::Delete,
                 ];
                 for (btn, action) in buttons.iter().zip(actions) {
                     let weak = Rc::downgrade(&self.0);
                     btn.connect_clicked(move |_| {
                         if let Some(inner) = weak.upgrade() {
-                            if action == Action::Turn(layout::Page::Numbers)
-                                && inner.board.borrow().page() != layout::Page::Letters
-                            {
-                                inner.apply(Action::Turn(layout::Page::Letters));
-                            } else {
-                                inner.apply(action);
-                            }
+                            inner.apply(action);
                         }
                     });
                 }
@@ -1269,8 +1349,28 @@ impl Keyboard {
                     }
                 }
             });
+            let weak = Rc::downgrade(&self.0);
+            nav.puck.connect_mode_changed(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.sync_puck_mode_btn();
+                }
+            });
         }
         if let Some(toolbar) = &self.0.toolbar {
+            let weak = Rc::downgrade(&self.0);
+            toolbar.hanja_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.sink.send(Output::Key(layout::Special::Hanja));
+                }
+            });
+            let weak = Rc::downgrade(&self.0);
+            toolbar.puck_mode_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade()
+                    && let Some(nav) = &inner.nav_strip
+                {
+                    nav.puck.toggle_mode();
+                }
+            });
             let weak = Rc::downgrade(&self.0);
             toolbar.wing_btn.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
@@ -1524,13 +1624,38 @@ impl Inner {
         };
         let point = grid_point(&self.grid, event);
         let bar_point = self.bar.as_ref().and_then(|bar| grid_point(bar, event));
-        match phase {
+        let handled = match phase {
             Phase::Begin => self.begin_with_bar(sequence, point, bar_point),
-            Phase::Move => self.moved_with_bar(&sequence, point, bar_point),
-            Phase::End => self.end_with_bar(&sequence, point, bar_point),
-            Phase::Cancel => self.cancel(&sequence),
+            Phase::Move => {
+                if !self.touches.borrow().iter().any(|t| t.sequence == sequence) {
+                    false
+                } else {
+                    self.moved_with_bar(&sequence, point, bar_point);
+                    true
+                }
+            }
+            Phase::End => {
+                if !self.touches.borrow().iter().any(|t| t.sequence == sequence) {
+                    false
+                } else {
+                    self.end_with_bar(&sequence, point, bar_point);
+                    true
+                }
+            }
+            Phase::Cancel => {
+                if !self.touches.borrow().iter().any(|t| t.sequence == sequence) {
+                    false
+                } else {
+                    self.cancel(&sequence);
+                    true
+                }
+            }
+        };
+        if handled {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
         }
-        glib::Propagation::Stop
     }
 
     #[cfg(test)]
@@ -1547,7 +1672,7 @@ impl Inner {
         sequence: Option<gdk::EventSequence>,
         point: Option<graphene::Point>,
         bar_point: Option<graphene::Point>,
-    ) {
+    ) -> bool {
         // 같은 손가락의 앞 누르기가 남았으면(끝을 놓쳤다) 버린다
         self.cancel(&sequence);
         // 단축 줄이 있으면 단축 줄 자체 좌표로 먼저 판정해 护掌 열로 인한 X 오프셋을 피한다
@@ -1562,10 +1687,10 @@ impl Inner {
             self.slot_at(point)
         };
         let Some(at) = at else {
-            return;
+            return false;
         };
         let Some(key) = self.key_at(at) else {
-            return;
+            return false;
         };
         let repeat = match key.action {
             Action::Delete => {
@@ -1597,6 +1722,7 @@ impl Inner {
             self.apply(Action::Shift);
         }
         self.show_pressed();
+        true
     }
 
     #[cfg(test)]
@@ -1968,11 +2094,103 @@ impl Inner {
     }
 
     fn active_columns(&self) -> u8 {
-        if self.mode.get() == OskMode::Split {
-            layout::SPLIT_COLUMNS
-        } else {
-            COLUMNS
+        match self.mode.get() {
+            OskMode::Split => layout::SPLIT_COLUMNS,
+            OskMode::Floating => COMPACT_COLUMNS,
+            OskMode::Docked => COLUMNS,
         }
+    }
+
+    fn sync_hanja_btn(&self) {
+        self.sync_floating_toolbar_budget();
+    }
+
+    fn sync_floating_toolbar_budget(&self) {
+        let Some(toolbar) = &self.toolbar else {
+            return;
+        };
+        if !self.shell_controls.get() {
+            toolbar.hanja_btn.set_visible(false);
+            toolbar.quick_paste_btn.set_visible(false);
+            return;
+        }
+        let floating = self.mode.get() == OskMode::Floating;
+        let want_hanja = floating && self.board.borrow().script() == Script::Hangul;
+        let want_quick_paste = self.quick_paste_ready.get();
+        if !floating {
+            toolbar.hanja_btn.set_visible(false);
+            toolbar.size_btn.set_visible(true);
+            toolbar.quick_paste_btn.set_visible(want_quick_paste);
+            return;
+        }
+        let has_puck_mode = self
+            .nav_strip
+            .as_ref()
+            .is_some_and(|nav| nav.puck.scroll_supported());
+        let (show_hanja, show_size, show_quick_paste) = floating_toolbar_visibility(
+            self.target_width.get(),
+            has_puck_mode,
+            want_hanja,
+            want_quick_paste,
+        );
+        toolbar.hanja_btn.set_visible(show_hanja);
+        toolbar.size_btn.set_visible(show_size);
+        toolbar.quick_paste_btn.set_visible(show_quick_paste);
+    }
+
+    fn sync_puck_mode_btn(&self) {
+        let Some(toolbar) = &self.toolbar else {
+            return;
+        };
+        let Some(nav) = &self.nav_strip else {
+            toolbar.puck_mode_btn.set_visible(false);
+            return;
+        };
+        let show = self.shell_controls.get()
+            && self.mode.get() == OskMode::Floating
+            && nav.puck.scroll_supported();
+        toolbar.puck_mode_btn.set_visible(show);
+        match nav.puck.mode() {
+            JoystickMode::Cursor => {
+                toolbar.puck_mode_btn.set_label("✥");
+                toolbar.puck_mode_btn.remove_css_class("active");
+            }
+            JoystickMode::Scroll => {
+                toolbar.puck_mode_btn.set_label("🖱");
+                toolbar.puck_mode_btn.add_css_class("active");
+            }
+        }
+        self.sync_floating_toolbar_budget();
+    }
+
+    fn sync_bar_host(&self) {
+        let Some(bar) = &self.bar else {
+            return;
+        };
+        let Some(floating_box) = &self.floating_bar_box else {
+            return;
+        };
+        let floating = self.mode.get() == OskMode::Floating;
+        let target_parent: gtk::Widget = if floating {
+            floating_box.clone().upcast()
+        } else {
+            self.panel.clone().upcast()
+        };
+        if bar.parent().as_ref() != Some(&target_parent) {
+            if let Some(prev) = bar.parent()
+                && let Ok(bx) = prev.downcast::<gtk::Box>()
+            {
+                bx.remove(bar);
+            }
+            if floating {
+                floating_box.append(bar);
+            } else if let Some(toolbar) = &self.toolbar {
+                self.panel.insert_child_after(bar, Some(&toolbar.container));
+            } else {
+                self.panel.prepend(bar);
+            }
+        }
+        floating_box.set_visible(floating && !self.candidates.is_empty());
     }
 
     fn sync_mode_chrome(&self) {
@@ -2011,10 +2229,20 @@ impl Inner {
             let draggable = controls && mode == OskMode::Floating;
             toolbar.drag_handle.set_can_target(draggable);
             toolbar.drag_pill.set_visible(draggable);
+            toolbar.container.set_spacing(if mode == OskMode::Floating { 2 } else { 4 });
+            toolbar
+                .quick_paste_text
+                .set_max_width_chars(if mode == OskMode::Floating { 6 } else { 18 });
         }
         if let Some(grip) = &self.resize_grip {
             grip.set_visible(controls && mode == OskMode::Floating);
         }
+        if let Some(nav) = &self.nav_strip {
+            nav.container.set_visible(controls && mode != OskMode::Floating);
+        }
+        self.sync_bar_host();
+        self.sync_puck_mode_btn();
+        self.sync_floating_toolbar_budget();
         self.sync_palm_guard();
     }
 
@@ -2058,6 +2286,17 @@ impl Inner {
             }
         }
         let row = (point.y() / row_height).floor().clamp(0.0, 3.0) as usize;
+        // 悬浮单手舱 Row-4 集成摇杆区域排除非键点击，防止 grid 事件控制器抢夺/双击摇杆触摸
+        if let Some((puck_row, puck_col, puck_w)) = self.nav_puck_span.get()
+            && row == puck_row
+        {
+            let column = self.grid.width() as f32 / f32::from(self.active_columns());
+            let puck_start = f32::from(puck_col) * column;
+            let puck_end = f32::from(puck_col + puck_w) * column;
+            if point.x() >= puck_start && point.x() <= puck_end {
+                return None;
+            }
+        }
         let mut nearest: Option<((usize, u8), f32)> = None;
         for key in self.placed.borrow().iter().filter(|key| key.at.0 == row) {
             let bounds = self.slot_rect(key.at, key.key.width);
@@ -2134,12 +2373,19 @@ impl Inner {
             return;
         };
         let px = self.palm_guard_px.get();
-        let show = self.shell_controls.get() && px > 0 && self.mode.get() == OskMode::Floating;
+        let floating = self.mode.get() == OskMode::Floating;
+        let show = self.shell_controls.get() && px > 0 && floating;
         let hand = self.hand.get();
         palm.left_col.set_size_request(px, -1);
         palm.right_col.set_size_request(px, -1);
         palm.left_col.set_visible(show && hand == HandSide::Left);
         palm.right_col.set_visible(show && hand == HandSide::Right);
+        // If Floating mode hides the last visible Ctrl control (no NavStrip and no PalmGuard),
+        // disarm any pending one-shot Ctrl so the next letter does not unexpectedly fire a chord.
+        if floating && !show && self.board.borrow().ctrl() {
+            self.board.borrow_mut().drop_ctrl();
+            self.sync_ctrl_style();
+        }
     }
 
     fn sync_hand_layout(&self) {
@@ -2165,30 +2411,74 @@ impl Inner {
             } else {
                 0
             };
-            let extra_bottom = if self.shell_controls.get() {
-                NAV_STRIP_HEIGHT
+            let (top_room, panel_h) = if self.mode.get() == OskMode::Floating {
+                (
+                    preview_room_floating(row, extra_top),
+                    panel_height(row) + extra_top,
+                )
             } else {
-                0
+                let extra_bottom = if self.shell_controls.get() {
+                    NAV_STRIP_HEIGHT
+                } else {
+                    0
+                };
+                (
+                    preview_room_with_extra(row, extra_top),
+                    panel_with_bar_height(row) + extra_top + extra_bottom,
+                )
             };
-            let top_room = preview_room_with_extra(row, extra_top);
             room.set_size_request(-1, top_room);
-            self.root.set_size_request(
-                -1,
-                top_room + panel_with_bar_height(row) + extra_top + extra_bottom,
-            );
+            if let Some(floating_box) = &self.floating_bar_box {
+                floating_box.set_margin_top((top_room - BAR_HEIGHT).max(0));
+            }
+            self.root.set_size_request(-1, top_room + panel_h);
         }
     }
 
     /// 지금 쪽의 키를 모두 새로 만든다 (쪽, Shift, 입력 소스, 크기, 내놓는 명령이 바뀌었을 때). 누르던 손가락은 자리로
     /// 다시 찾는다
     fn rebuild(&self) {
-        while let Some(child) = self.grid.first_child() {
-            self.grid.remove(&child);
+        let mode = self.mode.get();
+        let puck_on_left = self.hand.get() == HandSide::Right;
+        let target_puck_span = (mode == OskMode::Floating)
+            .then_some((3usize, if puck_on_left { 0u8 } else { 34u8 }, 6u8));
+        let keep_puck_in_place = self.nav_strip.as_ref().is_some_and(|nav| {
+            target_puck_span.is_some()
+                && self.nav_puck_span.get() == target_puck_span
+                && nav.puck.canvas().parent().as_ref()
+                    == Some(self.grid.upcast_ref::<gtk::Widget>())
+        });
+        let puck_widget = self
+            .nav_strip
+            .as_ref()
+            .map(|nav| nav.puck.canvas().clone().upcast::<gtk::Widget>());
+
+        // Keep NavPuck attached in-place when its grid span hasn't changed (prevents GrabBroken
+        // during multi-touch Shift/Ctrl + joystick drag); otherwise detach only if moving.
+        if !keep_puck_in_place
+            && let Some(nav) = &self.nav_strip
+            && (mode == OskMode::Floating
+                || nav.puck.canvas().parent().as_ref()
+                    == Some(self.grid.upcast_ref::<gtk::Widget>()))
+        {
+            nav.puck.detach_canvas();
         }
-        let rows = if self.mode.get() == OskMode::Split {
-            self.board.borrow().split_rows(self.globe.get())
-        } else {
-            self.board.borrow().rows(self.globe.get())
+        let mut child = self.grid.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            if !(keep_puck_in_place && puck_widget.as_ref() == Some(&c)) {
+                self.grid.remove(&c);
+            }
+            child = next;
+        }
+        self.nav_puck_span.set(None);
+        let rows = match mode {
+            OskMode::Split => self.board.borrow().split_rows(self.globe.get()),
+            OskMode::Floating => self
+                .board
+                .borrow()
+                .compact_rows(self.globe.get(), puck_on_left),
+            OskMode::Docked => self.board.borrow().rows(self.globe.get()),
         };
         let mut placed = Vec::new();
         self.rebuild_bar(&mut placed);
@@ -2211,8 +2501,38 @@ impl Inner {
                             at: (row_index, column),
                         });
                     }
-                    Slot::Gap(width) if self.mode.get() == OskMode::Split => {
-                        // 분체 모드에서 가운데 투명 틈의 열 너비를 정확히 유지하기 위해 투명 자리채움을 둔다
+                    Slot::NavPuck(width) => {
+                        self.nav_puck_span.set(Some((row_index, column, *width)));
+                        if let Some(nav) = &self.nav_strip {
+                            let canvas = nav.puck.canvas();
+                            canvas.add_css_class("integrated");
+                            let row_h = self.row.get();
+                            let vmargin = if row_h < 32 {
+                                (row_h / 10).clamp(1, KEY_MARGIN)
+                            } else {
+                                KEY_MARGIN
+                            };
+                            let inner_h = (row_h - 2 * vmargin).max(16);
+                            canvas.set_size_request(-1, inner_h);
+                            canvas.set_margin_top(vmargin);
+                            canvas.set_margin_bottom(vmargin);
+                            if !keep_puck_in_place {
+                                canvas.set_hexpand(true);
+                                canvas.set_vexpand(true);
+                                canvas.set_margin_start(KEY_MARGIN);
+                                canvas.set_margin_end(KEY_MARGIN);
+                                self.grid.attach(
+                                    canvas,
+                                    i32::from(column),
+                                    row_index as i32,
+                                    i32::from(*width),
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                    Slot::Gap(width) if matches!(mode, OskMode::Split | OskMode::Floating) => {
+                        // 분체 모드 가운데 투명 틈과 悬浮 40칸 둘째 줄 들여쓰기(Gap(2))의 열 너비를 정확히 유지한다
                         let gap = gtk::Box::builder()
                             .can_target(false)
                             .accessible_role(gtk::AccessibleRole::Presentation)
@@ -2231,15 +2551,34 @@ impl Inner {
                 column += slot.width();
             }
         }
+        if mode != OskMode::Floating
+            && let Some(nav) = &self.nav_strip
+        {
+            nav.puck.restore_to_cluster();
+        }
         self.placed.replace(placed);
+        self.sync_ctrl_style();
+        self.show_pressed();
+    }
+
+    fn sync_ctrl_style(&self) {
+        let ctrl_on = self.board.borrow().ctrl();
         if let Some(nav) = &self.nav_strip {
-            if self.board.borrow().ctrl() {
+            if ctrl_on {
                 nav.ctrl_btn.add_css_class("on");
             } else {
                 nav.ctrl_btn.remove_css_class("on");
             }
         }
-        self.show_pressed();
+        if let Some(palm) = &self.palm_guard {
+            for btn in [&palm.left_buttons[2], &palm.right_buttons[2]] {
+                if ctrl_on {
+                    btn.add_css_class("on");
+                } else {
+                    btn.remove_css_class("on");
+                }
+            }
+        }
     }
 
     /// 단축 줄만 새로 만든다. 후보는 글자를 칠 때마다 나고 없어지므로 글자판까지 다시 만들지 않는다
@@ -2265,10 +2604,10 @@ impl Inner {
         // 한글이면 붙여넣기 옆에 한자 키를 둔다
         let hanja = self.board.borrow().script() == Script::Hangul;
         let (commands, console) = (self.commands.get(), self.console.get());
-        let bar_slots = if self.mode.get() == OskMode::Split {
-            layout::split_bar(commands, hanja, console, ctrl, self.strip())
-        } else {
-            layout::bar(commands, hanja, console, ctrl, self.strip())
+        let bar_slots = match self.mode.get() {
+            OskMode::Split => layout::split_bar(commands, hanja, console, ctrl, self.strip()),
+            OskMode::Floating => layout::compact_bar(hanja, self.strip()),
+            OskMode::Docked => layout::bar(commands, hanja, console, ctrl, self.strip()),
         };
         for slot in bar_slots {
             let widget: gtk::Widget = match &slot {
@@ -2281,7 +2620,7 @@ impl Inner {
                     });
                     widget.upcast()
                 }
-                Slot::Gap(_) => {
+                Slot::Gap(_) | Slot::NavPuck(_) => {
                     let gap = gtk::Box::builder()
                         .can_target(false)
                         .accessible_role(gtk::AccessibleRole::Presentation)
@@ -2295,6 +2634,11 @@ impl Inner {
             };
             bar.attach(&widget, i32::from(column), 0, i32::from(slot.width()), 1);
             column += slot.width();
+        }
+        if let Some(floating_box) = &self.floating_bar_box {
+            floating_box.set_visible(
+                self.mode.get() == OskMode::Floating && !self.candidates.is_empty(),
+            );
         }
     }
 
@@ -2320,40 +2664,86 @@ impl Inner {
         };
         match &key.face {
             Face::Text(label, hint) => {
+                let primary_builder = gtk::Label::builder()
+                    .label(label)
+                    .vexpand(true)
+                    .valign(gtk::Align::Center)
+                    .accessible_role(gtk::AccessibleRole::Presentation);
+                let primary = if !on_bar && self.mode.get() == OskMode::Floating {
+                    primary_builder
+                        .ellipsize(gtk::pango::EllipsizeMode::End)
+                        .width_chars(1)
+                        .build()
+                } else {
+                    primary_builder.build()
+                };
                 if let Some(hint) = hint {
-                    face.append(
-                        &gtk::Label::builder()
-                            .label(hint.to_string())
-                            .css_classes(["osk-hint"])
-                            .accessible_role(gtk::AccessibleRole::Presentation)
-                            .build(),
-                    );
-                }
-                // 키의 이름은 칸(접근성 단추)에 단다. 글자는 접근성 트리에 따로 나오지 않는다
-                face.append(
-                    &gtk::Label::builder()
-                        .label(label)
-                        .vexpand(true)
-                        .valign(gtk::Align::Center)
+                    let hint_lbl = gtk::Label::builder()
+                        .label(hint.to_string())
+                        .css_classes(["osk-hint"])
                         .accessible_role(gtk::AccessibleRole::Presentation)
-                        .build(),
-                );
+                        .build();
+                    if !on_bar && self.mode.get() == OskMode::Floating {
+                        // Overlay hint in top-right corner without inflating calibrated row height
+                        hint_lbl.set_halign(gtk::Align::End);
+                        hint_lbl.set_valign(gtk::Align::Start);
+                        hint_lbl.set_can_target(false);
+                        let ov = gtk::Overlay::builder()
+                            .hexpand(true)
+                            .vexpand(true)
+                            .child(&primary)
+                            .build();
+                        ov.add_overlay(&hint_lbl);
+                        ov.set_measure_overlay(&hint_lbl, false);
+                        face.append(&ov);
+                    } else {
+                        face.append(&hint_lbl);
+                        face.append(&primary);
+                    }
+                } else {
+                    face.append(&primary);
+                }
             }
-            Face::Icon(icon) => face.append(&icon_widget(*icon)),
+            Face::Icon(icon) => {
+                let px = if !on_bar && self.mode.get() == OskMode::Floating {
+                    let target_w = self.target_width.get();
+                    let palm_w = if self.shell_controls.get() && self.palm_guard_px.get() > 0 {
+                        self.palm_guard_px.get() + 2
+                    } else {
+                        0
+                    };
+                    let max_icon_w = if target_w > 0 {
+                        let avail_grid_w = (target_w - palm_w - 8).max(80);
+                        let column_w = avail_grid_w / i32::from(self.active_columns());
+                        (column_w * i32::from(key.width) - 2).max(10)
+                    } else {
+                        20
+                    };
+                    (self.row.get() - 4).min(max_icon_w).clamp(10, 20)
+                } else {
+                    ICON_SIZE
+                };
+                face.append(&icon_widget(*icon, px));
+            }
             Face::Blank => {
                 // 스페이스 막대의 입력 소스 이름. 접근성 이름은 그대로 "스페이스"다
                 if key.action == Action::Space
                     && let Some(label) = self.space_label.borrow().as_deref()
                 {
-                    face.append(
-                        &gtk::Label::builder()
-                            .label(label)
-                            .vexpand(true)
-                            .valign(gtk::Align::Center)
-                            .css_classes(["osk-space-label"])
-                            .accessible_role(gtk::AccessibleRole::Presentation)
-                            .build(),
-                    );
+                    let sb = gtk::Label::builder()
+                        .label(label)
+                        .vexpand(true)
+                        .valign(gtk::Align::Center)
+                        .css_classes(["osk-space-label"])
+                        .accessible_role(gtk::AccessibleRole::Presentation);
+                    let space_lbl = if self.mode.get() == OskMode::Floating {
+                        sb.ellipsize(gtk::pango::EllipsizeMode::End)
+                            .width_chars(1)
+                            .build()
+                    } else {
+                        sb.build()
+                    };
+                    face.append(&space_lbl);
                 }
             }
         }
@@ -2371,14 +2761,14 @@ impl Inner {
 }
 
 /// 기능 키의 그림. 아이콘 테마에 없으면(개발 중 이미지 밖) 글자로 보인다
-fn icon_widget(icon: Icon) -> gtk::Widget {
+fn icon_widget(icon: Icon, pixel_size: i32) -> gtk::Widget {
     let found = gdk::Display::default()
         .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(icon.icon_name()));
     // 키의 이름은 칸(접근성 단추)에 단다. 그림과 대체 글자는 접근성 트리에 따로 나오지 않는다
     if found {
         gtk::Image::builder()
             .icon_name(icon.icon_name())
-            .pixel_size(ICON_SIZE)
+            .pixel_size(pixel_size)
             .vexpand(true)
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build()
@@ -2437,6 +2827,42 @@ fn install_style() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+/// Compute responsive visibility `(show_hanja, show_size, show_quick_paste)` for optional
+/// Floating toolbar controls so essential controls (`wing`, `tuner`, `mode`, `drag_pill`,
+/// `puck_mode`, `hand`, `hide`, `resize_grip`) never overflow even at the narrowest 2.75x 58mm
+/// pod width (`227 px`).
+///
+/// Exact GTK4 CSS outer widths in `.osk.floating`:
+/// - panel + toolbar horizontal padding: `8 + 4 = 12 px`
+/// - compact icon button (`min-width: 18px; padding: 0 1px`): `20 px` (`+ 2 px` spacing = `22 px`)
+/// - compact drag pill (`min-width: 10px`): `10 px`
+/// - 6 core buttons + drag pill + 6 gaps + 12px padding = `154 px` (`176 px` with `puck_mode`)
+pub fn floating_toolbar_visibility(
+    target_width: i32,
+    has_puck_mode: bool,
+    want_hanja: bool,
+    want_quick_paste: bool,
+) -> (bool, bool, bool) {
+    if target_width <= 0 {
+        return (want_hanja, true, want_quick_paste);
+    }
+    const BASE_NO_PUCK: i32 = 154;
+    const BTN_STEP: i32 = 22;
+    const QUICK_PASTE_STEP: i32 = 76;
+    let base = BASE_NO_PUCK + if has_puck_mode { BTN_STEP } else { 0 };
+    let mut rem = (target_width - base).max(0);
+    let show_hanja = want_hanja && rem >= BTN_STEP;
+    if show_hanja {
+        rem -= BTN_STEP;
+    }
+    let show_size = rem >= BTN_STEP;
+    if show_size {
+        rem -= BTN_STEP;
+    }
+    let show_quick_paste = want_quick_paste && rem >= QUICK_PASTE_STEP;
+    (show_hanja, show_size, show_quick_paste)
 }
 
 #[cfg(test)]
@@ -2704,6 +3130,7 @@ mod tests {
         assert_eq!(take(), []);
         window.destroy();
         typing_into_the_focused_field_of_the_window(&context);
+        floating_227px_pod_with_globe_and_palm_guard_keeps_hide_and_resize_within_bounds(&context);
     }
 
     /// 후보 줄과 펼침 판. 위 시험에서 부른다
@@ -2872,6 +3299,121 @@ mod tests {
         entry.set_sensitive(false);
         tap((0, 0), 4);
         assert_eq!(entry.text(), "qw ");
+        window.destroy();
+    }
+
+    #[test]
+    fn floating_toolbar_budget_fits_narrowest_227px_pod_with_all_optional_controls() {
+        // 2.75x scale, 58mm width => 227px logical width: core controls (176px) + Hanja (22px)
+        // + Size (22px) = 220px <= 227px; quick paste cleanly yields instead of pushing grip off-screen.
+        let (hanja, size, paste) = floating_toolbar_visibility(227, true, true, true);
+        assert!(hanja, "Hangul Hanja key should still fit at 227px");
+        assert!(size, "Size preset button should still fit at 227px");
+        assert!(
+            !paste,
+            "Quick paste chip must yield at 227px so hide/resize grip never overflow"
+        );
+
+        // At 300px (e.g. 1.5x / 2.0x normal pod), all optional controls fit simultaneously.
+        let (hanja, size, paste) = floating_toolbar_visibility(300, true, true, true);
+        assert_eq!((hanja, size, paste), (true, true, true));
+
+        // Ultra-narrow defensive guard (< 198px): even optional buttons yield to protect core controls.
+        let (hanja, size, paste) = floating_toolbar_visibility(180, true, true, true);
+        assert_eq!((hanja, size, paste), (false, false, false));
+    }
+
+    /// 2.75x 58mm (227px) 极限窄宽 + 多输入法 Globe + 39px 护掌列 + Hangul + QuickPaste 真实 GTK4 分配回归验证
+    fn floating_227px_pod_with_globe_and_palm_guard_keeps_hide_and_resize_within_bounds(
+        context: &glib::MainContext,
+    ) {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(STYLE);
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let icons_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../shell/data/icons");
+            let theme = gtk::IconTheme::for_display(&display);
+            theme.add_search_path(&icons_dir);
+            assert!(
+                theme.has_icon("org.buntos.KeyGlobe-symbolic"),
+                "bundled KeyGlobe SVG icon must resolve from {}",
+                icons_dir.display()
+            );
+        }
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let keyboard = Keyboard::new(Rc::new(Record(sent)), Room::Window);
+        keyboard.enable_shell_controls();
+        keyboard.set_screen_height(920);
+        keyboard.set_mode(OskMode::Floating);
+        keyboard.set_globe(true);
+        keyboard.set_scroll_supported(true);
+        keyboard.set_script(Script::Hangul);
+        keyboard.set_quick_paste(Some("hello world"));
+        keyboard.set_palm_guard_px(39);
+        keyboard.set_row_height_override(Some(25));
+        keyboard.set_target_width(227);
+        keyboard.reveal();
+
+        let (top_room, panel_h) = keyboard.heights();
+        let total_h = top_room + panel_h;
+        keyboard.widget().set_size_request(227, total_h);
+
+        let fixed = gtk::Fixed::new();
+        fixed.put(keyboard.widget(), 0.0, 0.0);
+        let window = gtk::Window::builder()
+            .default_width(300)
+            .default_height(total_h + 40)
+            .child(&fixed)
+            .build();
+        window.present();
+
+        let inner = &keyboard.0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (inner.panel.width() <= 0 || !inner.revealer.is_child_revealed())
+            && Instant::now() < deadline
+        {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..20 {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let toolbar = inner.toolbar.as_ref().expect("window mode has toolbar");
+        assert!(toolbar.hide_btn.is_visible(), "hide button must stay visible");
+        assert!(
+            toolbar.resize_grip.is_visible(),
+            "resize grip must stay visible"
+        );
+        let panel_w = inner.panel.width();
+        assert!(
+            panel_w <= 227,
+            "narrow 2.75x 58mm pod with globe + 39px palm guard must not inflate beyond 227px (got {panel_w}px)"
+        );
+        let hide_bounds = toolbar
+            .hide_btn
+            .compute_bounds(&inner.panel)
+            .expect("hide bounds");
+        let grip_bounds = toolbar
+            .resize_grip
+            .compute_bounds(&inner.panel)
+            .expect("grip bounds");
+        assert!(
+            hide_bounds.x() + hide_bounds.width() <= 227.5,
+            "hide button right edge must stay within 227px (got {:?})",
+            hide_bounds
+        );
+        assert!(
+            grip_bounds.x() + grip_bounds.width() <= 227.5,
+            "resize grip right edge must stay within 227px (got {:?})",
+            grip_bounds
+        );
         window.destroy();
     }
 }

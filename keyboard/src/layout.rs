@@ -14,6 +14,8 @@
 
 /// 한 줄의 칸 수 (1/4 키 단위)
 pub const COLUMNS: u8 = 46;
+/// 悬浮单手舱(Floating) 紧凑模式的 칸 수 (10列×4칸 = 40칸, 释放 ~15% 单键物理宽度)
+pub const COMPACT_COLUMNS: u8 = 40;
 /// 분체(Split) 모드의 왼쪽 반, 가운데 투명 틈, 오른쪽 반 칸 수
 pub const SPLIT_LEFT_COLUMNS: u8 = 22;
 pub const SPLIT_GAP_COLUMNS: u8 = 16;
@@ -269,19 +271,20 @@ pub struct Key {
     pub width: u8,
 }
 
-/// 줄의 한 자리: 키, 빈 칸(둘째 줄의 들여쓰기), 단축 줄의 후보 자리
+/// 줄의 한 자리: 키, 빈 칸(둘째 줄의 들여쓰기), 단축 줄의 후보 자리, 悬浮单手舱 Row-4 集成摇杆
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Slot {
     Key(Key),
     Gap(u8),
     Candidates(u8),
+    NavPuck(u8),
 }
 
 impl Slot {
     pub fn width(&self) -> u8 {
         match self {
             Slot::Key(key) => key.width,
-            Slot::Gap(width) | Slot::Candidates(width) => *width,
+            Slot::Gap(width) | Slot::Candidates(width) | Slot::NavPuck(width) => *width,
         }
     }
 }
@@ -448,6 +451,16 @@ fn letter(script: Script, latin: char, shifted: bool) -> Key {
     };
     let hint = (!shifted).then(|| top_row_hint(latin)).flatten();
     char_key(send, label.to_string(), hint, 4)
+}
+
+/// 紧凑单手舱(40칸) 글자 키: 三行全量显示 flick/长按 辅助符号角标
+fn compact_letter(script: Script, latin: char, shifted: bool) -> Key {
+    let mut key = letter(script, latin, shifted);
+    let hint = (!shifted).then(|| secondary_symbol(latin)).flatten();
+    if let Face::Text(_, ref mut key_hint) = key.face {
+        *key_hint = hint;
+    }
+    key
 }
 
 fn char_key(send: char, label: String, hint: Option<char>, width: u8) -> Key {
@@ -709,6 +722,153 @@ fn space_key(width: u8) -> Slot {
         on: false,
         width,
     })
+}
+
+fn compact_bottom_row(
+    script: Script,
+    page: Page,
+    shifted: bool,
+    globe: bool,
+    puck_on_left: bool,
+) -> Vec<Slot> {
+    let (to, label, name) = match page {
+        Page::Letters => (Page::Numbers, "123", Name::Numbers),
+        Page::Numbers | Page::Symbols => (
+            Page::Letters,
+            match script {
+                Script::Hangul => "한글",
+                Script::Latin => "ABC",
+                Script::Pinyin => "拼音",
+            },
+            Name::Letters,
+        ),
+    };
+    let mut row = Vec::with_capacity(7);
+    if puck_on_left {
+        row.push(Slot::NavPuck(6));
+    }
+    row.push(turn(to, label, name, 5));
+    let space = if globe {
+        row.push(function(
+            Action::NextSource,
+            Face::Icon(Icon::Globe),
+            Name::NextKeyboard,
+            4,
+        ));
+        11
+    } else {
+        15
+    };
+    row.push(space_key(space));
+    for (plain, upper) in [(',', '!'), ('.', '?')] {
+        row.push(Slot::Key(if shifted && page == Page::Letters {
+            char_key(upper, shown(script, upper), None, 4)
+        } else {
+            char_key(
+                plain,
+                shown(script, plain),
+                shown(script, upper).chars().next(),
+                4,
+            )
+        }));
+    }
+    row.push(enter_with_width(6));
+    if !puck_on_left {
+        row.push(Slot::NavPuck(6));
+    }
+    row
+}
+
+/// 悬浮单手舱(Floating) 40칸 按需候选条（不常驻占位；仅在有候选时浮现于面板上方）
+pub fn compact_bar(hanja: bool, strip: Strip) -> Vec<Slot> {
+    let mut slots = Vec::with_capacity(3);
+    let mut used = 0u8;
+    if hanja {
+        slots.push(function(
+            Action::Key(Special::Hanja),
+            Face::Text("한자".into(), None),
+            Name::Hanja,
+            4,
+        ));
+        used += 4;
+    }
+    let expand = |icon, name| function(Action::Expand, Face::Icon(icon), name, 4);
+    let room = COMPACT_COLUMNS - used;
+    match strip {
+        Strip::Empty => slots.push(Slot::Gap(room)),
+        Strip::Row => slots.extend([
+            Slot::Candidates(room - 4),
+            expand(Icon::Expand, Name::MoreCandidates),
+        ]),
+        Strip::Expanded => slots.extend([
+            Slot::Candidates(room - 4),
+            expand(Icon::Collapse, Name::FewerCandidates),
+        ]),
+    }
+    slots
+}
+
+/// 悬浮单手舱(Floating) 40칸 紧凑布局（10列×4칸，Row 4 集成 `Slot::NavPuck(6)`）
+pub fn compact_rows(
+    script: Script,
+    page: Page,
+    shift: Shift,
+    globe: bool,
+    puck_on_left: bool,
+) -> [Vec<Slot>; 4] {
+    let shifted = shift != Shift::Off;
+    match page {
+        Page::Letters => {
+            let letters = |row: &str| {
+                row.chars()
+                    .map(|latin| Slot::Key(compact_letter(script, latin, shifted)))
+                    .collect::<Vec<_>>()
+            };
+            let first = letters(LETTER_ROWS[0]);
+            let mut second = vec![Slot::Gap(2)];
+            second.extend(letters(LETTER_ROWS[1]));
+            second.push(Slot::Gap(2));
+            let mut third = vec![shift_key_with_width(shift, 6)];
+            third.extend(letters(LETTER_ROWS[2]));
+            third.push(delete());
+            [
+                first,
+                second,
+                third,
+                compact_bottom_row(script, page, shifted, globe, puck_on_left),
+            ]
+        }
+        Page::Numbers => {
+            let first: Vec<Slot> = symbols(script, NUMBER_ROWS[0], 4).collect();
+            let mut second = vec![Slot::Gap(2)];
+            second.extend(symbols(script, NUMBER_ROWS[1], 4));
+            second.push(Slot::Gap(2));
+            let mut third = vec![turn(Page::Symbols, "#+=", Name::Symbols, 6)];
+            third.extend(symbols(script, "%-+=/;:", 4));
+            third.push(delete());
+            [
+                first,
+                second,
+                third,
+                compact_bottom_row(script, page, false, globe, puck_on_left),
+            ]
+        }
+        Page::Symbols => {
+            let first: Vec<Slot> = symbols(script, SYMBOL_ROWS[0], 4).collect();
+            let mut second = vec![Slot::Gap(2)];
+            second.extend(symbols(script, "_\\|~<>`'\"", 4));
+            second.push(Slot::Gap(2));
+            let mut third = vec![turn(Page::Numbers, "123", Name::Numbers, 6)];
+            third.extend(symbols(script, ".,?!:;/", 4));
+            third.push(delete());
+            [
+                first,
+                second,
+                third,
+                compact_bottom_row(script, page, false, globe, puck_on_left),
+            ]
+        }
+    }
 }
 
 fn split_bottom_row(script: Script, page: Page, globe: bool) -> Vec<Slot> {
@@ -1116,7 +1276,7 @@ mod tests {
             .iter()
             .filter_map(|slot| match slot {
                 Slot::Key(key) => Some(key.action),
-                Slot::Gap(_) | Slot::Candidates(_) => None,
+                Slot::Gap(_) | Slot::Candidates(_) | Slot::NavPuck(_) => None,
             })
             .collect();
         assert!(
@@ -1420,5 +1580,72 @@ mod tests {
                 .map(Some)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn compact_rows_and_bar_always_sum_to_40_columns_and_mirror_nav_puck() {
+        for script in [Script::Latin, Script::Hangul, Script::Pinyin] {
+            for page in [Page::Letters, Page::Numbers, Page::Symbols] {
+                for shift in [Shift::Off, Shift::Once, Shift::Locked] {
+                    for globe in [false, true] {
+                        for puck_on_left in [true, false] {
+                            let grid = compact_rows(script, page, shift, globe, puck_on_left);
+                            for (row_idx, row) in grid.iter().enumerate() {
+                                let sum: u32 = row.iter().map(|s| u32::from(s.width())).sum();
+                                assert_eq!(
+                                    sum,
+                                    u32::from(COMPACT_COLUMNS),
+                                    "compact row {row_idx} width mismatch ({script:?} {page:?} {shift:?} globe={globe} left={puck_on_left})"
+                                );
+                            }
+                            let bottom = &grid[3];
+                            if puck_on_left {
+                                assert_eq!(bottom.first(), Some(&Slot::NavPuck(6)));
+                            } else {
+                                assert_eq!(bottom.last(), Some(&Slot::NavPuck(6)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Letters page shows secondary hints across all 3 letter rows when unshifted
+        let [r0, r1, r2, _] = compact_rows(Script::Latin, Page::Letters, Shift::Off, false, true);
+        let row_hints = |row: &[Slot]| -> String {
+            row.iter()
+                .filter_map(|slot| match slot {
+                    Slot::Key(Key {
+                        face: Face::Text(_, Some(h)),
+                        ..
+                    }) => Some(*h),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(row_hints(&r0), "1234567890");
+        assert_eq!(row_hints(&r1), "@#$&*()'\"");
+        assert_eq!(row_hints(&r2), "%-+=/;:");
+
+        for hanja in [false, true] {
+            for strip in [Strip::Empty, Strip::Row, Strip::Expanded] {
+                let slots = compact_bar(hanja, strip);
+                let sum: u32 = slots.iter().map(|s| u32::from(s.width())).sum();
+                assert_eq!(sum, u32::from(COMPACT_COLUMNS));
+            }
+        }
+
+        // Verify compact layout covers the full printable ASCII set '!'..='~'
+        let mut seen = std::collections::BTreeSet::new();
+        for page in [Page::Letters, Page::Numbers, Page::Symbols] {
+            for shift in [Shift::Off, Shift::Once] {
+                for row in compact_rows(Script::Latin, page, shift, false, true) {
+                    for c in sent(&row).chars() {
+                        seen.insert(c);
+                    }
+                }
+            }
+        }
+        let missing: String = ('!'..='~').filter(|c| !seen.contains(c)).collect();
+        assert_eq!(missing, "", "compact_rows missing ASCII chars: {missing}");
     }
 }

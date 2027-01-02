@@ -18,9 +18,9 @@ use std::{
 
 use bunt_i18n::Translations;
 use bunt_keyboard::{
-    Candidates, ChordModifiers, Commands, CompositorKeyboard, EdgePullKind, EdgeSide, GripSide,
-    HandSide, InputMode, KeySink, Keyboard, OskMode, Output, Room, TOOLBAR_HEIGHT, TextInputEvent,
-    WindowAction, clamp_scale, mode, next_scale_preset,
+    BAR_HEIGHT, Candidates, ChordModifiers, Commands, CompositorKeyboard, EdgePullKind, EdgeSide,
+    GripSide, HandSide, InputMode, KeySink, Keyboard, OskMode, Output, Room, TOOLBAR_HEIGHT,
+    TextInputEvent, WindowAction, clamp_scale, mode, next_scale_preset,
     rules::{Decision, Rules},
 };
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -250,20 +250,39 @@ pub(crate) fn resolve_wing_rect(
 }
 
 /// Resolve the collapsible `🎛️` live tuner drawer rect around `kb` without shifting `kb`.
+/// Returns `None` if no non-overlapping placement exists on screen so the tuner can never cover
+/// the main keyboard or floating candidate strip.
 pub(crate) fn resolve_tuner_rect(
     screen: (i32, i32),
     kb: Rect,
     wing: Option<Rect>,
     hand: HandAnchor,
-) -> Rect {
+) -> Option<Rect> {
     let (sw, sh) = (screen.0.max(320), screen.1.max(320));
     let w = TUNER_WIDTH.min((sw - 2 * FLOATING_MARGIN_X).max(220));
     let h = TUNER_HEIGHT.min((sh - FLOATING_MARGIN_TOP - FLOATING_MARGIN_BOTTOM).max(200));
     let max_x = (sw - w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
     let max_y = (sh - h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
 
+    let inner_x = match hand {
+        HandAnchor::Right => (kb.x - WING_GAP - w).clamp(FLOATING_MARGIN_X, max_x),
+        HandAnchor::Left => (kb.x + kb.w + WING_GAP).clamp(FLOATING_MARGIN_X, max_x),
+    };
+    let outer_x = match hand {
+        HandAnchor::Right => (kb.x + kb.w + WING_GAP).clamp(FLOATING_MARGIN_X, max_x),
+        HandAnchor::Left => (kb.x - WING_GAP - w).clamp(FLOATING_MARGIN_X, max_x),
+    };
+    let opp_x = match hand {
+        HandAnchor::Right => FLOATING_MARGIN_X,
+        HandAnchor::Left => max_x,
+    };
+    let same_x = match hand {
+        HandAnchor::Right => max_x,
+        HandAnchor::Left => FLOATING_MARGIN_X,
+    };
+
     let candidates = [
-        // 1. Directly above keyboard toolbar
+        // 1. Directly above keyboard / candidate anchor
         Rect {
             x: kb.x.clamp(FLOATING_MARGIN_X, max_x),
             y: (kb.y - WING_GAP - h).clamp(FLOATING_MARGIN_TOP, max_y),
@@ -272,20 +291,35 @@ pub(crate) fn resolve_tuner_rect(
         },
         // 2. Inner side of keyboard
         Rect {
-            x: match hand {
-                HandAnchor::Right => (kb.x - WING_GAP - w).clamp(FLOATING_MARGIN_X, max_x),
-                HandAnchor::Left => (kb.x + kb.w + WING_GAP).clamp(FLOATING_MARGIN_X, max_x),
-            },
+            x: inner_x,
             y: (kb.y + kb.h - h).clamp(FLOATING_MARGIN_TOP, max_y),
             w,
             h,
         },
-        // 3. Opposite horizontal edge
+        // 3. Outer side of keyboard (e.g. when user dragged pod away from its preferred edge)
         Rect {
-            x: match hand {
-                HandAnchor::Right => FLOATING_MARGIN_X,
-                HandAnchor::Left => max_x,
-            },
+            x: outer_x,
+            y: (kb.y + kb.h - h).clamp(FLOATING_MARGIN_TOP, max_y),
+            w,
+            h,
+        },
+        // 4. Directly below keyboard
+        Rect {
+            x: kb.x.clamp(FLOATING_MARGIN_X, max_x),
+            y: (kb.y + kb.h + WING_GAP).clamp(FLOATING_MARGIN_TOP, max_y),
+            w,
+            h,
+        },
+        // 5. Opposite horizontal edge (top)
+        Rect {
+            x: opp_x,
+            y: FLOATING_MARGIN_TOP,
+            w,
+            h,
+        },
+        // 6. Same-side top corner
+        Rect {
+            x: same_x,
             y: FLOATING_MARGIN_TOP,
             w,
             h,
@@ -294,10 +328,10 @@ pub(crate) fn resolve_tuner_rect(
     for cand in candidates {
         let hits_wing = wing.is_some_and(|wr| cand.intersects(wr));
         if !hits_wing && !cand.intersects(kb) {
-            return cand;
+            return Some(cand);
         }
     }
-    candidates[0]
+    None
 }
 
 /// Compute complete Zero-Shift layout for main keyboard + optional satellite wing + optional tuner.
@@ -310,7 +344,9 @@ pub(crate) fn compute_zero_shift_layout(
     hand: HandAnchor,
 ) -> ZeroShiftLayout {
     let wing = wing_open.then(|| resolve_wing_rect(screen, kb, wing_dir, hand));
-    let tuner = tuner_open.then(|| resolve_tuner_rect(screen, kb, wing, hand));
+    let tuner = tuner_open
+        .then(|| resolve_tuner_rect(screen, kb, wing, hand))
+        .flatten();
     ZeroShiftLayout { kb, wing, tuner }
 }
 
@@ -408,6 +444,28 @@ fn compute_resized_scale(start_scale: f64, screen_w: i32, offset_x: f64, offset_
 /// Compute Wayland input region rects for the main keyboard (supporting Split center passthrough)
 /// plus any visible Zero-Shift satellite wing and live tuner drawer.
 #[allow(clippy::too_many_arguments)]
+/// Expand the satellite collision rect upward by `BAR_HEIGHT` when Floating on-demand candidates
+/// are visible so Top Wing / Live Tuner never cover or intercept candidate taps (main keyboard
+/// anchor itself stays strictly stationary — 0 px shift).
+pub(crate) fn satellite_anchor_rect(
+    kb_panel_rect: Rect,
+    mode: OskMode,
+    floating_candidates: bool,
+) -> Rect {
+    if mode == OskMode::Floating && floating_candidates {
+        let new_y = (kb_panel_rect.y - BAR_HEIGHT).max(0);
+        let added = kb_panel_rect.y - new_y;
+        Rect {
+            x: kb_panel_rect.x,
+            y: new_y,
+            w: kb_panel_rect.w,
+            h: kb_panel_rect.h + added,
+        }
+    } else {
+        kb_panel_rect
+    }
+}
+
 fn input_rects(
     mode: OskMode,
     dx: i32,
@@ -418,12 +476,16 @@ fn input_rects(
     split_gap: Option<(f64, f64)>,
     candidates_expanded: bool,
     sheet_top: i32,
+    floating_candidates: bool,
     wing: Option<Rect>,
     tuner: Option<Rect>,
 ) -> Vec<(i32, i32, i32, i32)> {
-    let mut rects = Vec::with_capacity(6);
+    let mut rects = Vec::with_capacity(7);
     if width > 0 && panel > 0 {
         let y = dy + room;
+        if mode == OskMode::Floating && floating_candidates && room >= BAR_HEIGHT {
+            rects.push((dx, y - BAR_HEIGHT, width, BAR_HEIGHT));
+        }
         if mode == OskMode::Split
             && let Some((gap_start, gap_end)) = split_gap
         {
@@ -1480,6 +1542,7 @@ impl Osk {
             w: kb_w,
             h: panel,
         };
+        let anchor_rect = satellite_anchor_rect(kb_panel_rect, mode, inner.has_candidates.get());
         let (wing_dir, hand) = {
             let cfg = inner.tablet_cfg.borrow();
             let focus = inner.focus.borrow();
@@ -1496,7 +1559,7 @@ impl Osk {
         let revealed = inner.keyboard.is_revealed();
         let layout = compute_zero_shift_layout(
             (screen_w, screen_h),
-            kb_panel_rect,
+            anchor_rect,
             revealed && inner.wing_open.get(),
             wing_dir,
             revealed && inner.tuner_open.get(),
@@ -1583,6 +1646,7 @@ impl Osk {
         };
 
         inner.floating_pos.set((left, top));
+        inner.keyboard.set_target_width(win_w);
         let kb = inner.keyboard.widget();
         kb.set_size_request(win_w, total_h);
         inner.canvas.move_(kb, f64::from(left), f64::from(top));
@@ -1770,6 +1834,7 @@ impl Osk {
                 inner.keyboard.split_gap_ratios(),
                 inner.keyboard.is_candidates_expanded(),
                 inner.keyboard.candidate_sheet_top(),
+                inner.has_candidates.get(),
                 wing,
                 tuner,
             ) {
@@ -1796,7 +1861,13 @@ impl Osk {
                 TextInputEvent::Changed(active) => {
                     self.0.text_input_active.set(active);
                     self.0.keyboard.reset_gestures();
-                    self.0.has_candidates.set(false);
+                    let had_candidates = self.0.has_candidates.replace(false);
+                    if had_candidates {
+                        self.0.keyboard.set_candidates(Candidates::default());
+                        if self.effective_mode() == OskMode::Floating {
+                            self.reposition_satellites_only();
+                        }
+                    }
                     if !active {
                         self.0.compositor_quick_paste_eligible.set(false);
                         self.0.quick_paste_generation.set(0);
@@ -1969,8 +2040,11 @@ impl Osk {
     fn offer(&self, candidates: Candidates) {
         if self.0.keyboard.is_revealed() {
             let has = !candidates.texts.is_empty();
-            self.0.has_candidates.set(has);
+            let had = self.0.has_candidates.replace(has);
             self.0.keyboard.set_candidates(candidates);
+            if had != has && self.effective_mode() == OskMode::Floating {
+                self.reposition_satellites_only();
+            }
         }
     }
 
@@ -2553,12 +2627,127 @@ mod tests {
             gap,
             false,
             88,
+            false,
             wing,
             tuner,
         );
         assert_eq!(rects.len(), 4);
         assert_eq!(rects[2], (880, 590, 184, 300));
         assert_eq!(rects[3], (1072, 260, 296, 316));
+    }
+
+    #[test]
+    fn floating_on_demand_candidates_add_zero_shift_input_rect_above_panel() {
+        let without = input_rects(
+            OskMode::Floating,
+            900,
+            500,
+            BAR_HEIGHT,
+            518,
+            212,
+            None,
+            false,
+            36,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(without, vec![(900, 500 + BAR_HEIGHT, 518, 212)]);
+
+        let with = input_rects(
+            OskMode::Floating,
+            900,
+            500,
+            BAR_HEIGHT,
+            518,
+            212,
+            None,
+            false,
+            36,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            with,
+            vec![
+                (900, 500, 518, BAR_HEIGHT),
+                (900, 500 + BAR_HEIGHT, 518, 212),
+            ]
+        );
+    }
+
+    #[test]
+    fn top_satellite_clears_floating_candidate_strip() {
+        for (sw, sh, kb_x, kb_y, kb_w, kb_h) in [
+            // 2.0x logical (1472x920)
+            (1472, 920, 920, 620, 520, 224),
+            // 1.5x logical (1963x1227)
+            (1963, 1227, 1240, 820, 690, 280),
+        ] {
+            let panel = Rect {
+                x: kb_x,
+                y: kb_y,
+                w: kb_w,
+                h: kb_h,
+            };
+            let cand = Rect {
+                x: kb_x,
+                y: kb_y - BAR_HEIGHT,
+                w: kb_w,
+                h: BAR_HEIGHT,
+            };
+            let anchor = satellite_anchor_rect(panel, OskMode::Floating, true);
+            let layout = compute_zero_shift_layout(
+                (sw, sh),
+                anchor,
+                true,
+                WingDirection::Top,
+                true,
+                HandAnchor::Right,
+            );
+            let wing = layout.wing.expect("top wing placed");
+            assert!(
+                wing.y + wing.h <= cand.y,
+                "top wing ({wing:?}) overlapped floating candidate strip ({cand:?})"
+            );
+            let tuner = layout.tuner.expect("tuner placed");
+            let overlaps_cand = tuner.x < cand.x + cand.w
+                && tuner.x + tuner.w > cand.x
+                && tuner.y < cand.y + cand.h
+                && tuner.y + tuner.h > cand.y;
+            assert!(
+                !overlaps_cand,
+                "tuner ({tuner:?}) overlapped floating candidate strip ({cand:?})"
+            );
+        }
+
+        // Regression for mid-left right-hand pod where top/inner/opposite-top all collide with
+        // the expanded candidate anchor, while the outer right side is free.
+        let panel = Rect {
+            x: 200,
+            y: 364,
+            w: 388,
+            h: 212,
+        };
+        let cand = Rect {
+            x: 200,
+            y: 364 - BAR_HEIGHT,
+            w: 388,
+            h: BAR_HEIGHT,
+        };
+        let anchor = satellite_anchor_rect(panel, OskMode::Floating, true);
+        let layout = compute_zero_shift_layout(
+            (1472, 920),
+            anchor,
+            false,
+            WingDirection::Auto,
+            true,
+            HandAnchor::Right,
+        );
+        let tuner = layout.tuner.expect("tuner placed in free outer-right area");
+        assert!(!tuner.intersects(cand), "tuner ({tuner:?}) overlapped candidate strip ({cand:?})");
+        assert!(!tuner.intersects(panel), "tuner ({tuner:?}) overlapped panel ({panel:?})");
     }
 
     #[test]
