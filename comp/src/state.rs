@@ -2012,13 +2012,14 @@ impl CompositorHandler for BuntState {
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
             let dmabuf = with_states(surface, |states| {
-                match states
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .pending()
-                    .buffer
-                    .as_ref()
-                {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                let buffer = attrs.pending().buffer.as_ref();
+                if buffer.is_some() {
+                    states.cached_state
+                        .get::<smithay::wayland::presentation::PresentationFeedbackCachedState>()
+                        .pending().replaces_buffer = true;
+                }
+                match buffer {
                     Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).cloned().ok(),
                     _ => None,
                 }

@@ -3690,39 +3690,47 @@ impl BuntState {
         }
         let (queued, states) = match rendered {
             Ok(frame) => {
-                let mut feedback = OutputPresentationFeedback::new(&output);
-                let primary = |wl: &WlSurface, _: &SurfaceData| {
-                    frame.states.element_was_presented(wl).then(|| output.clone())
-                };
-                let flags = |wl: &WlSurface, _: &SurfaceData| {
-                    surface_presentation_feedback_flags_from_states(wl, &frame.states)
-                };
-                for window in self.space.elements() {
-                    window.take_presentation_feedback(&mut feedback, primary, flags);
-                }
-                for layer in layer_map_for_output(&output).layers() {
-                    layer.take_presentation_feedback(&mut feedback, primary, flags);
-                }
-                if let Some(lock) = self.session_lock.presented_surface(&output) {
-                    take_presentation_feedback_surface_tree(lock, &mut feedback, primary, flags);
-                }
-                if let CursorImageStatus::Surface(cursor) = &self.cursor_status {
-                    take_presentation_feedback_surface_tree(cursor, &mut feedback, primary, flags);
-                }
-                if let Some(icon) = &self.dnd_icon {
-                    take_presentation_feedback_surface_tree(&icon.surface, &mut feedback, primary, flags);
-                }
-                let empty = frame.is_empty;
+                // Do not consume a spanning window's callbacks on an empty
+                // output. The scanout decision belongs to the actual frame.
+                let feedback = (!frame.is_empty).then(|| {
+                    let mut feedback = OutputPresentationFeedback::new(&output);
+                    let primary = |wl: &WlSurface, data: &SurfaceData| {
+                        let selected = update_surface_primary_scanout_output(
+                            wl, &output, data, &frame.states, default_primary_scanout_output_compare,
+                        );
+                        selected.filter(|_| frame.states.element_was_presented(wl))
+                    };
+                    let flags = |wl: &WlSurface, _: &SurfaceData| {
+                        surface_presentation_feedback_flags_from_states(wl, &frame.states)
+                    };
+                    for window in self.space.elements() {
+                        window.take_presentation_feedback(&mut feedback, primary, flags);
+                    }
+                    for layer in layer_map_for_output(&output).layers() {
+                        layer.take_presentation_feedback(&mut feedback, primary, flags);
+                    }
+                    if let Some(lock) = self.session_lock.presented_surface(&output) {
+                        take_presentation_feedback_surface_tree(lock, &mut feedback, primary, flags);
+                    }
+                    if let CursorImageStatus::Surface(cursor) = &self.cursor_status {
+                        take_presentation_feedback_surface_tree(cursor, &mut feedback, primary, flags);
+                    }
+                    if let Some(icon) = &self.dnd_icon {
+                        take_presentation_feedback_surface_tree(&icon.surface, &mut feedback, primary, flags);
+                    }
+                    feedback
+                });
                 let states = frame.states;
                 let refresh = surface.frame_interval(false);
-                let queued = !empty
-                    && match surface.compositor.queue_frame(Some((feedback, refresh))) {
+                let queued = feedback.is_some_and(|feedback| {
+                    match surface.compositor.queue_frame(Some((feedback, refresh))) {
                         Ok(()) => true,
                         Err(err) => {
                             tracing::warn!("failed to queue frame: {err:?}");
                             false
                         }
-                    };
+                    }
+                });
                 (queued, Some(states))
             }
             Err(err) => {
@@ -3746,7 +3754,7 @@ impl BuntState {
             surface.idle_frames = surface.idle_frames.saturating_add(1);
         }
         let idle_frames = surface.idle_frames;
-        if let Some(states) = &states {
+        if !queued && let Some(states) = &states {
             self.note_visible_surfaces(&output, states);
         }
         // 잠긴 장면을 모든 화면에 낸 뒤에야 잠금 화면에 잠겼다고 알린다 (session_lock.rs)

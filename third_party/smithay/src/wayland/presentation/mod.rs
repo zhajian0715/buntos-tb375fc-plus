@@ -295,6 +295,8 @@ impl PresentationFeedbackCallback {
 pub struct PresentationFeedbackCachedState {
     /// Holds the registered presentation feedbacks
     pub callbacks: Vec<PresentationFeedbackCallback>,
+    /// Set by the compositor on pending buffer attach/detach, before commit.
+    pub replaces_buffer: bool,
 }
 
 impl PresentationFeedbackCachedState {
@@ -316,6 +318,7 @@ impl Cacheable for PresentationFeedbackCachedState {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         PresentationFeedbackCachedState {
             callbacks: std::mem::take(&mut self.callbacks),
+            replaces_buffer: std::mem::take(&mut self.replaces_buffer),
         }
     }
 
@@ -324,9 +327,12 @@ impl Cacheable for PresentationFeedbackCachedState {
         // exit early. This is important for commits on a subsurface tree
         // where we might end up merging the state multiple times which
         // would override the callbacks without this check.
-        if self.callbacks.is_empty() {
+        if self.callbacks.is_empty() && !self.replaces_buffer {
             return;
         }
+        // Preserve the marker across synchronized subsurface cache merges.
+        // Only supersede feedback once the replacement actually takes effect.
+        into.replaces_buffer |= self.replaces_buffer;
 
         // discard unprocessed callbacks as defined by the spec
         // ...the user did not see the content update because it was superseded...

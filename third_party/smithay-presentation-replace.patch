@@ -1,0 +1,20 @@
+--- a/src/wayland/presentation/mod.rs
++++ b/src/wayland/presentation/mod.rs
+@@ -297,2 +297,4 @@
+     pub callbacks: Vec<PresentationFeedbackCallback>,
++    /// Set by the compositor on pending buffer attach/detach, before commit.
++    pub replaces_buffer: bool,
+ }
+@@ -318,2 +320,3 @@
+             callbacks: std::mem::take(&mut self.callbacks),
++            replaces_buffer: std::mem::take(&mut self.replaces_buffer),
+         }
+@@ -326,4 +329,7 @@
+         // would override the callbacks without this check.
+-        if self.callbacks.is_empty() {
++        if self.callbacks.is_empty() && !self.replaces_buffer {
+             return;
+         }
++        // Preserve the marker across synchronized subsurface cache merges.
++        // Only supersede feedback once the replacement actually takes effect.
++        into.replaces_buffer |= self.replaces_buffer;
