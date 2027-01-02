@@ -49,12 +49,156 @@ const PILL_HIT_W: i32 = 18;
 const PILL_HIT_H: i32 = 84;
 /// Floating orb dimensions.
 const ORB_SIZE: i32 = 44;
-/// Radial workflow fan panel dimensions.
-const RADIAL_W: i32 = 248;
-const RADIAL_H: i32 = 228;
+/// Radial curved 6-sector fan geometry (logical px).
+const FAN_INNER_R: f64 = 44.0;
+const FAN_OUTER_R: f64 = 132.0;
+const FAN_PADDING: f64 = 12.0;
+const FAN_SWEEP_DEG: f64 = 170.0;
+const FAN_MAX_SECTORS: usize = 6;
+const FAN_W: i32 = 200; // (132 + 44 + 2 * 12)
+const FAN_H: i32 = 288; // 2 * (132 + 12)
+const FAN_FOOTER_H: i32 = 40;
+const FAN_FOOTER_GAP: i32 = 6;
+const FAN_STROKE_OUTER_SLOP: f64 = 28.0;
+const FAN_TAP_OUTER_SLOP: f64 = 12.0;
 const MARGIN_X: i32 = 10;
 const MARGIN_TOP: i32 = 40;
 const MARGIN_BOTTOM: i32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RadialFanGeometry {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// Fan center in screen/canvas coordinates.
+    pub center_x: f64,
+    pub center_y: f64,
+    /// Fan center in `DrawingArea` local coordinates.
+    pub local_cx: f64,
+    pub local_cy: f64,
+    /// Scaled inner/outer radii that always fit within `(w, h)` even on short displays.
+    pub inner_r: f64,
+    pub outer_r: f64,
+    pub side: HandAnchor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RadialHit {
+    Center,
+    Sector(usize),
+    Outside,
+}
+
+/// Compute the `(start_rad, end_rad)` Cairo arc angles (`start_rad < end_rad`, clockwise)
+/// for sector `idx` (`0..count`), ordered top-to-bottom on both Left and Right hands.
+pub(crate) fn sector_angle_bounds(side: HandAnchor, idx: usize, count: usize) -> (f64, f64) {
+    let n = count.clamp(1, FAN_MAX_SECTORS) as f64;
+    let sweep = FAN_SWEEP_DEG.to_radians();
+    let step = sweep / n;
+    let i = (idx.min(count.saturating_sub(1))) as f64;
+    match side {
+        HandAnchor::Left => {
+            let top = -(FAN_SWEEP_DEG * 0.5).to_radians();
+            let a0 = top + i * step;
+            (a0, a0 + step)
+        }
+        HandAnchor::Right => {
+            let top = (180.0 + FAN_SWEEP_DEG * 0.5).to_radians();
+            let a1 = top - i * step;
+            (a1 - step, a1)
+        }
+    }
+}
+
+/// Compute the curved 6-sector radial fan bounding box and center anchored near `(anchor_side, anchor_y_px)`.
+pub(crate) fn compute_radial_fan_geometry(
+    screen: (i32, i32),
+    anchor_side: HandAnchor,
+    anchor_y_px: i32,
+) -> RadialFanGeometry {
+    let (sw, sh) = (screen.0.max(320), screen.1.max(320));
+    let w = FAN_W.min((sw - 2 * MARGIN_X).max(160));
+    let h = FAN_H.min((sh - MARGIN_TOP - MARGIN_BOTTOM - FAN_FOOTER_H - FAN_FOOTER_GAP).max(180));
+    // Derive inner/outer radii from available bounds so short displays never clip sectors
+    let scale_h = (f64::from(h) - 2.0 * FAN_PADDING) / (2.0 * (FAN_OUTER_R + 4.0));
+    let scale_w = (f64::from(w) - 2.0 * FAN_PADDING) / (FAN_OUTER_R + 4.0 + FAN_INNER_R);
+    let scale = scale_h.min(scale_w).clamp(0.45, 1.0);
+    let outer_r = (FAN_OUTER_R * scale).clamp(56.0, FAN_OUTER_R);
+    let inner_r = (FAN_INNER_R * scale).clamp(22.0, FAN_INNER_R);
+    let (origin_x, local_cx) = match anchor_side {
+        HandAnchor::Left => (MARGIN_X, (inner_r + FAN_PADDING).min(f64::from(w) * 0.35)),
+        HandAnchor::Right => {
+            let ox = (sw - MARGIN_X - w).max(MARGIN_X);
+            let lcx = (f64::from(w) - inner_r - FAN_PADDING).max(f64::from(w) * 0.65);
+            (ox, lcx)
+        }
+    };
+    let max_y = (sh - h - FAN_FOOTER_H - FAN_FOOTER_GAP - MARGIN_BOTTOM).max(MARGIN_TOP);
+    let origin_y = (anchor_y_px - h / 2).clamp(MARGIN_TOP, max_y);
+    let local_cy = f64::from(h) * 0.5;
+    RadialFanGeometry {
+        origin_x,
+        origin_y,
+        w,
+        h,
+        center_x: f64::from(origin_x) + local_cx,
+        center_y: f64::from(origin_y) + local_cy,
+        local_cx,
+        local_cy,
+        inner_r,
+        outer_r,
+        side: anchor_side,
+    }
+}
+
+/// Hit-test a screen/canvas point `(x, y)` against the curved radial fan.
+pub(crate) fn hit_test_radial_sector(
+    geom: RadialFanGeometry,
+    count: usize,
+    x: f64,
+    y: f64,
+    outer_slop: f64,
+) -> RadialHit {
+    if !x.is_finite() || !y.is_finite() {
+        return RadialHit::Outside;
+    }
+    let dx = x - geom.center_x;
+    let dy = y - geom.center_y;
+    let dist = dx.hypot(dy);
+    if dist < geom.inner_r {
+        return RadialHit::Center;
+    }
+    let n = count.min(FAN_MAX_SECTORS);
+    if n == 0 || dist > geom.outer_r + outer_slop.max(0.0) {
+        return RadialHit::Outside;
+    }
+    let angle = dy.atan2(dx);
+    let sweep = FAN_SWEEP_DEG.to_radians();
+    let rel = match geom.side {
+        HandAnchor::Left => angle - (-(FAN_SWEEP_DEG * 0.5).to_radians()),
+        HandAnchor::Right => {
+            let norm = if angle < 0.0 {
+                angle + std::f64::consts::TAU
+            } else {
+                angle
+            };
+            (180.0 + FAN_SWEEP_DEG * 0.5).to_radians() - norm
+        }
+    };
+    if rel < 0.0 || rel > sweep {
+        return RadialHit::Outside;
+    }
+    let idx = ((rel / sweep) * (n as f64)).floor() as usize;
+    RadialHit::Sector(idx.min(n - 1))
+}
+
+fn rect_contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= f64::from(r.x)
+        && x <= f64::from(r.x + r.w)
+        && y >= f64::from(r.y)
+        && y <= f64::from(r.y + r.h)
+}
 
 const RELOAD_DEBOUNCE_MS: u64 = 150;
 const SAVE_DEBOUNCE_MS: u64 = 320;
@@ -123,27 +267,18 @@ pub(crate) fn compute_handle_rect(
     }
 }
 
-/// Compute the radial workflow fan rect anchored near `(anchor_side, anchor_y_px)`.
+/// Compute the radial workflow fan bounding rect anchored near `(anchor_side, anchor_y_px)`.
 pub(crate) fn compute_radial_rect(
     screen: (i32, i32),
     anchor_side: HandAnchor,
     anchor_y_px: i32,
 ) -> Rect {
-    let (sw, sh) = (screen.0.max(320), screen.1.max(320));
-    let w = RADIAL_W.min((sw - 2 * MARGIN_X).max(200));
-    let h = RADIAL_H.min((sh - MARGIN_TOP - MARGIN_BOTTOM).max(160));
-    let raw_x = match anchor_side {
-        HandAnchor::Left => PILL_HIT_W + 12,
-        HandAnchor::Right => sw - PILL_HIT_W - 12 - w,
-    };
-    let raw_y = anchor_y_px - h / 2;
-    let max_x = (sw - w - MARGIN_X).max(MARGIN_X);
-    let max_y = (sh - h - MARGIN_BOTTOM).max(MARGIN_TOP);
+    let g = compute_radial_fan_geometry(screen, anchor_side, anchor_y_px);
     Rect {
-        x: raw_x.clamp(MARGIN_X, max_x),
-        y: raw_y.clamp(MARGIN_TOP, max_y),
-        w,
-        h,
+        x: g.origin_x,
+        y: g.origin_y,
+        w: g.w,
+        h: g.h,
     }
 }
 
@@ -403,11 +538,24 @@ fn morph_name(m: PersistentMorph) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureMode {
+    None,
+    PillHandle,
+    OrbHandle,
+    RadialStroke,
+    RadialTap,
+}
+
 struct RadialUi {
-    container: gtk::Box,
+    fan_host: gtk::Fixed,
+    fan_area: gtk::DrawingArea,
+    sector_labels: [gtk::Label; FAN_MAX_SECTORS],
+    hub_label: gtk::Label,
+    footer: gtk::Box,
+    overflow_box: gtk::Box,
     morph_btn: gtk::Button,
     close_btn: gtk::Button,
-    flow: gtk::FlowBox,
 }
 
 struct Inner {
@@ -420,12 +568,22 @@ struct Inner {
     clipboard: ClipboardHistory,
     cfg: RefCell<TabletUxConfig>,
     radial_open: Cell<bool>,
+    radial_tap_mode: Cell<bool>,
     radial_anchor: Cell<(HandAnchor, i32)>,
+    fan_geom: Cell<Option<RadialFanGeometry>>,
+    hovered_sector: Cell<Option<usize>>,
+    frozen_items: RefCell<Vec<ShortcutItem>>,
+    frozen_side: Cell<HandAnchor>,
+    gesture_mode: Cell<GestureMode>,
+    active_sequence: RefCell<Option<gdk::EventSequence>>,
+    stroke_moved: Cell<bool>,
+    pending_reload_sync: Cell<bool>,
     handle_rect: Cell<Option<Rect>>,
     radial_rect: Cell<Option<Rect>>,
+    footer_rect: Cell<Option<Rect>>,
     drag_origin: Cell<(f64, f64)>,
+    drag_start_px: Cell<(f64, f64)>,
     drag_moved: Cell<bool>,
-    hold_opened: Cell<bool>,
     hold_timer: RefCell<Option<glib::SourceId>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
     save_dirty: Cell<bool>,
@@ -453,13 +611,14 @@ impl TabletUx {
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
 
-        // Edge Pill hit target wrapping a sleek 6×72 px visual pill
+        // Edge Pill visual handle (single GestureDrag lives on stable `canvas`)
         let pill_hit = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .width_request(PILL_HIT_W)
             .height_request(PILL_HIT_H)
+            .can_target(false)
             .css_classes(["tablet-ux-pill-hit"])
             .build();
         let pill_bar = gtk::Box::builder()
@@ -467,18 +626,20 @@ impl TabletUx {
             .valign(gtk::Align::Center)
             .width_request(6)
             .height_request(72)
+            .can_target(false)
             .css_classes(["tablet-ux-pill"])
             .build();
         pill_hit.append(&pill_bar);
         canvas.put(&pill_hit, 0.0, 0.0);
 
-        // Draggable Floating Orb (44×44 px)
+        // Draggable Floating Orb (44×44 px, single GestureDrag lives on stable `canvas`)
         let orb_btn = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .width_request(ORB_SIZE)
             .height_request(ORB_SIZE)
+            .can_target(false)
             .css_classes(["tablet-ux-orb"])
             .visible(false)
             .build();
@@ -488,12 +649,14 @@ impl TabletUx {
             .vexpand(true)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
+            .can_target(false)
             .build();
         orb_btn.append(&orb_label);
         canvas.put(&orb_btn, 0.0, 0.0);
 
         let radial_ui = build_radial_ui();
-        canvas.put(&radial_ui.container, 0.0, 0.0);
+        canvas.put(&radial_ui.fan_host, 0.0, 0.0);
+        canvas.put(&radial_ui.footer, 0.0, 0.0);
 
         let window = crate::layer_window(app, NAMESPACE);
         window.set_layer(Layer::Overlay);
@@ -504,6 +667,8 @@ impl TabletUx {
         }
         window.set_child(Some(&canvas));
 
+        let initial_items = cfg.persistent.radial_items.clone();
+        let initial_side = cfg.persistent.side;
         let ux = Self(Rc::new(Inner {
             window,
             canvas,
@@ -514,12 +679,22 @@ impl TabletUx {
             clipboard: clipboard.clone(),
             cfg: RefCell::new(cfg),
             radial_open: Cell::new(false),
-            radial_anchor: Cell::new((HandAnchor::Right, 560)),
+            radial_tap_mode: Cell::new(false),
+            radial_anchor: Cell::new((initial_side, 560)),
+            fan_geom: Cell::new(None),
+            hovered_sector: Cell::new(None),
+            frozen_items: RefCell::new(initial_items),
+            frozen_side: Cell::new(initial_side),
+            gesture_mode: Cell::new(GestureMode::None),
+            active_sequence: RefCell::new(None),
+            stroke_moved: Cell::new(false),
+            pending_reload_sync: Cell::new(false),
             handle_rect: Cell::new(None),
             radial_rect: Cell::new(None),
+            footer_rect: Cell::new(None),
             drag_origin: Cell::new((0.0, 0.0)),
+            drag_start_px: Cell::new((0.0, 0.0)),
             drag_moved: Cell::new(false),
-            hold_opened: Cell::new(false),
             hold_timer: RefCell::default(),
             reload_timer: RefCell::default(),
             save_dirty: Cell::new(false),
@@ -532,6 +707,7 @@ impl TabletUx {
             last_css_error: RefCell::default(),
         }));
 
+        ux.wire_fan_drawing();
         ux.wire_gestures();
         ux.wire_osk_hooks();
         ux.wire_lock_screen_guard();
@@ -608,19 +784,25 @@ impl TabletUx {
         let weak_geom = Rc::downgrade(&self.0);
         let id_geom = monitor.connect_geometry_notify(move |_| {
             if let Some(inner) = weak_geom.upgrade() {
-                TabletUx(inner).sync_layout();
+                let ux = TabletUx(inner);
+                ux.cancel_active_gesture();
+                ux.sync_layout();
             }
         });
         let weak_w = Rc::downgrade(&self.0);
         let id_w = monitor.connect_width_mm_notify(move |_| {
             if let Some(inner) = weak_w.upgrade() {
-                TabletUx(inner).sync_layout();
+                let ux = TabletUx(inner);
+                ux.cancel_active_gesture();
+                ux.sync_layout();
             }
         });
         let weak_h = Rc::downgrade(&self.0);
         let id_h = monitor.connect_height_mm_notify(move |_| {
             if let Some(inner) = weak_h.upgrade() {
-                TabletUx(inner).sync_layout();
+                let ux = TabletUx(inner);
+                ux.cancel_active_gesture();
+                ux.sync_layout();
             }
         });
         self.0
@@ -659,6 +841,7 @@ impl TabletUx {
                 let id_hotplug = monitors.connect_items_changed(move |_, _, _, _| {
                     if let Some(inner) = weak_hotplug.upgrade() {
                         let ux = TabletUx(inner);
+                        ux.cancel_active_gesture();
                         ux.reconcile_active_monitor();
                         ux.sync_layout();
                     }
@@ -670,13 +853,16 @@ impl TabletUx {
             let weak_scale = weak.clone();
             surface.connect_scale_notify(move |_| {
                 if let Some(inner) = weak_scale.upgrade() {
-                    TabletUx(inner).sync_layout();
+                    let ux = TabletUx(inner);
+                    ux.cancel_active_gesture();
+                    ux.sync_layout();
                 }
             });
             let weak_enter = weak.clone();
             surface.connect_enter_monitor(move |_, monitor| {
                 if let Some(inner) = weak_enter.upgrade() {
                     let ux = TabletUx(inner);
+                    ux.cancel_active_gesture();
                     ux.track_monitor_geometry(monitor);
                     ux.sync_layout();
                 }
@@ -685,6 +871,7 @@ impl TabletUx {
             surface.connect_leave_monitor(move |_, _| {
                 if let Some(inner) = weak_leave.upgrade() {
                     let ux = TabletUx(inner);
+                    ux.cancel_active_gesture();
                     ux.reconcile_active_monitor();
                     ux.sync_layout();
                 }
@@ -706,33 +893,438 @@ impl TabletUx {
         });
     }
 
-    fn wire_gestures(&self) {
-        // Click outside radial fan dismisses it
-        let bg_click = gtk::GestureClick::new();
+    fn wire_fan_drawing(&self) {
         let weak = Rc::downgrade(&self.0);
-        bg_click.connect_pressed(move |_, _, x, y| {
+        self.0.radial_ui.fan_area.set_draw_func(move |_, cr, _w, _h| {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if !inner.radial_open.get() {
+            let Some(geom) = inner.fan_geom.get() else {
+                return;
+            };
+            let count = inner.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+            if count == 0 {
                 return;
             }
-            if let Some(rr) = inner.radial_rect.get() {
-                let inside = x >= f64::from(rr.x)
-                    && x <= f64::from(rr.x + rr.w)
-                    && y >= f64::from(rr.y)
-                    && y <= f64::from(rr.y + rr.h);
-                if !inside {
-                    TabletUx(inner).close_radial();
+            let hovered = inner.hovered_sector.get();
+            let cx = geom.local_cx;
+            let cy = geom.local_cy;
+            let gap = 0.022_f64;
+
+            for i in 0..count {
+                let (a0, a1) = sector_angle_bounds(geom.side, i, count);
+                let s0 = a0 + gap * 0.5;
+                let s1 = (a1 - gap * 0.5).max(s0 + 0.02);
+                let is_hot = hovered == Some(i);
+                let outer_r = if is_hot { geom.outer_r + 3.0 } else { geom.outer_r };
+
+                cr.new_path();
+                cr.arc(cx, cy, outer_r, s0, s1);
+                cr.arc_negative(cx, cy, geom.inner_r + 3.0, s1, s0);
+                cr.close_path();
+
+                if is_hot {
+                    cr.set_source_rgba(0.18, 0.52, 0.98, 0.94);
+                } else {
+                    cr.set_source_rgba(0.10, 0.12, 0.16, 0.88);
+                }
+                let _ = cr.fill_preserve();
+
+                if is_hot {
+                    cr.set_source_rgba(0.75, 0.89, 1.0, 0.85);
+                    cr.set_line_width(1.6);
+                } else {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+                    cr.set_line_width(1.0);
+                }
+                let _ = cr.stroke();
+            }
+
+            // Center hub circle
+            cr.new_path();
+            cr.arc(cx, cy, (geom.inner_r - 4.0).max(16.0), 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(0.08, 0.10, 0.14, 0.93);
+            let _ = cr.fill_preserve();
+            if hovered.is_some() {
+                cr.set_source_rgba(0.32, 0.65, 1.0, 0.92);
+                cr.set_line_width(2.0);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
+                cr.set_line_width(1.2);
+            }
+            let _ = cr.stroke();
+        });
+    }
+
+    fn wire_gestures(&self) {
+        // Single GestureDrag on stable `canvas` so hiding handle via opacity never cancels the stroke
+        let drag = gtk::GestureDrag::new();
+
+        let weak_begin = Rc::downgrade(&self.0);
+        drag.connect_drag_begin(move |gesture, start_x, start_y| {
+            let Some(inner) = weak_begin.upgrade() else {
+                return;
+            };
+            let ux = TabletUx(inner);
+            ux.cancel_hold_timer();
+            if ux.0.clipboard.action_locked() {
+                ux.0.gesture_mode.set(GestureMode::None);
+                ux.0.active_sequence.replace(None);
+                return;
+            }
+            let seq = gesture.current_sequence();
+            let fresh_press = gesture
+                .last_event(seq.as_ref())
+                .is_some_and(|ev| is_fresh_press_event(ev.event_type()));
+            if !fresh_press {
+                // Reject GTK4 TouchUpdate/MotionNotify re-recognition of a surviving finger
+                // after an earlier second-finger recognition break.
+                ux.0.gesture_mode.set(GestureMode::None);
+                ux.0.active_sequence.replace(None);
+                return;
+            }
+            ux.0.active_sequence.replace(seq);
+            ux.0.drag_start_px.set((start_x, start_y));
+            ux.0.drag_moved.set(false);
+            ux.0.stroke_moved.set(false);
+
+            if ux.0.radial_open.get() {
+                // Route clicks on actual Tap Mode footer widgets directly to GTK buttons
+                if ux.0.radial_tap_mode.get() {
+                    let footer_widget = ux.0.radial_ui.footer.clone().upcast::<gtk::Widget>();
+                    let hit_footer = ux
+                        .0
+                        .canvas
+                        .pick(start_x, start_y, gtk::PickFlags::DEFAULT)
+                        .is_some_and(|w| w == footer_widget || w.is_ancestor(&footer_widget))
+                        || ux
+                            .0
+                            .footer_rect
+                            .get()
+                            .is_some_and(|fr| rect_contains(fr, start_x, start_y));
+                    if hit_footer {
+                        ux.0.gesture_mode.set(GestureMode::None);
+                        ux.0.active_sequence.replace(None);
+                        return;
+                    }
+                }
+                if let Some(geom) = ux.0.fan_geom.get() {
+                    let count = ux.0.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+                    match hit_test_radial_sector(geom, count, start_x, start_y, FAN_TAP_OUTER_SLOP) {
+                        RadialHit::Sector(idx) => {
+                            ux.0.gesture_mode.set(GestureMode::RadialTap);
+                            ux.set_hovered_sector(Some(idx));
+                        }
+                        RadialHit::Center => {
+                            ux.0.gesture_mode.set(GestureMode::RadialTap);
+                            ux.set_hovered_sector(None);
+                        }
+                        RadialHit::Outside => {
+                            ux.0.gesture_mode.set(GestureMode::None);
+                            ux.0.active_sequence.replace(None);
+                            ux.close_radial();
+                        }
+                    }
+                } else {
+                    ux.0.gesture_mode.set(GestureMode::None);
+                    ux.0.active_sequence.replace(None);
+                    ux.close_radial();
+                }
+                return;
+            }
+
+            let Some(hr) = ux.0.handle_rect.get() else {
+                ux.0.gesture_mode.set(GestureMode::None);
+                ux.0.active_sequence.replace(None);
+                return;
+            };
+            if !rect_contains(hr, start_x, start_y) {
+                ux.0.gesture_mode.set(GestureMode::None);
+                ux.0.active_sequence.replace(None);
+                return;
+            }
+
+            let (morph, side, ox, oy, hold_ms, items) = {
+                let cfg = ux.0.cfg.borrow();
+                (
+                    cfg.persistent.morph,
+                    cfg.persistent.side,
+                    cfg.persistent.orb_x_ratio,
+                    cfg.persistent.y_ratio,
+                    u64::from(cfg.persistent.hold_ms),
+                    cfg.persistent.radial_items.clone(),
+                )
+            };
+            ux.0.drag_origin.set((ox, oy));
+            ux.0.frozen_side.set(side);
+            ux.0.frozen_items.replace(items);
+            ux.0.gesture_mode.set(match morph {
+                PersistentMorph::FloatingOrb => GestureMode::OrbHandle,
+                PersistentMorph::EdgePill => GestureMode::PillHandle,
+                PersistentMorph::Hidden => GestureMode::None,
+            });
+            if ux.0.gesture_mode.get() == GestureMode::None {
+                ux.0.active_sequence.replace(None);
+                return;
+            }
+
+            let weak_hold = Rc::downgrade(&ux.0);
+            let timer = glib::timeout_add_local_once(Duration::from_millis(hold_ms), move || {
+                if let Some(inner) = weak_hold.upgrade() {
+                    inner.hold_timer.borrow_mut().take();
+                    if !inner.drag_moved.get()
+                        && !inner.clipboard.action_locked()
+                        && matches!(
+                            inner.gesture_mode.get(),
+                            GestureMode::PillHandle | GestureMode::OrbHandle
+                        )
+                    {
+                        let ux = TabletUx(inner);
+                        ux.enter_one_stroke_radial(start_y.round() as i32, false);
+                    }
+                }
+            });
+            ux.0.hold_timer.replace(Some(timer));
+        });
+
+        let weak_upd = Rc::downgrade(&self.0);
+        drag.connect_drag_update(move |_, dx, dy| {
+            let Some(inner) = weak_upd.upgrade() else {
+                return;
+            };
+            let ux = TabletUx(inner);
+            if ux.0.clipboard.action_locked() || !dx.is_finite() || !dy.is_finite() {
+                return;
+            }
+            let (sx, sy) = ux.0.drag_start_px.get();
+            let (cur_x, cur_y) = (sx + dx, sy + dy);
+
+            match ux.0.gesture_mode.get() {
+                GestureMode::None => {}
+                GestureMode::RadialStroke => {
+                    if dx.hypot(dy) >= DRAG_SLOP_PX {
+                        ux.0.stroke_moved.set(true);
+                    }
+                    if !ux.0.stroke_moved.get() {
+                        return;
+                    }
+                    if let Some(geom) = ux.0.fan_geom.get() {
+                        let count = ux.0.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+                        let hit = hit_test_radial_sector(
+                            geom,
+                            count,
+                            cur_x,
+                            cur_y,
+                            FAN_STROKE_OUTER_SLOP,
+                        );
+                        ux.set_hovered_sector(match hit {
+                            RadialHit::Sector(idx) => Some(idx),
+                            _ => None,
+                        });
+                    }
+                }
+                GestureMode::RadialTap => {
+                    if let Some(geom) = ux.0.fan_geom.get() {
+                        let count = ux.0.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+                        let hit = hit_test_radial_sector(
+                            geom,
+                            count,
+                            cur_x,
+                            cur_y,
+                            FAN_TAP_OUTER_SLOP,
+                        );
+                        ux.set_hovered_sector(match hit {
+                            RadialHit::Sector(idx) => Some(idx),
+                            _ => None,
+                        });
+                    }
+                }
+                GestureMode::OrbHandle => {
+                    if dx.hypot(dy) < DRAG_SLOP_PX {
+                        return;
+                    }
+                    ux.0.drag_moved.set(true);
+                    ux.cancel_hold_timer();
+                    let (sw, sh) = monitor_size(&ux.0.window).unwrap_or((1472, 920));
+                    let (start_x, start_y) = ux.0.drag_origin.get();
+                    let avail_x = f64::from((sw - ORB_SIZE - 2 * MARGIN_X).max(1));
+                    let avail_y = f64::from((sh - ORB_SIZE - MARGIN_TOP - MARGIN_BOTTOM).max(1));
+                    let next_x = (start_x + dx / avail_x).clamp(0.04, 0.96);
+                    let next_y = (start_y + dy / avail_y).clamp(0.15, 0.88);
+                    {
+                        let mut cfg = ux.0.cfg.borrow_mut();
+                        cfg.persistent.orb_x_ratio = next_x;
+                        cfg.persistent.y_ratio = next_y;
+                    }
+                    ux.sync_layout();
+                    ux.schedule_save();
+                }
+                GestureMode::PillHandle => {
+                    if dx.hypot(dy) < DRAG_SLOP_PX {
+                        return;
+                    }
+                    ux.0.drag_moved.set(true);
+                    ux.cancel_hold_timer();
+                    let side = ux.0.frozen_side.get();
+                    let inward = match side {
+                        HandAnchor::Left => dx,
+                        HandAnchor::Right => -dx,
+                    };
+                    if inward >= EDGE_PULL_OPEN_PX {
+                        ux.enter_one_stroke_radial(sy.round() as i32, true);
+                        if let Some(geom) = ux.0.fan_geom.get() {
+                            let count = ux.0.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+                            let hit = hit_test_radial_sector(
+                                geom,
+                                count,
+                                cur_x,
+                                cur_y,
+                                FAN_STROKE_OUTER_SLOP,
+                            );
+                            ux.set_hovered_sector(match hit {
+                                RadialHit::Sector(idx) => Some(idx),
+                                _ => None,
+                            });
+                        }
+                        return;
+                    }
+                    let (_sw, sh) = monitor_size(&ux.0.window).unwrap_or((1472, 920));
+                    let (_start_x, start_y) = ux.0.drag_origin.get();
+                    let avail_y = f64::from((sh - PILL_HIT_H - MARGIN_TOP - MARGIN_BOTTOM).max(1));
+                    let next_y = (start_y + dy / avail_y).clamp(0.15, 0.88);
+                    ux.0.cfg.borrow_mut().persistent.y_ratio = next_y;
+                    ux.sync_layout();
+                    ux.schedule_save();
                 }
             }
         });
-        self.0.canvas.add_controller(bg_click);
 
-        // EdgePill drag + hold gesture
-        self.attach_handle_gesture(&self.0.pill_hit, false);
-        // FloatingOrb drag + hold gesture
-        self.attach_handle_gesture(&self.0.orb_btn, true);
+        let weak_end = Rc::downgrade(&self.0);
+        drag.connect_drag_end(move |gesture, dx, dy| {
+            let Some(inner) = weak_end.upgrade() else {
+                return;
+            };
+            let ux = TabletUx(inner);
+            ux.cancel_hold_timer();
+            let tracked_seq = ux.0.active_sequence.borrow_mut().take();
+            let genuine_release = gesture
+                .last_event(tracked_seq.as_ref())
+                .is_some_and(|ev| is_genuine_release_event(ev.event_type()));
+            let (sx, sy) = ux.0.drag_start_px.get();
+            let (end_x, end_y) = (sx + dx, sy + dy);
+            let mode = ux.0.gesture_mode.replace(GestureMode::None);
+            let moved_in_stroke = ux.0.stroke_moved.replace(false);
+
+            if !genuine_release {
+                // Recognition broken (e.g. second finger touch-begin): cancel cleanly, never commit
+                ux.set_hovered_sector(None);
+                if mode == GestureMode::RadialStroke {
+                    ux.close_radial();
+                } else {
+                    ux.0.pill_hit.set_opacity(1.0);
+                    ux.0.orb_btn.set_opacity(1.0);
+                    ux.update_hub_label();
+                }
+                ux.flush_pending_reload();
+                return;
+            }
+
+            match mode {
+                GestureMode::None => {}
+                GestureMode::RadialStroke => {
+                    if !moved_in_stroke {
+                        // Stationary long-press release (within slop) -> pin open in Tap Mode
+                        ux.0.radial_tap_mode.set(true);
+                        ux.set_hovered_sector(None);
+                        ux.update_hub_label();
+                        ux.sync_layout();
+                    } else if let Some(geom) = ux.0.fan_geom.get() {
+                        let count = ux.0.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+                        match hit_test_radial_sector(
+                            geom,
+                            count,
+                            end_x,
+                            end_y,
+                            FAN_STROKE_OUTER_SLOP,
+                        ) {
+                            RadialHit::Sector(idx) => {
+                                let action = ux
+                                    .0
+                                    .frozen_items
+                                    .borrow()
+                                    .get(idx)
+                                    .map(|item| item.action.clone());
+                                ux.close_radial();
+                                if let (Some(action), Some(osk)) = (action, ux.0.osk.as_ref()) {
+                                    osk.execute_action(&action);
+                                }
+                            }
+                            RadialHit::Center => {
+                                // Release inside center deadzone -> stay open in Tap Mode with footer
+                                ux.0.radial_tap_mode.set(true);
+                                ux.set_hovered_sector(None);
+                                ux.update_hub_label();
+                                ux.sync_layout();
+                            }
+                            RadialHit::Outside => {
+                                ux.close_radial();
+                            }
+                        }
+                    } else {
+                        ux.close_radial();
+                    }
+                }
+                GestureMode::RadialTap => {
+                    if let Some(geom) = ux.0.fan_geom.get() {
+                        let count = ux.0.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+                        match hit_test_radial_sector(
+                            geom,
+                            count,
+                            end_x,
+                            end_y,
+                            FAN_TAP_OUTER_SLOP,
+                        ) {
+                            RadialHit::Sector(idx) => {
+                                let action = ux
+                                    .0
+                                    .frozen_items
+                                    .borrow()
+                                    .get(idx)
+                                    .map(|item| item.action.clone());
+                                ux.close_radial();
+                                if let (Some(action), Some(osk)) = (action, ux.0.osk.as_ref()) {
+                                    osk.execute_action(&action);
+                                }
+                            }
+                            RadialHit::Center => {
+                                ux.set_hovered_sector(None);
+                                ux.update_hub_label();
+                            }
+                            RadialHit::Outside => {
+                                ux.close_radial();
+                            }
+                        }
+                    } else {
+                        ux.close_radial();
+                    }
+                }
+                GestureMode::PillHandle | GestureMode::OrbHandle => {
+                    if !ux.0.drag_moved.get() {
+                        ux.open_radial_from_handle_tap();
+                    }
+                }
+            }
+            ux.flush_pending_reload();
+        });
+
+        let weak_cancel = Rc::downgrade(&self.0);
+        drag.connect_cancel(move |_, _| {
+            if let Some(inner) = weak_cancel.upgrade() {
+                TabletUx(inner).cancel_active_gesture();
+            }
+        });
+
+        self.0.canvas.add_controller(drag);
 
         // Radial morph toggle button (EdgePill <-> FloatingOrb)
         let weak = Rc::downgrade(&self.0);
@@ -749,6 +1341,7 @@ impl TabletUx {
                     };
                     cfg.save_persistent_section();
                 }
+                ux.rebuild_radial_items();
                 ux.sync_layout();
                 ux.write_status();
             }
@@ -760,119 +1353,6 @@ impl TabletUx {
                 TabletUx(inner).close_radial();
             }
         });
-    }
-
-    fn attach_handle_gesture(&self, widget: &gtk::Box, is_orb: bool) {
-        let drag = gtk::GestureDrag::new();
-
-        let weak_begin = Rc::downgrade(&self.0);
-        drag.connect_drag_begin(move |_, _, _| {
-            let Some(inner) = weak_begin.upgrade() else {
-                return;
-            };
-            let ux = TabletUx(inner);
-            if ux.0.clipboard.action_locked() {
-                return;
-            }
-            ux.0.drag_moved.set(false);
-            ux.0.hold_opened.set(false);
-            let (ox, oy) = {
-                let cfg = ux.0.cfg.borrow();
-                (cfg.persistent.orb_x_ratio, cfg.persistent.y_ratio)
-            };
-            ux.0.drag_origin.set((ox, oy));
-
-            let hold_ms = u64::from(ux.0.cfg.borrow().persistent.hold_ms);
-            ux.cancel_hold_timer();
-            let weak_hold = Rc::downgrade(&ux.0);
-            let timer = glib::timeout_add_local_once(Duration::from_millis(hold_ms), move || {
-                if let Some(inner) = weak_hold.upgrade() {
-                    inner.hold_timer.borrow_mut().take();
-                    if !inner.drag_moved.get() && !inner.clipboard.action_locked() {
-                        inner.hold_opened.set(true);
-                        TabletUx(inner).open_radial_from_handle();
-                    }
-                }
-            });
-            ux.0.hold_timer.replace(Some(timer));
-        });
-
-        let weak_upd = Rc::downgrade(&self.0);
-        drag.connect_drag_update(move |_, dx, dy| {
-            let Some(inner) = weak_upd.upgrade() else {
-                return;
-            };
-            let ux = TabletUx(inner);
-            if ux.0.clipboard.action_locked() || !dx.is_finite() || !dy.is_finite() {
-                return;
-            }
-            let dist = dx.hypot(dy);
-            if dist >= DRAG_SLOP_PX {
-                ux.0.drag_moved.set(true);
-                ux.cancel_hold_timer();
-            } else {
-                return;
-            }
-            let (sw, sh) = monitor_size(&ux.0.window).unwrap_or((1472, 920));
-            let (start_x, start_y) = ux.0.drag_origin.get();
-            if is_orb {
-                let avail_x = f64::from((sw - ORB_SIZE - 2 * MARGIN_X).max(1));
-                let avail_y = f64::from((sh - ORB_SIZE - MARGIN_TOP - MARGIN_BOTTOM).max(1));
-                let next_x = (start_x + dx / avail_x).clamp(0.04, 0.96);
-                let next_y = (start_y + dy / avail_y).clamp(0.15, 0.88);
-                {
-                    let mut cfg = ux.0.cfg.borrow_mut();
-                    cfg.persistent.orb_x_ratio = next_x;
-                    cfg.persistent.y_ratio = next_y;
-                }
-                ux.sync_layout();
-                ux.schedule_save();
-            } else {
-                let side = ux.0.cfg.borrow().persistent.side;
-                let inward = match side {
-                    HandAnchor::Left => dx,
-                    HandAnchor::Right => -dx,
-                };
-                if inward >= EDGE_PULL_OPEN_PX && !ux.0.radial_open.get() {
-                    ux.0.hold_opened.set(true);
-                    ux.open_radial_from_handle();
-                    return;
-                }
-                let avail_y = f64::from((sh - PILL_HIT_H - MARGIN_TOP - MARGIN_BOTTOM).max(1));
-                let next_y = (start_y + dy / avail_y).clamp(0.15, 0.88);
-                ux.0.cfg.borrow_mut().persistent.y_ratio = next_y;
-                ux.sync_layout();
-                ux.schedule_save();
-            }
-        });
-
-        let weak_end = Rc::downgrade(&self.0);
-        drag.connect_drag_end(move |_, _, _| {
-            let Some(inner) = weak_end.upgrade() else {
-                return;
-            };
-            let ux = TabletUx(inner);
-            ux.cancel_hold_timer();
-            if !ux.0.drag_moved.get() && !ux.0.hold_opened.get() {
-                if ux.0.radial_open.get() {
-                    ux.close_radial();
-                } else {
-                    ux.open_radial_from_handle();
-                }
-            }
-        });
-
-        let weak_cancel = Rc::downgrade(&self.0);
-        drag.connect_cancel(move |_, _| {
-            if let Some(inner) = weak_cancel.upgrade() {
-                let ux = TabletUx(inner);
-                ux.cancel_hold_timer();
-                ux.0.drag_moved.set(false);
-                ux.0.hold_opened.set(false);
-            }
-        });
-
-        widget.add_controller(drag);
     }
 
     fn cancel_hold_timer(&self) {
@@ -898,7 +1378,95 @@ impl TabletUx {
         self.0.save_timer.replace(Some(timer));
     }
 
-    fn open_radial_from_handle(&self) {
+    fn set_hovered_sector(&self, hovered: Option<usize>) {
+        if self.0.hovered_sector.replace(hovered) == hovered {
+            return;
+        }
+        for (i, lbl) in self.0.radial_ui.sector_labels.iter().enumerate() {
+            if hovered == Some(i) {
+                lbl.add_css_class("active");
+            } else {
+                lbl.remove_css_class("active");
+            }
+        }
+        self.update_hub_label();
+        self.0.radial_ui.fan_area.queue_draw();
+    }
+
+    fn update_hub_label(&self) {
+        let text = if let Some(idx) = self.0.hovered_sector.get() {
+            let items = self.0.frozen_items.borrow();
+            items
+                .get(idx)
+                .map(|it| {
+                    it.hint
+                        .as_deref()
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or(&it.label)
+                        .to_string()
+                })
+                .unwrap_or_else(|| "✦".to_string())
+        } else if self.0.radial_tap_mode.get() {
+            "✦".to_string()
+        } else {
+            "松手固定".to_string()
+        };
+        self.0.radial_ui.hub_label.set_label(&text);
+    }
+
+    fn cancel_active_gesture(&self) {
+        self.cancel_hold_timer();
+        self.0.active_sequence.replace(None);
+        let prev = self.0.gesture_mode.replace(GestureMode::None);
+        self.0.drag_moved.set(false);
+        self.0.stroke_moved.set(false);
+        self.set_hovered_sector(None);
+        if prev == GestureMode::RadialStroke {
+            self.close_radial();
+        } else {
+            self.0.pill_hit.set_opacity(1.0);
+            self.0.orb_btn.set_opacity(1.0);
+            self.update_hub_label();
+        }
+        self.flush_pending_reload();
+    }
+
+    fn flush_pending_reload(&self) {
+        if self.0.gesture_mode.get() == GestureMode::None
+            && self.0.pending_reload_sync.replace(false)
+        {
+            self.reload_from_disk();
+        }
+    }
+
+    fn enter_one_stroke_radial(&self, anchor_y_px: i32, already_moved: bool) {
+        if self.0.clipboard.action_locked() {
+            return;
+        }
+        let (sw, _sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
+        let side = if let Some(hr) = self.0.handle_rect.get() {
+            if hr.x + hr.w / 2 < sw / 2 {
+                HandAnchor::Left
+            } else {
+                HandAnchor::Right
+            }
+        } else {
+            self.0.frozen_side.get()
+        };
+        self.0.gesture_mode.set(GestureMode::RadialStroke);
+        self.0.stroke_moved.set(already_moved);
+        self.0.radial_anchor.set((side, anchor_y_px));
+        self.0.radial_tap_mode.set(false);
+        self.0.radial_open.set(true);
+        self.0.hovered_sector.set(None);
+        // Visually hide handle via opacity only — never set_visible(false) during active stroke
+        self.0.pill_hit.set_opacity(0.0);
+        self.0.orb_btn.set_opacity(0.0);
+        self.rebuild_radial_items();
+        self.sync_layout();
+    }
+
+    fn open_radial_from_handle_tap(&self) {
         if self.0.clipboard.action_locked() {
             return;
         }
@@ -912,7 +1480,10 @@ impl TabletUx {
             (side, hr.y + hr.h / 2)
         } else {
             let cfg = self.0.cfg.borrow();
-            (cfg.persistent.side, (f64::from(sh) * cfg.persistent.y_ratio).round() as i32)
+            (
+                cfg.persistent.side,
+                (f64::from(sh) * cfg.persistent.y_ratio).round() as i32,
+            )
         };
         self.open_radial_at(side, y_px);
     }
@@ -921,58 +1492,69 @@ impl TabletUx {
         if self.0.clipboard.action_locked() {
             return;
         }
+        let items = self.0.cfg.borrow().persistent.radial_items.clone();
+        self.0.frozen_items.replace(items);
         self.0.radial_anchor.set((side, y_px));
+        self.0.radial_tap_mode.set(true);
         self.0.radial_open.set(true);
+        self.0.hovered_sector.set(None);
         self.rebuild_radial_items();
         self.sync_layout();
     }
 
     fn close_radial(&self) {
         self.0.radial_open.set(false);
+        self.0.radial_tap_mode.set(false);
+        self.0.hovered_sector.set(None);
+        self.0.fan_geom.set(None);
+        self.0.pill_hit.set_opacity(1.0);
+        self.0.orb_btn.set_opacity(1.0);
+        for lbl in &self.0.radial_ui.sector_labels {
+            lbl.remove_css_class("active");
+        }
         self.sync_layout();
     }
 
     fn rebuild_radial_items(&self) {
         let inner = &self.0;
-        let flow = &inner.radial_ui.flow;
-        while let Some(child) = flow.first_child() {
-            flow.remove(&child);
+        let morph = inner.cfg.borrow().persistent.morph;
+        // Keep frozen_items untouched while any pointer/touch gesture sequence is active
+        if inner.gesture_mode.get() == GestureMode::None {
+            let fresh = inner.cfg.borrow().persistent.radial_items.clone();
+            inner.frozen_items.replace(fresh);
         }
-        let (morph, items): (PersistentMorph, Vec<ShortcutItem>) = {
-            let cfg = inner.cfg.borrow();
-            (cfg.persistent.morph, cfg.persistent.radial_items.clone())
-        };
+        let items = inner.frozen_items.borrow().clone();
+
         inner.radial_ui.morph_btn.set_label(match morph {
-            PersistentMorph::EdgePill => "切换悬浮球",
-            PersistentMorph::FloatingOrb | PersistentMorph::Hidden => "切换贴边胶囊",
+            PersistentMorph::EdgePill => "悬浮球",
+            PersistentMorph::FloatingOrb | PersistentMorph::Hidden => "贴边胶囊",
         });
 
-        for item in items {
-            let vbox = gtk::Box::builder()
-                .orientation(gtk::Orientation::Vertical)
-                .spacing(2)
-                .halign(gtk::Align::Center)
-                .valign(gtk::Align::Center)
-                .build();
+        for (i, lbl) in inner.radial_ui.sector_labels.iter().enumerate() {
+            if let Some(item) = items.get(i) {
+                lbl.set_label(&item.label);
+                lbl.set_visible(true);
+            } else {
+                lbl.set_label("");
+                lbl.set_visible(false);
+            }
+        }
+
+        // Rebuild overflow items (7–8) in Tap Mode footer with bounded ellipsized labels
+        let overflow = &inner.radial_ui.overflow_box;
+        while let Some(child) = overflow.first_child() {
+            overflow.remove(&child);
+        }
+        for item in items.iter().skip(FAN_MAX_SECTORS) {
             let lbl = gtk::Label::builder()
                 .label(&item.label)
-                .css_classes(["tablet-ux-radial-label"])
                 .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(8)
+                .single_line_mode(true)
                 .build();
-            vbox.append(&lbl);
-            if let Some(hint) = &item.hint
-                && !hint.is_empty()
-            {
-                let h = gtk::Label::builder()
-                    .label(hint)
-                    .css_classes(["tablet-ux-radial-hint"])
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
-                    .build();
-                vbox.append(&h);
-            }
             let btn = gtk::Button::builder()
-                .child(&vbox)
-                .css_classes(["tablet-ux-radial-item"])
+                .child(&lbl)
+                .css_classes(["tablet-ux-footer-btn"])
                 .focusable(false)
                 .build();
             let action = item.action.clone();
@@ -986,18 +1568,30 @@ impl TabletUx {
                     }
                 }
             });
-            flow.insert(&btn, -1);
+            overflow.append(&btn);
         }
+        self.update_hub_label();
+        inner.radial_ui.fan_area.queue_draw();
     }
 
     fn sync_layout(&self) {
         let inner = &self.0;
         if inner.clipboard.action_locked() {
+            self.cancel_hold_timer();
+            inner.gesture_mode.set(GestureMode::None);
+            inner.radial_open.set(false);
+            inner.radial_tap_mode.set(false);
+            inner.hovered_sector.set(None);
+            inner.fan_geom.set(None);
+            inner.pill_hit.set_opacity(1.0);
+            inner.orb_btn.set_opacity(1.0);
             inner.pill_hit.set_visible(false);
             inner.orb_btn.set_visible(false);
-            inner.radial_ui.container.set_visible(false);
+            inner.radial_ui.fan_host.set_visible(false);
+            inner.radial_ui.footer.set_visible(false);
             inner.handle_rect.set(None);
             inner.radial_rect.set(None);
+            inner.footer_rect.set(None);
             inner.window.set_visible(false);
             self.apply_input_region();
             return;
@@ -1035,16 +1629,75 @@ impl TabletUx {
 
         if inner.radial_open.get() {
             let (anchor_side, anchor_y) = inner.radial_anchor.get();
-            let rr = compute_radial_rect((sw, sh), anchor_side, anchor_y);
-            inner.radial_ui.container.set_size_request(rr.w, rr.h);
+            let geom = compute_radial_fan_geometry((sw, sh), anchor_side, anchor_y);
+            inner.fan_geom.set(Some(geom));
+            inner.radial_ui.fan_host.set_size_request(geom.w, geom.h);
+            inner.radial_ui.fan_area.set_size_request(geom.w, geom.h);
             inner
                 .canvas
-                .move_(&inner.radial_ui.container, f64::from(rr.x), f64::from(rr.y));
-            inner.radial_ui.container.set_visible(true);
-            inner.radial_rect.set(Some(rr));
+                .move_(&inner.radial_ui.fan_host, f64::from(geom.origin_x), f64::from(geom.origin_y));
+
+            // Position sector labels at polar midpoints inside `fan_host`
+            let count = inner.frozen_items.borrow().len().min(FAN_MAX_SECTORS);
+            let r_mid = (geom.inner_r + geom.outer_r) * 0.52;
+            for (i, lbl) in inner.radial_ui.sector_labels.iter().enumerate() {
+                if i < count {
+                    let (a0, a1) = sector_angle_bounds(geom.side, i, count);
+                    let a_mid = (a0 + a1) * 0.5;
+                    let lx = geom.local_cx + r_mid * a_mid.cos() - 38.0;
+                    let ly = geom.local_cy + r_mid * a_mid.sin() - 18.0;
+                    inner.radial_ui.fan_host.move_(lbl, lx, ly);
+                    lbl.set_visible(true);
+                } else {
+                    lbl.set_visible(false);
+                }
+            }
+            inner
+                .radial_ui
+                .fan_host
+                .move_(&inner.radial_ui.hub_label, geom.local_cx - 36.0, geom.local_cy - 16.0);
+            inner.radial_ui.fan_host.set_visible(true);
+            inner.radial_ui.fan_area.queue_draw();
+            inner.radial_rect.set(Some(Rect {
+                x: geom.origin_x,
+                y: geom.origin_y,
+                w: geom.w,
+                h: geom.h,
+            }));
+
+            if inner.radial_tap_mode.get() {
+                let max_fw = (sw - 2 * MARGIN_X).max(160);
+                // Clear stale clamped size request and show before measuring so GTK4
+                // computes real natural dimensions instead of returning (0, 0) while hidden.
+                inner.radial_ui.footer.set_size_request(-1, -1);
+                inner.radial_ui.footer.set_visible(true);
+                let (min_req, nat_req) = inner.radial_ui.footer.preferred_size();
+                let fw = nat_req
+                    .width()
+                    .max(min_req.width())
+                    .max(geom.w)
+                    .min(max_fw);
+                let fh = nat_req.height().max(FAN_FOOTER_H);
+                let fx = geom.origin_x.clamp(MARGIN_X, (sw - fw - MARGIN_X).max(MARGIN_X));
+                let fy = (geom.origin_y + geom.h + FAN_FOOTER_GAP)
+                    .min((sh - fh - MARGIN_BOTTOM).max(MARGIN_TOP));
+                inner.radial_ui.footer.set_size_request(fw, fh);
+                inner.canvas.move_(&inner.radial_ui.footer, f64::from(fx), f64::from(fy));
+                inner.footer_rect.set(Some(Rect {
+                    x: fx,
+                    y: fy,
+                    w: fw,
+                    h: fh,
+                }));
+            } else {
+                inner.radial_ui.footer.set_visible(false);
+                inner.footer_rect.set(None);
+            }
         } else {
-            inner.radial_ui.container.set_visible(false);
+            inner.radial_ui.fan_host.set_visible(false);
+            inner.radial_ui.footer.set_visible(false);
             inner.radial_rect.set(None);
+            inner.footer_rect.set(None);
         }
 
         let need_window = handle.is_some() || inner.radial_open.get();
@@ -1068,8 +1721,8 @@ impl TabletUx {
             let (dx, dy) = inner.window.surface_transform();
             let ox = dx.floor() as i32;
             let oy = dy.floor() as i32;
-            if inner.radial_open.get() {
-                // Full screen accepts taps while radial fan is open so outside taps dismiss it
+            if inner.radial_open.get() && inner.radial_tap_mode.get() {
+                // Full screen accepts taps only in Tap Mode so outside taps dismiss it
                 let (sw, sh) = monitor_size(&inner.window).unwrap_or((1472, 920));
                 let _ = region.union_rectangle(&gtk::cairo::RectangleInt::new(ox, oy, sw, sh));
             } else if let Some(hr) = inner.handle_rect.get() {
@@ -1138,21 +1791,39 @@ impl TabletUx {
     }
 
     fn reload_from_disk(&self) {
+        // Defer full config/CSS application while any touch/drag gesture is active so
+        // unsaved orb/pill coordinates, pending saves, and frozen radial items stay intact.
+        if self.0.gesture_mode.get() != GestureMode::None {
+            self.0.pending_reload_sync.set(true);
+            return;
+        }
+
         // 1. Validate & hot-reload tablet-ux.toml (keep last-good on error)
         if let Some(path) = tablet_ux_config_path() {
             match fs::read_to_string(&path) {
                 Ok(content) => match TabletUxConfig::parse_str(&content) {
-                    Ok(new_cfg) => {
-                        if let Some(id) = self.0.save_timer.take() {
-                            id.remove();
-                        }
-                        self.0.save_dirty.set(false);
-                        let changed = *self.0.cfg.borrow() != new_cfg;
-                        self.0.cfg.replace(new_cfg.clone());
+                    Ok(disk_cfg) => {
+                        let preserve_persistent = self.0.save_dirty.get();
+                        let preserve_keyboard = self
+                            .0
+                            .osk
+                            .as_ref()
+                            .is_some_and(|osk| osk.has_pending_save());
+                        let merged_cfg = {
+                            let live = self.0.cfg.borrow();
+                            reconcile_disk_reload(
+                                &live,
+                                disk_cfg,
+                                preserve_persistent,
+                                preserve_keyboard,
+                            )
+                        };
+                        let changed = *self.0.cfg.borrow() != merged_cfg;
+                        self.0.cfg.replace(merged_cfg.clone());
                         self.0.last_toml_error.replace(None);
                         if changed {
                             if let Some(osk) = self.0.osk.as_ref() {
-                                osk.reload_tablet_config(new_cfg);
+                                osk.reload_tablet_config(merged_cfg);
                             }
                             self.rebuild_radial_items();
                             self.sync_layout();
@@ -1265,53 +1936,81 @@ impl TabletUx {
 }
 
 fn build_radial_ui() -> RadialUi {
-    let container = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .css_classes(["tablet-ux-radial"])
-        .visible(false)
+    let fan_host = gtk::Fixed::new();
+    fan_host.set_size_request(FAN_W, FAN_H);
+    fan_host.set_can_target(false);
+    fan_host.set_visible(false);
+
+    let fan_area = gtk::DrawingArea::new();
+    fan_area.set_size_request(FAN_W, FAN_H);
+    fan_area.set_can_target(false);
+    fan_host.put(&fan_area, 0.0, 0.0);
+
+    let sector_labels: [gtk::Label; FAN_MAX_SECTORS] = std::array::from_fn(|_| {
+        let lbl = gtk::Label::builder()
+            .label("")
+            .css_classes(["tablet-ux-fan-label"])
+            .width_request(76)
+            .height_request(36)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .justify(gtk::Justification::Center)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .lines(2)
+            .wrap(true)
+            .can_target(false)
+            .build();
+        fan_host.put(&lbl, 0.0, 0.0);
+        lbl
+    });
+
+    let hub_label = gtk::Label::builder()
+        .label("✦")
+        .css_classes(["tablet-ux-hub-label"])
+        .width_request(72)
+        .height_request(32)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .justify(gtk::Justification::Center)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .can_target(false)
         .build();
-    let header = gtk::Box::builder()
+    fan_host.put(&hub_label, 0.0, 0.0);
+
+    let footer = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
+        .css_classes(["tablet-ux-radial-footer"])
+        .visible(false)
         .build();
-    let title = gtk::Label::builder()
-        .label("✦ 快捷工作流")
-        .css_classes(["osk-wing-title"])
-        .xalign(0.0)
+    let overflow_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
         .hexpand(true)
         .build();
     let morph_btn = gtk::Button::builder()
-        .label("切换悬浮球")
-        .css_classes(["osk-tuner-seg"])
+        .label("悬浮球")
+        .css_classes(["tablet-ux-footer-btn"])
         .focusable(false)
         .build();
     let close_btn = gtk::Button::builder()
         .label("✕")
-        .css_classes(["osk-tuner-seg"])
+        .css_classes(["tablet-ux-footer-btn"])
         .focusable(false)
         .build();
-    header.append(&title);
-    header.append(&morph_btn);
-    header.append(&close_btn);
-    container.append(&header);
-
-    let flow = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .homogeneous(true)
-        .min_children_per_line(2)
-        .max_children_per_line(2)
-        .row_spacing(6)
-        .column_spacing(6)
-        .vexpand(true)
-        .build();
-    container.append(&flow);
+    footer.append(&overflow_box);
+    footer.append(&morph_btn);
+    footer.append(&close_btn);
 
     RadialUi {
-        container,
+        fan_host,
+        fan_area,
+        sector_labels,
+        hub_label,
+        footer,
+        overflow_box,
         morph_btn,
         close_btn,
-        flow,
     }
 }
 
@@ -1325,6 +2024,44 @@ fn monitor_size(window: &gtk::ApplicationWindow) -> Option<(i32, i32)> {
             let geom = monitor.geometry();
             (geom.width(), geom.height())
         })
+}
+
+/// Only genuine initial press events may start a radial/handle gesture.
+/// Rejects GTK4 `TouchUpdate`/`MotionNotify` re-recognition of a surviving finger
+/// after a second-finger touch broke an earlier gesture.
+pub(crate) fn is_fresh_press_event(event_type: gdk::EventType) -> bool {
+    matches!(
+        event_type,
+        gdk::EventType::TouchBegin | gdk::EventType::ButtonPress
+    )
+}
+
+/// Only genuine release events for the tracked sequence may commit a gesture.
+pub(crate) fn is_genuine_release_event(event_type: gdk::EventType) -> bool {
+    matches!(
+        event_type,
+        gdk::EventType::TouchEnd | gdk::EventType::ButtonRelease
+    )
+}
+
+/// Reconcile an incoming disk `TabletUxConfig` against unsaved live local edits.
+/// Keeps live `persistent` coordinates while an orb/pill save is pending, and keeps
+/// live `keyboard` settings while a Tuner slider save is pending, so a 150ms file-monitor
+/// event (including self-generated writes) never clobbers unsaved user adjustments.
+pub(crate) fn reconcile_disk_reload(
+    live: &TabletUxConfig,
+    disk: TabletUxConfig,
+    preserve_local_persistent: bool,
+    preserve_local_keyboard: bool,
+) -> TabletUxConfig {
+    let mut merged = disk.sanitized();
+    if preserve_local_persistent {
+        merged.persistent = live.persistent.clone();
+    }
+    if preserve_local_keyboard {
+        merged.keyboard = live.keyboard.clone();
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -1358,6 +2095,75 @@ mod tests {
         let rad_r = compute_radial_rect(screen, HandAnchor::Right, 900);
         assert!(rad_r.x >= MARGIN_X && rad_r.x + rad_r.w <= screen.0 - MARGIN_X);
         assert!(rad_r.y >= MARGIN_TOP && rad_r.y + rad_r.h <= screen.1 - MARGIN_BOTTOM);
+    }
+
+    #[test]
+    fn radial_sector_hit_testing_covers_all_6_sectors_left_and_right_hands() {
+        let screen = (1963, 1227);
+        for side in [HandAnchor::Left, HandAnchor::Right] {
+            let geom = compute_radial_fan_geometry(screen, side, 720);
+            // Center deadzone
+            assert_eq!(
+                hit_test_radial_sector(geom, 6, geom.center_x, geom.center_y, 0.0),
+                RadialHit::Center
+            );
+            assert_eq!(
+                hit_test_radial_sector(geom, 6, geom.center_x + 20.0, geom.center_y - 10.0, 0.0),
+                RadialHit::Center
+            );
+            // Each of the 6 sectors hits its exact index at polar midpoint
+            let r_mid = (FAN_INNER_R + FAN_OUTER_R) * 0.5;
+            for idx in 0..6 {
+                let (a0, a1) = sector_angle_bounds(side, idx, 6);
+                let mid = (a0 + a1) * 0.5;
+                let px = geom.center_x + r_mid * mid.cos();
+                let py = geom.center_y + r_mid * mid.sin();
+                assert_eq!(
+                    hit_test_radial_sector(geom, 6, px, py, 0.0),
+                    RadialHit::Sector(idx),
+                    "side={side:?} idx={idx}"
+                );
+            }
+            // Behind the bezel (opposite direction) must be Outside
+            let behind_x = match side {
+                HandAnchor::Left => geom.center_x - 90.0,
+                HandAnchor::Right => geom.center_x + 90.0,
+            };
+            assert_eq!(
+                hit_test_radial_sector(geom, 6, behind_x, geom.center_y, 28.0),
+                RadialHit::Outside
+            );
+            // Far outside outer ring + slop must be Outside
+            let far_x = match side {
+                HandAnchor::Left => geom.center_x + FAN_OUTER_R + 40.0,
+                HandAnchor::Right => geom.center_x - FAN_OUTER_R - 40.0,
+            };
+            assert_eq!(
+                hit_test_radial_sector(geom, 6, far_x, geom.center_y, 28.0),
+                RadialHit::Outside
+            );
+        }
+    }
+
+    #[test]
+    fn radial_fan_center_stays_within_screen_bounds_at_all_corners() {
+        for screen in [(1963, 1227), (1472, 920), (800, 600), (640, 320)] {
+            for side in [HandAnchor::Left, HandAnchor::Right] {
+                for y in [0, 40, screen.1 / 2, screen.1 - 10, screen.1 + 100] {
+                    let g = compute_radial_fan_geometry(screen, side, y);
+                    assert!(g.origin_x >= MARGIN_X);
+                    assert!(g.origin_x + g.w <= screen.0 - MARGIN_X);
+                    assert!(g.origin_y >= MARGIN_TOP);
+                    assert!(
+                        g.origin_y + g.h + FAN_FOOTER_H + FAN_FOOTER_GAP
+                            <= screen.1 - MARGIN_BOTTOM
+                    );
+                    // Highlighted outer arc must fit cleanly inside the drawing area height
+                    assert!(g.local_cy - (g.outer_r + 3.0) >= 0.0);
+                    assert!(g.local_cy + (g.outer_r + 3.0) <= f64::from(g.h));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1423,5 +2229,67 @@ mod tests {
         assert!(text.contains("\"css_error\": null"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_finger_cancel_rejects_surviving_finger_touch_update_rerecognition() {
+        // Step 1: Finger A begins on a sector -> accepted as fresh press
+        assert!(is_fresh_press_event(gdk::EventType::TouchBegin));
+        assert!(is_fresh_press_event(gdk::EventType::ButtonPress));
+
+        // Step 2: Finger B touches canvas -> GTK breaks recognition while Finger A's
+        // last event is TouchBegin/TouchUpdate (not TouchEnd) -> must NOT commit
+        assert!(!is_genuine_release_event(gdk::EventType::TouchBegin));
+        assert!(!is_genuine_release_event(gdk::EventType::TouchUpdate));
+        assert!(!is_genuine_release_event(gdk::EventType::TouchCancel));
+
+        // Step 3-4: Finger B lifts; Finger A moves slightly (TouchUpdate) and GTK
+        // attempts to re-emit drag_begin on TouchUpdate -> MUST be rejected so the
+        // subsequent TouchEnd cannot re-arm or fire a shortcut.
+        assert!(!is_fresh_press_event(gdk::EventType::TouchUpdate));
+        assert!(!is_fresh_press_event(gdk::EventType::MotionNotify));
+        assert!(!is_fresh_press_event(gdk::EventType::TouchEnd));
+
+        // Genuine release on a freshly started gesture commits cleanly
+        assert!(is_genuine_release_event(gdk::EventType::TouchEnd));
+        assert!(is_genuine_release_event(gdk::EventType::ButtonRelease));
+    }
+
+    #[test]
+    fn reconcile_disk_reload_preserves_unsaved_orb_and_tuner_edits() {
+        let mut live = TabletUxConfig::default();
+        live.persistent.orb_x_ratio = 0.25;
+        live.persistent.y_ratio = 0.42;
+        live.keyboard.width_mm = 78.0;
+        live.keyboard.row_height_px = 38;
+
+        let mut disk = TabletUxConfig::default();
+        disk.persistent.orb_x_ratio = 0.92;
+        disk.persistent.y_ratio = 0.83;
+        disk.keyboard.width_mm = 64.0;
+        disk.keyboard.row_height_px = 42;
+        if let Some(default_prof) = disk.profiles.get("default").cloned() {
+            disk.profiles.insert("custom_app".to_string(), default_prof);
+        }
+
+        // 1. Mid-save orb drag: 150ms monitor event must preserve live orb coords while
+        // still adopting external non-persistent edits (e.g. profiles).
+        let after_orb = reconcile_disk_reload(&live, disk.clone(), true, false);
+        assert!((after_orb.persistent.orb_x_ratio - 0.25).abs() < 1e-6);
+        assert!((after_orb.persistent.y_ratio - 0.42).abs() < 1e-6);
+        assert!((after_orb.keyboard.width_mm - 64.0).abs() < 1e-6);
+        assert!(after_orb.profiles.contains_key("custom_app"));
+
+        // 2. Post-reset immediate Tuner adjustment: self-generated monitor event from
+        // the reset write must preserve live keyboard edits.
+        let after_tuner = reconcile_disk_reload(&live, disk.clone(), false, true);
+        assert!((after_tuner.keyboard.width_mm - 78.0).abs() < 1e-6);
+        assert_eq!(after_tuner.keyboard.row_height_px, 38);
+        assert!((after_tuner.persistent.orb_x_ratio - 0.92).abs() < 1e-6);
+
+        // 3. No pending local edits: disk config applies in full.
+        let clean = reconcile_disk_reload(&live, disk, false, false);
+        assert!((clean.persistent.orb_x_ratio - 0.92).abs() < 1e-6);
+        assert!((clean.keyboard.width_mm - 64.0).abs() < 1e-6);
     }
 }

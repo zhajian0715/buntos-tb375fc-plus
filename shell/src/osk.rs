@@ -177,14 +177,17 @@ pub(crate) fn resolve_wing_rect(
     let resolved = match dir {
         WingDirection::Inner => inner_dir,
         WingDirection::Auto => {
+            let can_top = kb.y - WING_GAP - WING_HEIGHT_STACK >= FLOATING_MARGIN_TOP;
             let can_left = kb.x - WING_GAP - WING_WIDTH_SIDE >= FLOATING_MARGIN_X;
             let can_right = kb.x + kb.w + WING_GAP + WING_WIDTH_SIDE <= sw - FLOATING_MARGIN_X;
-            let can_top = kb.y - WING_GAP - WING_HEIGHT_STACK >= FLOATING_MARGIN_TOP;
-            match inner_dir {
-                WingDirection::Left if can_left => WingDirection::Left,
-                WingDirection::Right if can_right => WingDirection::Right,
-                _ if can_top => WingDirection::Top,
-                _ => WingDirection::Bottom,
+            if can_top {
+                WingDirection::Top
+            } else {
+                match inner_dir {
+                    WingDirection::Left if can_left => WingDirection::Left,
+                    WingDirection::Right if can_right => WingDirection::Right,
+                    _ => WingDirection::Bottom,
+                }
             }
         }
         explicit => explicit,
@@ -343,10 +346,21 @@ pub(crate) fn compute_zero_shift_layout(
     tuner_open: bool,
     hand: HandAnchor,
 ) -> ZeroShiftLayout {
-    let wing = wing_open.then(|| resolve_wing_rect(screen, kb, wing_dir, hand));
-    let tuner = tuner_open
+    let mut wing = wing_open.then(|| resolve_wing_rect(screen, kb, wing_dir, hand));
+    let mut tuner = tuner_open
         .then(|| resolve_tuner_rect(screen, kb, wing, hand))
         .flatten();
+    // When Auto picked Top wing and left no room for an open Tuner, fall back to Inner wing
+    // if doing so lets both Wing and Tuner coexist cleanly without overlapping `kb`.
+    if wing_open && tuner_open && wing_dir == WingDirection::Auto && tuner.is_none() {
+        let inner_wing = resolve_wing_rect(screen, kb, WingDirection::Inner, hand);
+        if !inner_wing.intersects(kb)
+            && let Some(inner_tuner) = resolve_tuner_rect(screen, kb, Some(inner_wing), hand)
+        {
+            wing = Some(inner_wing);
+            tuner = Some(inner_tuner);
+        }
+    }
     ZeroShiftLayout { kb, wing, tuner }
 }
 
@@ -587,6 +601,7 @@ struct WingUi {
 
 struct TunerUi {
     container: gtk::Box,
+    reset_btn: gtk::Button,
     proto_btns: [(PrototypePreset, gtk::Button); 4],
     dir_btns: [(WingDirection, gtk::Button); 6],
     width_scale: gtk::Scale,
@@ -777,9 +792,19 @@ impl Osk {
         self.decide(Rules::toggle_manual);
     }
 
+    pub fn has_pending_save(&self) -> bool {
+        self.0.save_dirty.get()
+    }
+
     /// Hot-reload `TabletUxConfig` from disk (called by Phase 3 `gio::FileMonitor` with 0 polling).
+    /// Preserves unsaved local `[keyboard]` Tuner edits when `save_dirty` is set so a self-generated
+    /// monitor event (e.g. immediately after clicking Reset Defaults) never clobbers a follow-up slider drag.
     pub fn reload_tablet_config(&self, cfg: TabletUxConfig) {
-        self.0.tablet_cfg.replace(cfg.sanitized());
+        let mut next = cfg.sanitized();
+        if self.0.save_dirty.get() {
+            next.keyboard = self.0.tablet_cfg.borrow().keyboard.clone();
+        }
+        self.0.tablet_cfg.replace(next);
         self.sync_keyboard_from_config();
         self.rebuild_wing_chips();
         self.sync_tuner_controls();
@@ -1236,6 +1261,38 @@ impl Osk {
                 osk.sync_keyboard_from_config();
                 osk.schedule_save();
             });
+
+        let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.reset_btn.connect_clicked(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let mut candidate = inner.tablet_cfg.borrow().clone();
+            candidate.keyboard = crate::tablet_ux_config::KeyboardUxConfig::default();
+            let Some(path) = crate::tablet_ux_config::tablet_ux_config_path() else {
+                eprintln!(
+                    "bunt-shell: failed to persist keyboard reset: config path unavailable"
+                );
+                return;
+            };
+            if let Err(err) = candidate.save_keyboard_section_to(&path) {
+                eprintln!(
+                    "bunt-shell: failed to persist keyboard reset to {}: {err}",
+                    path.display()
+                );
+                return;
+            }
+            cancel(&inner.save_timer);
+            inner.save_dirty.set(false);
+            let next_scale = clamp_scale(candidate.keyboard.width_mm / DEFAULT_PROTO_B_WIDTH_MM);
+            inner.tablet_cfg.replace(candidate);
+            inner.scale.set(next_scale);
+            inner.keyboard.set_scale(next_scale);
+            let osk = Osk(inner);
+            osk.sync_keyboard_from_config();
+            osk.sync_tuner_controls();
+            osk.apply_presentation();
+        });
     }
 
     fn sync_tuner_controls(&self) {
@@ -2267,12 +2324,24 @@ fn build_tuner_ui() -> TunerUi {
         .css_classes(["osk-tuner-panel"])
         .visible(false)
         .build();
+    let header = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let title = gtk::Label::builder()
         .label("🎛 键盘形态与尺寸实时调节")
         .css_classes(["osk-tuner-title"])
         .xalign(0.0)
+        .hexpand(true)
         .build();
-    container.append(&title);
+    let reset_btn = gtk::Button::builder()
+        .label("恢复默认")
+        .css_classes(["osk-tuner-reset"])
+        .focusable(false)
+        .build();
+    header.append(&title);
+    header.append(&reset_btn);
+    container.append(&header);
 
     let proto_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -2366,6 +2435,7 @@ fn build_tuner_ui() -> TunerUi {
 
     TunerUi {
         container,
+        reset_btn,
         proto_btns,
         dir_btns,
         width_scale,
@@ -2561,7 +2631,8 @@ mod tests {
             h: 310,
         };
         let wr = resolve_wing_rect(screen, kb_right, WingDirection::Auto, HandAnchor::Right);
-        assert!(wr.x + wr.w <= kb_right.x);
+        assert!(wr.y + wr.h <= kb_right.y);
+        assert!(!wr.intersects(kb_right));
 
         let kb_left = Rect {
             x: 12,
@@ -2570,7 +2641,42 @@ mod tests {
             h: 310,
         };
         let wl = resolve_wing_rect(screen, kb_left, WingDirection::Auto, HandAnchor::Left);
-        assert!(wl.x >= kb_left.x + kb_left.w);
+        assert!(wl.y + wl.h <= kb_left.y);
+        assert!(!wl.intersects(kb_left));
+
+        // When keyboard is near the top edge, Auto falls back to inner side (Left for Right hand)
+        let kb_top = Rect {
+            x: 1072,
+            y: 50,
+            w: 388,
+            h: 310,
+        };
+        let wt = resolve_wing_rect(screen, kb_top, WingDirection::Auto, HandAnchor::Right);
+        assert!(wt.x + wt.w <= kb_top.x);
+        assert!(!wt.intersects(kb_top));
+
+        // On compact screens where Top wing would block an open Tuner, Auto falls back to Inner
+        // so both Wing and Tuner fit without overlapping `kb`.
+        let compact = (920, 720);
+        let kb_compact = Rect {
+            x: 240,
+            y: 370,
+            w: 440,
+            h: 330,
+        };
+        let joint = compute_zero_shift_layout(
+            compact,
+            kb_compact,
+            true,
+            WingDirection::Auto,
+            true,
+            HandAnchor::Right,
+        );
+        let wing = joint.wing.expect("wing present");
+        let tuner = joint.tuner.expect("tuner fits alongside inner wing");
+        assert!(!wing.intersects(kb_compact));
+        assert!(!tuner.intersects(kb_compact));
+        assert!(!tuner.intersects(wing));
     }
 
     #[test]

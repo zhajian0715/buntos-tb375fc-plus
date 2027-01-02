@@ -336,6 +336,8 @@ struct Inner {
     row_override: Cell<Option<i32>>,
     palm_guard_px: Cell<i32>,
     hand: Cell<HandSide>,
+    panel_opacity: Cell<Option<f64>>,
+    opacity_provider: RefCell<Option<(gdk::Display, gtk::CssProvider)>>,
     mode_label_override: RefCell<Option<String>>,
     on_next_source: RefCell<Option<Rc<dyn Fn()>>>,
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
@@ -360,6 +362,66 @@ pub struct Keyboard(Rc<Inner>);
 /// 키보드를 붙들지 않는 손잡이. 키보드가 붙든 처리기(지구본 등)가 다시 키보드를 부를 때 쓴다
 #[derive(Clone)]
 pub struct WeakKeyboard(std::rc::Weak<Inner>);
+
+impl Inner {
+    fn clear_opacity_provider(&self) {
+        if let Some((display, provider)) = self.opacity_provider.borrow_mut().take() {
+            gtk::style_context_remove_provider_for_display(&display, &provider);
+        }
+    }
+
+    fn apply_opacity_css(&self, op: f64) {
+        // 保持 panel 自身不透明度为 1.0，避免淡化按键文字与符号图标
+        self.panel.set_opacity(1.0);
+        let pct = (op * 100.0).round() as i32;
+        let key_pct = (pct + 4).min(100);
+        let css = format!(
+            ".osk.osk-surface-alpha:not(.split) {{\n\
+               background: color-mix(in srgb, var(--osk-bg) {pct}%, transparent);\n\
+             }}\n\
+             .osk.osk-surface-alpha .osk-key {{\n\
+               background: color-mix(in srgb, var(--osk-key) {key_pct}%, transparent);\n\
+             }}\n\
+             .osk.osk-surface-alpha .osk-key.function {{\n\
+               background: color-mix(in srgb, var(--osk-key-function) {key_pct}%, transparent);\n\
+             }}\n\
+             .osk.osk-surface-alpha .osk-key.function.on {{\n\
+               background: color-mix(in srgb, var(--osk-key) {key_pct}%, transparent);\n\
+             }}\n\
+             .osk.osk-surface-alpha .osk-slot.pressed > .osk-key {{\n\
+               background: color-mix(in srgb, var(--osk-key-function) {key_pct}%, transparent);\n\
+             }}\n\
+             .osk.osk-surface-alpha .osk-slot.pressed > .osk-key.function {{\n\
+               background: color-mix(in srgb, var(--osk-key) {key_pct}%, transparent);\n\
+             }}\n"
+        );
+        let target_display = self.panel.display();
+        let mut slot = self.opacity_provider.borrow_mut();
+        if let Some((existing_display, provider)) = slot.as_ref() {
+            if *existing_display == target_display {
+                provider.load_from_string(&css);
+                return;
+            }
+        }
+        if let Some((old_display, old_provider)) = slot.take() {
+            gtk::style_context_remove_provider_for_display(&old_display, &old_provider);
+        }
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&css);
+        gtk::style_context_add_provider_for_display(
+            &target_display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        *slot = Some((target_display, provider));
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.clear_opacity_provider();
+    }
+}
 
 impl WeakKeyboard {
     pub fn upgrade(&self) -> Option<Keyboard> {
@@ -729,6 +791,8 @@ impl Keyboard {
             row_override: Cell::new(None),
             palm_guard_px: Cell::new(0),
             hand: Cell::new(HandSide::Right),
+            panel_opacity: Cell::new(None),
+            opacity_provider: RefCell::new(None),
             mode_label_override: RefCell::new(None),
             on_next_source: RefCell::default(),
             on_hide: RefCell::default(),
@@ -746,6 +810,23 @@ impl Keyboard {
             on_scroll_axis: RefCell::default(),
         }));
         keyboard.listen();
+        if keyboard.0.room.is_some() {
+            keyboard.0.panel.add_css_class("osk-surface-alpha");
+            let weak_realize = Rc::downgrade(&keyboard.0);
+            keyboard.0.panel.connect_realize(move |_| {
+                if let Some(inner) = weak_realize.upgrade()
+                    && let Some(op) = inner.panel_opacity.get()
+                {
+                    inner.apply_opacity_css(op);
+                }
+            });
+            let weak_unr = Rc::downgrade(&keyboard.0);
+            keyboard.0.panel.connect_unrealize(move |_| {
+                if let Some(inner) = weak_unr.upgrade() {
+                    inner.clear_opacity_provider();
+                }
+            });
+        }
         keyboard.0.rebuild();
         keyboard.0.resize();
         keyboard
@@ -829,7 +910,7 @@ impl Keyboard {
         }
     }
 
-    /// 设置主面板不透明度（0.55–0.98）
+    /// 设置主面板背景不透明度（0.55–0.98），通过 CSS `color-mix` 仅调节底板/键帽表面透明度，保持文字与图标 100% 锐利
     pub fn set_panel_opacity(&self, opacity: f64) {
         if self.0.room.is_none() {
             return;
@@ -839,7 +920,8 @@ impl Keyboard {
         } else {
             0.94
         };
-        self.0.panel.set_opacity(op);
+        self.0.panel_opacity.set(Some(op));
+        self.0.apply_opacity_css(op);
     }
 
     /// 同步工具栏 ⚡ 快捷翼按钮激活态

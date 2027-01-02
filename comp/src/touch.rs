@@ -192,11 +192,39 @@ impl EdgeSwipe {
 }
 
 /// 좌우 가장자리 안쪽 당기기 제스처의 시작 띠 너비 (논리 픽셀, ~4.1mm)
+/// 좌우 가장자리 당기기 제스처의 물리 치수 기준 (mm, mm/ms)
+const SIDE_EDGE_BAND_MM: f64 = 4.0;
+const SIDE_SHORT_PULL_MM: f64 = 10.0;
+const SIDE_LONG_PULL_MM: f64 = 24.0;
+const SIDE_SWIPE_VELOCITY_MM_PER_MS: f64 = 0.09;
+/// 물리 크기 미보고 시 기본 폴백 논리 픽셀
 const SIDE_EDGE_BAND: f64 = 22.0;
 /// 좌우 가장자리 당기기 제스처가 허용되는 세로 시작 비율 (상단 45%는 앱에 양보, 하단 55%만 허용)
 const SIDE_EDGE_TOP_FRACTION: f64 = 0.45;
-/// 긴 당기기(방사형 퀵 런처)로 승격되는 안쪽 이동 거리 (논리 픽셀, ~25mm)
+/// 긴 당기기(방사형 퀵 런처)로 승격되는 안쪽 이동 거리 폴백 (논리 픽셀, ~25mm)
 const SIDE_LONG_PULL_DISTANCE: f64 = 135.0;
+
+/// 화면 논리 너비와 물리 너비(mm)로부터 가장자리 인식 띠·짧은 당기기·긴 당기기·속도 임계값(논리 px, px/ms)을 계산한다.
+pub(crate) fn side_edge_thresholds_px(
+    screen_w_logical: i32,
+    physical_width_mm: i32,
+) -> (f64, f64, f64, f64) {
+    if screen_w_logical > 0 && physical_width_mm > 0 {
+        let px_per_mm = f64::from(screen_w_logical) / f64::from(physical_width_mm);
+        let edge_band = (SIDE_EDGE_BAND_MM * px_per_mm).clamp(16.0, 36.0);
+        let short_pull = (SIDE_SHORT_PULL_MM * px_per_mm).clamp(40.0, 90.0);
+        let long_pull = (SIDE_LONG_PULL_MM * px_per_mm).clamp(96.0, 210.0);
+        let velocity = (SIDE_SWIPE_VELOCITY_MM_PER_MS * px_per_mm).clamp(0.35, 0.90);
+        (edge_band, short_pull, long_pull, velocity)
+    } else {
+        (
+            SIDE_EDGE_BAND,
+            SWIPE_DISTANCE,
+            SIDE_LONG_PULL_DISTANCE,
+            SWIPE_VELOCITY,
+        )
+    }
+}
 
 /// 화면 하단 55% 좌우 가장자리에서 안쪽으로 당기는 제스처 상태 기계
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +233,9 @@ pub(crate) struct SideEdgePull {
     pub slot: TouchSlot,
     start: Point<f64, Logical>,
     started_at: u32,
+    short_pull_px: f64,
+    long_pull_px: f64,
+    velocity_px_per_ms: f64,
     moved: bool,
     claimed: bool,
 }
@@ -218,13 +249,27 @@ pub(crate) enum SidePullVerdict {
 }
 
 impl SideEdgePull {
-    /// 하단 55% 좌우 가장자리 띠 안에서 눌렸을 때만 추적을 시작한다 (하단 Dock 띠는 제외)
+    /// 하단 55% 좌우 가장자리 띠 안에서 눌렸을 때만 추적을 시작한다 (하단 Dock 띠는 제외, 기본 논리 px 폴백)
+    #[allow(dead_code)]
     pub fn begin(
         slot: TouchSlot,
         pos: Point<f64, Logical>,
         time: u32,
         screen: Rectangle<i32, Logical>,
     ) -> Option<Self> {
+        Self::begin_with_physical_width(slot, pos, time, screen, 0)
+    }
+
+    /// 출력의 물리 너비(mm)를 반영해 DPI 배율과 무관하게 일정한 물리 거리(mm)로 가장자리 당기기를 인식한다.
+    pub fn begin_with_physical_width(
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        time: u32,
+        screen: Rectangle<i32, Logical>,
+        physical_width_mm: i32,
+    ) -> Option<Self> {
+        let (edge_band_px, short_pull_px, long_pull_px, velocity_px_per_ms) =
+            side_edge_thresholds_px(screen.size.w, physical_width_mm);
         let screen = screen.to_f64();
         if !screen.contains(pos) {
             return None;
@@ -235,9 +280,9 @@ impl SideEdgePull {
             return None;
         }
         let right = screen.loc.x + screen.size.w;
-        let side = if pos.x < screen.loc.x + SIDE_EDGE_BAND {
+        let side = if pos.x < screen.loc.x + edge_band_px {
             crate::osk::SideEdge::Left
-        } else if pos.x >= right - SIDE_EDGE_BAND {
+        } else if pos.x >= right - edge_band_px {
             crate::osk::SideEdge::Right
         } else {
             return None;
@@ -247,6 +292,9 @@ impl SideEdgePull {
             slot,
             start: pos,
             started_at: time,
+            short_pull_px,
+            long_pull_px,
+            velocity_px_per_ms,
             moved: false,
             claimed: false,
         })
@@ -262,7 +310,7 @@ impl SideEdgePull {
     pub fn update(&mut self, pos: Point<f64, Logical>, time: u32) -> SidePullVerdict {
         let inward = self.inward_distance(pos);
         if self.claimed {
-            if inward >= SIDE_LONG_PULL_DISTANCE {
+            if inward >= self.long_pull_px {
                 return SidePullVerdict::RecognizedLong;
             }
             return SidePullVerdict::Undecided;
@@ -278,12 +326,14 @@ impl SideEdgePull {
         if inward >= SLOP {
             self.moved = true;
         }
-        if inward >= SIDE_LONG_PULL_DISTANCE {
+        if inward >= self.long_pull_px {
             self.claimed = true;
             return SidePullVerdict::RecognizedLong;
         }
-        if inward >= SWIPE_DISTANCE
-            || (self.moved && elapsed > 0 && inward / f64::from(elapsed) >= SWIPE_VELOCITY)
+        if inward >= self.short_pull_px
+            || (self.moved
+                && elapsed > 0
+                && inward / f64::from(elapsed) >= self.velocity_px_per_ms)
         {
             self.claimed = true;
             return SidePullVerdict::RecognizedShort;
@@ -2314,7 +2364,15 @@ impl BuntState {
     ) -> Option<SideEdgePull> {
         let output = self.space.outputs().next()?;
         let screen = self.space.output_geometry(output)?;
-        SideEdgePull::begin(slot, pos, time, screen)
+        let phys = output.physical_properties().size;
+        let physical_width_mm = match output.current_transform() {
+            smithay::utils::Transform::_90
+            | smithay::utils::Transform::_270
+            | smithay::utils::Transform::Flipped90
+            | smithay::utils::Transform::Flipped270 => phys.h,
+            _ => phys.w,
+        };
+        SideEdgePull::begin_with_physical_width(slot, pos, time, screen, physical_width_mm)
     }
 
     /// 앱이 손가락으로 누른 serial로 창 옮기기를 청했다(xdg_toplevel.move, state.rs). 그 손가락이 아직 닿아 있으면
@@ -3427,6 +3485,64 @@ mod tests {
             .expect("lower-right bezel starts pull");
         assert_eq!(right.side, crate::osk::SideEdge::Right);
         assert_eq!(right.update((1462.0, 730.0).into(), 160), SidePullVerdict::Failed);
+    }
+
+    #[test]
+    fn side_edge_pull_scales_thresholds_with_physical_mm_across_dpi() {
+        // TB375FC 273×171 mm at 1.5x (1963×1227 logical) vs 2.0x (1472×920 logical)
+        let (band_15, short_15, long_15, vel_15) = side_edge_thresholds_px(1963, 273);
+        let (band_20, short_20, long_20, vel_20) = side_edge_thresholds_px(1472, 273);
+        // 4mm / 10mm / 24mm / 0.09 mm/ms at 7.19 px/mm (1.5x) vs 5.39 px/mm (2.0x)
+        assert!((band_15 - 28.76).abs() < 0.2);
+        assert!((short_15 - 71.90).abs() < 0.2);
+        assert!((long_15 - 172.57).abs() < 0.3);
+        assert!((vel_15 - 0.647).abs() < 0.01);
+        assert!((band_20 - 21.57).abs() < 0.2);
+        assert!((short_20 - 53.92).abs() < 0.2);
+        assert!((long_20 - 129.41).abs() < 0.3);
+        assert!((vel_20 - 0.485).abs() < 0.01);
+
+        // At 1.5x, x = 25 is inside the 4mm edge band (~28.8px), whereas 22px fallback would miss it
+        let scr_15 = Rectangle::new((0, 0).into(), (1963, 1227).into());
+        let mut pull = SideEdgePull::begin_with_physical_width(
+            slot(0),
+            (25.0, 900.0).into(),
+            100,
+            scr_15,
+            273,
+        )
+        .expect("25px is inside 4mm bezel band at 1.5x");
+        // Moving 55px (~7.6mm) slowly must remain Undecided at 1.5x (short threshold is ~71.9px)
+        assert_eq!(pull.update((80.0, 900.0).into(), 400), SidePullVerdict::Undecided);
+        // Moving 75px (~10.4mm) triggers RecognizedShort
+        assert_eq!(pull.update((100.0, 900.0).into(), 500), SidePullVerdict::RecognizedShort);
+        // Moving 175px (~24.3mm) triggers RecognizedLong
+        assert_eq!(pull.update((200.0, 900.0).into(), 700), SidePullVerdict::RecognizedLong);
+
+        // Scale-invariant velocity: 8mm over 100ms (0.08 mm/ms < 0.09 mm/ms) stays Undecided at BOTH 1.5x & 2.0x,
+        // while 9.5mm over 100ms (0.095 mm/ms >= 0.09 mm/ms) claims at BOTH scales and in portrait (1227px / 171mm).
+        for (scr, phys_w) in [
+            (Rectangle::new((0, 0).into(), (1963, 1227).into()), 273),
+            (Rectangle::new((0, 0).into(), (1472, 920).into()), 273),
+            (Rectangle::new((0, 0).into(), (1227, 1963).into()), 171),
+        ] {
+            let px_per_mm = f64::from(scr.size.w) / f64::from(phys_w);
+            let y = f64::from(scr.size.h) * 0.7;
+            let mut slow_8mm =
+                SideEdgePull::begin_with_physical_width(slot(2), (5.0, y).into(), 0, scr, phys_w)
+                    .unwrap();
+            assert_eq!(
+                slow_8mm.update((5.0 + 8.0 * px_per_mm, y).into(), 100),
+                SidePullVerdict::Undecided
+            );
+            let mut fast_95mm =
+                SideEdgePull::begin_with_physical_width(slot(3), (5.0, y).into(), 0, scr, phys_w)
+                    .unwrap();
+            assert_eq!(
+                fast_95mm.update((5.0 + 9.5 * px_per_mm, y).into(), 100),
+                SidePullVerdict::RecognizedShort
+            );
+        }
     }
 
     #[test]
