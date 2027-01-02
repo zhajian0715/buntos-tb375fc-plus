@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=buntOS session with a Wayland socket and published activation environment

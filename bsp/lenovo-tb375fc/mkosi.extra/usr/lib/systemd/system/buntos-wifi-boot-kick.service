@@ -24,6 +24,7 @@ Conflicts=shutdown.target
 [Service]
 Type=oneshot
 ExecStart=/usr/libexec/buntos/wifi-boot-kick
+ExecStartPost=-/usr/libexec/buntos/irq-balance
 
 [Install]
 WantedBy=multi-user.target

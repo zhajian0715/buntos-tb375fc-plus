@@ -11,7 +11,9 @@ trap 'rm -rf -- "$fixture"' EXIT
 TAILSCALED_PAUSED="$fixture/tailscaled-paused"
 
 wifi=0
+usb=1
 socks=0
+probes=0
 child_alive=0
 tailscale_active=1
 start_fail=0
@@ -21,7 +23,8 @@ stops=0
 route_removals=0
 
 wifi_has_default_route() { (( wifi )); }
-mac_socks_reachable() { (( socks )); }
+usb_ready() { (( usb )); }
+mac_socks_reachable() { probes=$((probes + 1)); (( socks )); }
 wait() { :; }
 kill() {
   case "$1 $2" in
@@ -59,18 +62,24 @@ prepare_tunnel() {
   child_alive=1
 }
 
-for scenario in wifi-first usb-unplugged child-exited; do
+for scenario in wifi-first usb-unplugged child-exited socks-stopped; do
   (
     prepare_tunnel
+    socks=1
     case "$scenario" in
-      usb-unplugged|child-exited)
-        if [[ "$scenario" == child-exited ]]; then child_alive=0; fi
-        reconcile
-        [[ -z "$child_pid" && -f "$TAILSCALED_PAUSED" && "$starts" = 0 ]]
-        ;;
+      wifi-first) wifi=1 ;;
+      usb-unplugged) usb=0 ;;
+      child-exited) child_alive=0 ;;
+      socks-stopped) socks=0 ;;
+    esac
+    reconcile
+    [[ -z "$child_pid" && ! -e "$TAILSCALED_PAUSED" && "$starts" = 1 ]]
+    case "$scenario" in
+      wifi-first|usb-unplugged) [[ "$retry_after" = 0 && "$probes" = 0 ]] ;;
+      child-exited) [[ "$retry_after" = "$retry_seconds" && "$probes" = 0 ]] ;;
+      socks-stopped) [[ "$retry_after" = "$retry_seconds" && "$probes" = 1 ]] ;;
     esac
     wifi=1
-    reconcile
     reconcile
     [[ -z "$child_pid" && ! -e "$TAILSCALED_PAUSED" && "$tailscale_active" = 1 &&
        "$starts" = 1 && "$stops" = 1 && "$route_removals" -ge 2 ]]
@@ -82,13 +91,13 @@ done
 (
   tailscale_active=0
   : >"$TAILSCALED_PAUSED"
-  wifi=1
+  usb=0
   start_fail=1
   reconcile
-  [[ -f "$TAILSCALED_PAUSED" && "$starts" = 1 && "$tailscale_active" = 0 ]]
+  [[ -f "$TAILSCALED_PAUSED" && "$starts" = 1 && "$tailscale_active" = 0 && "$retry_after" = "$retry_seconds" ]]
   start_fail=0
   reconcile
-  [[ ! -e "$TAILSCALED_PAUSED" && "$starts" = 2 && "$tailscale_active" = 1 ]]
+  [[ ! -e "$TAILSCALED_PAUSED" && "$starts" = 2 && "$tailscale_active" = 1 && "$retry_after" = 0 ]]
 )
 echo 'PASS: a supervisor restart and a failed start do not lose ownership'
 
@@ -107,3 +116,45 @@ echo 'PASS: an already inactive service is left inactive'
   [[ "$tailscale_active" = 1 && ! -e "$TAILSCALED_PAUSED" ]]
 )
 echo 'PASS: a failed pause does not leave a stale marker'
+
+(
+  start_tunnel() { return 1; }
+  reconcile
+  [[ "$retry_after" = "$retry_seconds" && "$probes" = 1 ]]
+  socks=1
+  reconcile
+  [[ "$retry_after" = "$retry_seconds" && "$probes" = 2 ]]
+  prepare_tunnel
+  reconcile
+  [[ "$retry_after" = "$health_seconds" && "$probes" = 3 && "$starts" = 0 ]]
+  usb=0
+  reconcile
+  [[ "$retry_after" = 0 && "$probes" = 3 && "$starts" = 1 ]]
+)
+echo 'PASS: USB-only gateway loss, failed startup and active tunnel schedule the appropriate checks'
+
+(
+  unset -f wait kill
+  mkfifo "$fixture/events"
+  exec {event_fd}<>"$fixture/events"
+  printf '%s\n' 'default dev tb-usb-tun' '2: tailscale0: <UP>' \
+    'Deleted default via 192.168.0.1 dev wlan0' 'marker' >&"$event_fd"
+  wait_for_change
+  read -r -u "$event_fd" -t 1 line && [[ "$line" = marker ]] || exit 1
+
+  retry_after=10
+  sleep 0.2 &
+  child_pid=$!
+  before=$SECONDS
+  wait_for_change
+  [[ -z "$reader_pid" && $((SECONDS - before)) -lt 3 ]]
+  if kill -0 "$child_pid" 2>/dev/null; then exit 1; fi
+  child_pid=""
+
+  retry_after=1
+  wait_for_change
+  exec {event_fd}<&-
+  exec {event_fd}</dev/null
+  if wait_for_change; then exit 1; fi
+)
+echo 'PASS: unrelated events are ignored, child exit wakes the supervisor, timeout retries and EOF fails'

@@ -143,6 +143,11 @@ REQUIRED_FILES=(
   "${TB_LIBEXEC}/wifi-boot-kick"
   "${TB_LIBEXEC}/charge-guard"
   "${TB_LIBEXEC}/usb-host-watch"
+  "${TB_LIBEXEC}/irq-balance"
+  "${TB_SYSTEMD}/buntos-irq-balance.service"
+  "${TB_SYSTEMD}/buntos-root-compression.service"
+  "${TB_OVERLAY}/etc/udev/rules.d/90-tb375fc-ufs-rpm.rules"
+  "${IMAGE_OVERLAY}/usr/lib/systemd/user/buntos-desktop-ready.target"
   "${TB_OVERLAY}/usr/sbin/buntos-factory"
   "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation"
   "${REPO_ROOT}/tools/tb375fc/tb-app-launch"
@@ -297,6 +302,10 @@ cp -f "${TB_SYSTEMD}/buntos-wifi-boot-kick.service" "${TB_SYSTEMD}/buntos-slot-k
 bash -n "${TB_LIBEXEC}/charge-guard"
 bash -n "${TB_LIBEXEC}/wifi-boot-kick"
 bash -n "${TB_LIBEXEC}/usb-host-watch"
+bash -n "${TB_LIBEXEC}/irq-balance"
+cp -f "${TB_LIBEXEC}/irq-balance" "${STAGE_DIR}/payload/libexec/"
+cp -f "${TB_SYSTEMD}/buntos-irq-balance.service" "${TB_SYSTEMD}/buntos-root-compression.service" "${IMAGE_OVERLAY}/usr/lib/systemd/user/buntos-desktop-ready.target" "${STAGE_DIR}/payload/systemd/"
+cp -f "${TB_OVERLAY}/etc/udev/rules.d/90-tb375fc-ufs-rpm.rules" "${STAGE_DIR}/payload/tools/"
 cp -f "${TB_LIBEXEC}/charge-guard" "${TB_LIBEXEC}/wifi-boot-kick" \
       "${TB_LIBEXEC}/usb-host-watch" "${STAGE_DIR}/payload/libexec/"
 sh -n "${TB_OVERLAY}/usr/sbin/buntos-factory"
@@ -1391,6 +1400,11 @@ BOOT_ARTIFACTS=(
   'libexec/wifi-boot-kick|/usr/libexec/buntos/wifi-boot-kick|0755'
   'libexec/charge-guard|/usr/libexec/buntos/charge-guard|0755'
   'libexec/usb-host-watch|/usr/libexec/buntos/usb-host-watch|0755'
+  'libexec/irq-balance|/usr/libexec/buntos/irq-balance|0755'
+  'systemd/buntos-irq-balance.service|/etc/systemd/system/buntos-irq-balance.service|0644'
+  'systemd/buntos-root-compression.service|/etc/systemd/system/buntos-root-compression.service|0644'
+  'systemd/buntos-desktop-ready.target|/usr/lib/systemd/user/buntos-desktop-ready.target|0644'
+  'tools/90-tb375fc-ufs-rpm.rules|/etc/udev/rules.d/90-tb375fc-ufs-rpm.rules|0644'
   'sbin/buntos-factory|/usr/sbin/buntos-factory|0755'
   'sbin/buntos-usb-workstation|/usr/sbin/buntos-usb-workstation|0755'
 )
@@ -1422,6 +1436,12 @@ fi
 
 systemctl daemon-reload
 verify_board_boot
+for unit in buntos-irq-balance.service buntos-root-compression.service; do
+  if ! systemctl is-enabled --quiet "$unit"; then
+    record_backup "/etc/systemd/system/multi-user.target.wants/$unit"
+    systemctl enable "$unit" >/dev/null
+  fi
+done
 if ! systemctl is-enabled --quiet buntos-greeter-brightness.service 2>/dev/null; then
   record_backup /etc/systemd/system/multi-user.target.wants/buntos-greeter-brightness.service
   systemctl enable buntos-greeter-brightness.service >/dev/null

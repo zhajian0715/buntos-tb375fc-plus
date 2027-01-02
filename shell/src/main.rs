@@ -53,6 +53,7 @@ mod popups;
 mod power;
 mod recording;
 mod rotation;
+mod screensaver;
 mod screenshot;
 mod sound;
 mod status_items;
@@ -187,6 +188,7 @@ fn main() -> glib::ExitCode {
             &input_sources,
             keyboard.as_ref(),
         );
+        screensaver::start(app, &menubar);
         // 보조 디스플레이의 메뉴 막대 (화면마다 메뉴 막대가 있다)
         menubar::follow_secondary_displays(
             app,

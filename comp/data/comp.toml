@@ -79,6 +79,7 @@ prepare = [
 # 불러 위의 실패한 활성화가 생긴다. 포털이 먼저 없어야 구현을 다시 부를 쪽이 없다. 컴포지터가 죽어
 # 이 명령이 돌지 못한 때는 다음 세션의 prepare가 푼다
 finish = [
+    ["timeout", "3", "systemctl", "--user", "stop", "buntos-desktop-ready.target"],
     [
         "sh", "-c",
         "timeout 3 systemctl --user stop xdg-desktop-portal.service; exec timeout 3 systemctl --user stop xdg-desktop-portal-gtk.service",
@@ -102,7 +103,11 @@ input-method = ["env", "XDG_CURRENT_DESKTOP=buntOS", "fcitx5", "-r"]
 # 그 밖에 셸 다음에 실행할 프로그램. 에이전트 데몬은 사용자가 허용한 AI가 있으면 접근성을 켜고
 # 끝난다. Chromium·Electron 앱은 뜰 때만 접근성이 켜졌는지 보므로 앱이 뜨기 전에 켠다.
 # 바뀐 곳: first-run은 처음 켜기에서 만든 계정의 첫 로그인 때만 얼굴 인식 카드를 띄우고, 그 밖에는 바로 끝난다
-startup = [["buntd-agent", "--prepare-session"], ["/usr/libexec/buntos/first-run"]]
+startup = [
+    ["systemctl", "--user", "--no-block", "start", "buntos-desktop-ready.target"],
+    ["buntd-agent", "--prepare-session"],
+    ["/usr/libexec/buntos/first-run"],
+]
 # Alt+Enter로 여는 터미널
 terminal = ["foot"]
 # 잠금 화면. ⌃⌘Q, 로고 메뉴의 화면 잠금, loginctl lock-session, 잠자기 직전에 컴포지터가 먼저 화면을

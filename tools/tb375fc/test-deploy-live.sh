@@ -79,6 +79,11 @@ case "$*" in
   'show --property=ExecStart --value buntos-slot-keep.service') echo '{ path=/usr/libexec/buntos/slot-keep ; argv[]=/usr/libexec/buntos/slot-keep ; }' ;;
   'show --property=ExecStart --value buntos-charge.service') echo '{ path=/usr/libexec/buntos/charge-guard ; argv[]=/usr/libexec/buntos/charge-guard ; }' ;;
   'show --property=ExecStart --value tb-usb-net-fallback.service') echo '{ path=/usr/local/sbin/tb-usb-net-fallback ; argv[]=/usr/local/sbin/tb-usb-net-fallback ; }' ;;
+  'is-enabled --quiet buntos-irq-balance.service'|'is-enabled --quiet buntos-root-compression.service')
+    test -L "/etc/systemd/system/multi-user.target.wants/${@: -1}" ;;
+  'enable buntos-irq-balance.service'|'enable buntos-root-compression.service')
+    mkdir -p /etc/systemd/system/multi-user.target.wants
+    ln -s "/etc/systemd/system/${@: -1}" /etc/systemd/system/multi-user.target.wants/ ;;
   'is-enabled --quiet buntos-greeter-brightness.service')
     test -L /etc/systemd/system/multi-user.target.wants/buntos-greeter-brightness.service ;;
   'enable buntos-greeter-brightness.service')
@@ -105,6 +110,7 @@ host_watch=/usr/libexec/buntos/usb-host-watch
 fallback=/usr/local/sbin/tb-usb-net-fallback
 factory=/usr/sbin/buntos-factory
 workstation=/usr/sbin/buntos-usb-workstation
+irq_link=/etc/systemd/system/multi-user.target.wants/buntos-irq-balance.service
 greeter_link=/etc/systemd/system/multi-user.target.wants/buntos-greeter-brightness.service
 
 "${deploy[@]}" "${options[@]}" --dry-run > /tmp/log
@@ -132,6 +138,8 @@ grep -F 'verified normal and charge-only systemd boot ordering' /tmp/log
 [ -f "$backup/current" ]
 [ -f "$wifi_unit" ]
 [ -L "$greeter_link" ]
+[ -L "$irq_link" ]
+[ -x /usr/libexec/buntos/irq-balance ]
 cmp -s tools/tb375fc/tb-usb-net-fallback "$fallback"
 cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/usb-host-watch "$host_watch"
 cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/sbin/buntos-factory "$factory"
@@ -162,6 +170,7 @@ grep -F 'Restored system files' /tmp/log
 [ ! -e "$backup/current" ]
 [ ! -e "$wifi_unit" ]
 [ ! -L "$greeter_link" ]
+[ ! -L "$irq_link" ]
 grep -Fx 'stock guard' "$guard"
 grep -Fx 'stock host watch' "$host_watch"
 grep -Fx 'local fallback' "$fallback"

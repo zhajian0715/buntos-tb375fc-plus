@@ -1,0 +1,25 @@
+Subject: [PATCH] usb: typec: reject the unsupported DP device role before acquiring a plug
+
+The local port only supports DFP_D. Being connected as a USB peripheral
+is a normal non-match, including when the host is the workstation.
+
+--- a/drivers/usb/typec/altmodes/displayport.c
++++ b/drivers/usb/typec/altmodes/displayport.c
+@@ -761,13 +761,15 @@
+ int dp_altmode_probe(struct typec_altmode *alt)
+ {
+ 	const struct typec_altmode *port = typec_altmode_get_partner(alt);
+-	struct typec_altmode *plug = typec_altmode_get_plug(alt, TYPEC_PLUG_SOP_P);
++	struct typec_altmode *plug;
+ 	struct fwnode_handle *fwnode;
+ 	struct dp_altmode *dp;
+ 
+ 	/* Port can only be DFP_U. */
+ 	if (typec_altmode_get_data_role(alt) != TYPEC_HOST)
+-		return -EPROTO;
++		return -ENODEV;
++
++	plug = typec_altmode_get_plug(alt, TYPEC_PLUG_SOP_P);
+ 
+ 	/* Make sure we have compatible pin configurations */
+ 	if (!(DP_CAP_PIN_ASSIGN_DFP_D(port->vdo) &

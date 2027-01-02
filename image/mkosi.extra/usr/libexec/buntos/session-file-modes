@@ -14,10 +14,13 @@ mode() {
         fi
     done
 }
-mode 0755 /usr/libexec/buntos/{session-file-modes,user-dirs,auto-brightness} \
+mode 0755 /usr/lib/systemd/{logind.conf.d,sleep.conf.d,system-sleep} \
+    /usr/lib/systemd/system/{systemd-growfs-root,systemd-suspend,systemd-timesyncd}.service.d \
+    /usr/libexec/buntos/{session-file-modes,user-dirs,auto-brightness,irq-balance} \
     /usr/share/alsa/ucm2/conf.d/TB375FC /usr/share/fcitx5/themes/buntos{,-dark} \
     /etc/xdg/fcitx5{,/conf} /usr/local/share/applications /usr/share/buntos /etc/firefox-esr
-mode 0644 /usr/share/alsa/ucm2/conf.d/TB375FC/{HiFi,TB375FC}.conf \
+mode 0644 /usr/lib/systemd/user/buntos-desktop-ready.target \
+    /usr/share/alsa/ucm2/conf.d/TB375FC/{HiFi,TB375FC}.conf \
     /usr/share/polkit-1/rules.d/49-buntos-packagekit.rules \
     /usr/share/wireplumber/wireplumber.conf.d/50-buntos-tb375fc-volume.conf \
     /usr/share/libinput/50-buntos-tb375fc.quirks /usr/lib/systemd/user/buntos-auto-brightness.service \
@@ -29,7 +32,7 @@ mode 0644 /usr/share/alsa/ucm2/conf.d/TB375FC/{HiFi,TB375FC}.conf \
     /usr/lib/systemd/system/{buntos-swapfile.service,buntos-vm-sleep.service,swap-swapfile.swap} \
     /usr/lib/systemd/system/systemd-timesyncd.service.d/10-buntos.conf \
     /usr/lib/systemd/system-preset/{10-buntos-tb375fc.preset,20-buntos-network.preset} \
-    /usr/lib/systemd/system/{buntos-bluetooth,buntos-boot-check,buntos-boot-ok,buntos-charge,buntos-charging,buntos-display,buntos-gpu,buntos-greeter-brightness,buntos-home,buntos-kedump-clear,buntos-power-profile,buntos-sleep-keys,buntos-slot-keep,buntos-sound,buntos-usb-gadget,buntos-usb-host-watch,buntos-usb-shell,buntos-usb-sshd,buntos-video,buntos-video-late,buntos-wifi,buntos-wifi-boot-kick}.service \
+    /usr/lib/systemd/system/{buntos-bluetooth,buntos-boot-check,buntos-boot-ok,buntos-charge,buntos-charging,buntos-display,buntos-gpu,buntos-greeter-brightness,buntos-home,buntos-irq-balance,buntos-root-compression,buntos-kedump-clear,buntos-power-profile,buntos-sleep-keys,buntos-slot-keep,buntos-sound,buntos-usb-gadget,buntos-usb-host-watch,buntos-usb-shell,buntos-usb-sshd,buntos-video,buntos-video-late,buntos-wifi,buntos-wifi-boot-kick}.service \
     /usr/lib/systemd/system/buntos-charging.target \
     /usr/lib/systemd/system/systemd-growfs-root.service.d/10-buntos.conf \
     /usr/lib/systemd/system/systemd-suspend.service.d/50-buntos-charge-sleep.conf \

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Enable lightweight compression on the tablet Btrfs root
+After=local-fs.target
+ConditionPathIsReadWrite=/
+ConditionPathIsMountPoint=/
+
+[Service]
+Type=oneshot
+ExecCondition=/bin/sh -c 'test "$(findmnt -n -o FSTYPE /)" = btrfs && ! findmnt -n -o OPTIONS / | grep -Eq "(^|,)compress(-force)?="'
+ExecStart=/bin/mount -o remount,compress=zstd:1 /
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

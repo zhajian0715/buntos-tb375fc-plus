@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Automatic USB-NCM internet fallback supervisor for TB375FC buntOS.
-# Whenever wlan0 has NO default route and the host Mac's USB SOCKS5 gateway (172.16.42.2:10842) is reachable,
-# brings up an isolated verge-mihomo TUN (tb-usb-tun) excluding 172.16.42.0/24 and Tailscale 100.64.0.0/10.
-# As soon as wlan0 acquires a native Wi-Fi default route, cleanly stops tb-usb-tun so native Wi-Fi takes over.
+# With no Wi-Fi default, use the Mac's USB SOCKS5 gateway via tb-usb-tun.
+# Keep the connected USB SSH subnet intact. Route 100.64/10 through the
+# tunnel only while our fallback is active and tailscaled is paused.
 
 set -euo pipefail
 
@@ -17,6 +17,11 @@ MAC_PORT="${MAC_USB_SOCKS_PORT:-10842}"
 MIHOMO_BIN="/usr/bin/verge-mihomo"
 
 child_pid=""
+monitor_pid=""
+reader_pid=""
+retry_after=0
+retry_seconds=5
+health_seconds=15
 
 write_config() {
   for asset in Country.mmdb ASN.mmdb geoip.dat geosite.dat; do
@@ -76,8 +81,13 @@ wifi_has_default_route() {
   ip -4 route show default dev wlan0 2>/dev/null | grep -q .
 }
 
+usb_ready() {
+  # The gadget can keep its address after the cable is unplugged.
+  ip -o link show up dev usb0 2>/dev/null | grep -qw LOWER_UP &&
+    ip -o -4 addr show dev usb0 2>/dev/null | grep -q ' inet 172\.16\.42\.'
+}
+
 mac_socks_reachable() {
-  ip -4 addr show dev usb0 2>/dev/null | grep -q "172\.16\.42\." || return 1
   python3 - "$MAC_IP" "$MAC_PORT" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -162,30 +172,90 @@ start_tunnel() {
 }
 
 reconcile() {
-  if wifi_has_default_route; then
-    if [ -n "$child_pid" ] || [ -f "$TAILSCALED_PAUSED" ]; then
+  retry_after=0
+  if wifi_has_default_route || ! usb_ready; then
+    if [ -n "$child_pid" ]; then stop_tunnel; fi
+    restore_tailscaled || retry_after=$retry_seconds
+    return 0
+  fi
+
+  # A SOCKS restart produces no netlink event. Only probe on a usable
+  # USB link without native Wi-Fi, with a slower check while connected.
+  retry_after=$retry_seconds
+  if [ -n "$child_pid" ] && ! kill -0 "$child_pid" 2>/dev/null; then
+    stop_tunnel
+    restore_tailscaled || true
+    return 0
+  fi
+  if [ -z "$child_pid" ]; then
+    # Recover ownership left behind by a previous supervisor crash.
+    restore_tailscaled || return 0
+  fi
+  if ! mac_socks_reachable; then
+    if [ -n "$child_pid" ]; then
+      echo "tb-usb-net-fallback: host Mac USB gateway unreachable -> tearing down tb-usb-tun"
       stop_tunnel
       restore_tailscaled || true
     fi
     return 0
   fi
+  if [ -n "$child_pid" ] || start_tunnel; then
+    retry_after=$health_seconds
+  fi
+}
 
-  if [ -n "$child_pid" ] && ! kill -0 "$child_pid" 2>/dev/null; then
-    stop_tunnel
-  fi
-  if mac_socks_reachable; then
-    if [ -z "$child_pid" ]; then
-      start_tunnel || true
+read_network_event() {
+  local event rc deadline=$((SECONDS + retry_after))
+  local -a timeout=()
+  while true; do
+    if (( retry_after )); then
+      (( SECONDS < deadline )) || return 0
+      timeout=(-t "$((deadline - SECONDS))")
     fi
-  elif [ -n "$child_pid" ]; then
-    echo "tb-usb-net-fallback: host Mac USB gateway unreachable -> tearing down tb-usb-tun"
-    stop_tunnel
+    IFS= read -r -u "$event_fd" "${timeout[@]}" event || {
+      rc=$?
+      (( rc > 128 )) && return 0 # read timeout
+      echo "tb-usb-net-fallback: ip monitor exited" >&2
+      return 1 # let systemd restart the supervisor
+    }
+    # Ignore route changes from our own tunnel and tailscaled.
+    [[ "$event" =~ (^|[[:space:]])(usb0|wlan0)([[:space:]:@]|$) ]] && return 0
+  done
+}
+
+stop_reader() {
+  if [ -n "$reader_pid" ]; then
+    kill "$reader_pid" 2>/dev/null || true
+    wait "$reader_pid" 2>/dev/null || true
+    reader_pid=""
   fi
+}
+
+wait_for_change() {
+  local finished rc=0
+  if [ -z "$child_pid" ]; then
+    read_network_event
+    return
+  fi
+  # Bash 5.1+: wake immediately on a tunnel crash, even without a route event.
+  read_network_event &
+  reader_pid=$!
+  wait -n -p finished "$child_pid" "$reader_pid" || rc=$?
+  if [ "${finished:-}" = "$reader_pid" ]; then
+    reader_pid=""
+    return "$rc"
+  fi
+  stop_reader
 }
 
 cleanup() {
   local rc=$?
   trap - EXIT
+  stop_reader
+  if [ -n "$monitor_pid" ]; then
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+  fi
   stop_tunnel
   restore_tailscaled || true
   exit "$rc"
@@ -200,9 +270,15 @@ main() {
     exit 1
   fi
   write_config
+  exec {event_fd}< <(exec ip -o -4 monitor link address route)
+  monitor_pid=$!
+  # Cover the short race between forking ip monitor and its subscription
+  # with a single catch-up snapshot before allowing an indefinite wait.
+  reconcile
+  if (( ! retry_after )); then retry_after=1; fi
   while true; do
+    wait_for_change
     reconcile
-    sleep 4
   done
 }
 

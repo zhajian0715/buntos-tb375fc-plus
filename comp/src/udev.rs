@@ -481,6 +481,47 @@ impl OutputSurface {
     }
 }
 
+fn drm_driver(path: &Path) -> Option<PathBuf> {
+    let card = path.file_name()?;
+    std::fs::read_link(Path::new("/sys/class/drm").join(card).join("device/driver")).ok()
+}
+
+fn create_renderer(
+    kms: &Path,
+    gpus: &[PathBuf],
+    scanout: &GbmDevice<DrmDeviceFd>,
+) -> Result<(EGLDisplay, GlesRenderer), Box<dyn Error>> {
+    // The MediaTek display controller cannot map many large client DMA-BUF segments.
+    // Use Panthor directly for EGL and keep the output allocator on the display card.
+    // A primary GPU fd can negotiate context priority independently of the KMS fd.
+    if drm_driver(kms).is_some_and(|driver| driver.ends_with("mediatek-drm"))
+        && let Some(gpu) = gpus.iter().find(|path| {
+            drm_driver(path).is_some_and(|driver| driver.ends_with("panthor"))
+        })
+    {
+        let open = || -> Result<_, Box<dyn Error>> {
+            let fd = std::fs::OpenOptions::new().read(true).write(true).open(gpu)?;
+            let gbm = GbmDevice::new(fd)?;
+            // EGLDisplay owns this GBM device and keeps the GPU fd alive.
+            let display = unsafe { EGLDisplay::new(gbm)? };
+            let context = EGLContext::new_with_priority(&display, ContextPriority::High)?;
+            let renderer = unsafe { GlesRenderer::new(context)? };
+            Ok((display, renderer))
+        };
+        match open() {
+            Ok(pair) => {
+                tracing::info!("EGL on {}, scanout on {}", gpu.display(), kms.display());
+                return Ok(pair);
+            }
+            Err(err) => tracing::warn!("could not initialize Panthor directly: {err}"),
+        }
+    }
+    // The native GBM handle is retained by EGLDisplay.
+    let display = unsafe { EGLDisplay::new(scanout.clone())? };
+    let context = EGLContext::new_with_priority(&display, ContextPriority::High)?;
+    Ok((display, unsafe { GlesRenderer::new(context)? }))
+}
+
 pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, BuntState> = EventLoop::try_new()?;
     let display: Display<BuntState> = Display::new()?;
@@ -538,12 +579,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let (drm, drm_notifier) = DrmDevice::new(fd.clone(), false)?;
     let gbm = GbmDevice::new(fd)?;
 
-    // 안전: GBM 장치는 EGL 디스플레이보다 오래 산다 (둘 다 UdevData가 끝까지 가진다)
-    let egl_display = unsafe { EGLDisplay::new(gbm.clone())? };
-    // 앱의 GPU 작업이 많을 때도 컴포지터의 그리기가 먼저 돌게 높은 우선순위를 달라고 한다. EGL_IMG_context_priority가
-    // 없거나 드라이버가 권한(CAP_SYS_NICE 등)을 보고 거절하면 보통 우선순위로 만든다
-    let egl_context = EGLContext::new_with_priority(&egl_display, ContextPriority::High)?;
-    let mut renderer = unsafe { GlesRenderer::new(egl_context)? };
+    let (egl_display, mut renderer) = create_renderer(&path, &gpus, &gbm)?;
     // 렌더러가 CPU로 그리는지만 보던 것을, 앱이 GPU로 그릴 수 있는지까지 정하게 바꿨다 (gpu.rs)
     let renderer_name = renderer_name(&mut renderer);
     let mut rendering = Rendering::from_renderer_name(&renderer_name);
@@ -3659,6 +3695,9 @@ impl BuntState {
         // 막대처럼 보이지 않은 표면은 HIDDEN_FRAME_INTERVAL마다 한 번만 받아, 보이지 않는
         // 애니메이션(시스템 모니터의 그래프 등)이 계속 그려지며 CPU를 쓰지 않게 한다
         let elapsed = self.start_time.elapsed();
+        // GTK compares wl_callback.done with CLOCK_MONOTONIC. Process-relative
+        // timestamps fall outside that window after a login or compositor restart.
+        let frame_time: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new().now().into();
         for window in self.space.elements() {
             // 소프트웨어 렌더러에서는 앞에 있지 않은 창(시스템 모니터의 그래프 등)이 애니메이션을
             // 30Hz로 그리게 한다. 뒤의 창이 60Hz로 그리면 그 합성만으로 CPU 한 코어의 절반을 썼다
@@ -3677,7 +3716,7 @@ impl BuntState {
             }
             window.send_frame(
                 &output,
-                elapsed,
+                frame_time,
                 HIDDEN_FRAME_INTERVAL,
                 surface_primary_scanout_output,
             );
@@ -3685,17 +3724,17 @@ impl BuntState {
         for layer in layer_map_for_output(&output).layers() {
             layer.send_frame(
                 &output,
-                elapsed,
+                frame_time,
                 HIDDEN_FRAME_INTERVAL,
                 surface_primary_scanout_output,
             );
         }
-        self.session_lock.send_frames(&output, elapsed);
+        self.session_lock.send_frames(&output, frame_time);
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
             send_frames_surface_tree(
                 cursor_surface,
                 &output,
-                elapsed,
+                frame_time,
                 HIDDEN_FRAME_INTERVAL,
                 surface_primary_scanout_output,
             );
@@ -3704,7 +3743,7 @@ impl BuntState {
             send_frames_surface_tree(
                 &icon.surface,
                 &output,
-                elapsed,
+                frame_time,
                 HIDDEN_FRAME_INTERVAL,
                 surface_primary_scanout_output,
             );

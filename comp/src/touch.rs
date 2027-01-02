@@ -30,10 +30,7 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        calloop::{
-            RegistrationToken,
-            timer::{TimeoutAction, Timer},
-        },
+        calloop::timer::{TimeoutAction, Timer},
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
     utils::{
@@ -743,7 +740,8 @@ pub struct Touch {
     leave_turn: u64,
     /// 단일 손가락 연속 스크롤의 VBlank 정렬 리샘플러와 페이지 플립 휴지 시의 보조 타이머
     resampler: Option<TouchResampler>,
-    resampler_timer: Option<RegistrationToken>,
+    resampler_timer: Option<u64>,
+    resampler_generation: u64,
     /// 현재 진행 중인 터치 시퀀스에서 클라이언트에 보낸 마지막 wl_touch 시각(ms).
     /// 시계 점프·리샘플 플러시·손가락 떼기·둘째 손가락 터치가 겹쳐도 시각이 뒤로 가지 않게 지킨다
     last_client_time_ms: Option<u32>,
@@ -1424,9 +1422,9 @@ impl BuntState {
     }
 
     fn disarm_touch_resampler_timer(&mut self) {
-        if let Some(token) = self.touch.resampler_timer.take() {
-            self.loop_handle.remove(token);
-        }
+        // The timer may already be in calloop's ready batch when a VBlank
+        // consumes the sample. Let that callback expire without touching a newer timer.
+        self.touch.resampler_timer = None;
     }
 
     pub(crate) fn clear_touch_resampler(&mut self) {
@@ -1609,9 +1607,14 @@ impl BuntState {
         } else {
             interval
         };
+        self.touch.resampler_generation = self.touch.resampler_generation.wrapping_add(1);
+        let generation = self.touch.resampler_generation;
         let result = self
             .loop_handle
-            .insert_source(Timer::from_duration(initial), |_, _, state| {
+            .insert_source(Timer::from_duration(initial), move |_, _, state| {
+                if state.touch.resampler_timer != Some(generation) {
+                    return TimeoutAction::Drop;
+                }
                 let Some((interval, vblank_active)) = state.touch_vblank_cadence() else {
                     state.touch.resampler_timer = None;
                     state.flush_touch_resampler(None);
@@ -1664,7 +1667,7 @@ impl BuntState {
                 }
             });
         match result {
-            Ok(token) => self.touch.resampler_timer = Some(token),
+            Ok(_) => self.touch.resampler_timer = Some(generation),
             Err(err) => {
                 tracing::warn!("failed to arm touch resampler timer: {err}");
                 self.flush_touch_resampler(None);

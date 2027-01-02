@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Spread TB375FC display, GPU and I/O interrupts across online CPUs
+After=buntos-gpu.service buntos-display.service buntos-wifi.service
+ConditionPathExists=/sys/firmware/devicetree/base/compatible
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/buntos/irq-balance
+
+[Install]
+WantedBy=multi-user.target
