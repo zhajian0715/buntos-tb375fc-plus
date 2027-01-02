@@ -7,7 +7,12 @@
 //! 열리고, 메뉴가 없는 항목은 앱에 Activate를 보낸다. 사용자는 시스템 설정의 메뉴 막대
 //! 페이지에서 앱 항목을 모두 숨길 수 있다(show-status-items).
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::Path,
+    rc::Rc,
+};
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 
@@ -18,6 +23,8 @@ const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 const DEFAULT_ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
+#[cfg(test)]
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 /// 셸이 따로 그리는 항목 (fcitx5 입력기는 입력 소스 항목이 맡는다)
 const HIDDEN_IDS: &[&str] = &["Fcitx"];
 const ICON_SIZE: i32 = 16;
@@ -72,8 +79,19 @@ impl Address {
 
 struct Inner {
     container: gtk::Box,
-    items: RefCell<HashMap<Address, gtk::Widget>>,
-    connection: RefCell<Option<gio::DBusConnection>>,
+    items: RefCell<HashMap<Address, RegisteredItem>>,
+    pending: RefCell<HashSet<(Address, String)>>,
+}
+
+struct RegisteredItem {
+    view: Rc<ItemView>,
+    watch: crate::dbus::NameWatch,
+}
+
+impl Drop for RegisteredItem {
+    fn drop(&mut self) {
+        self.watch.stop();
+    }
 }
 
 /// 메뉴 막대에 넣는 항목 상자를 만들고 Watcher를 연다
@@ -84,7 +102,7 @@ pub fn build() -> gtk::Box {
     let inner = Rc::new(Inner {
         container: container.clone(),
         items: RefCell::default(),
-        connection: RefCell::default(),
+        pending: RefCell::default(),
     });
     let (acquired, keep) = (inner.clone(), visibility);
     gio::bus_own_name(
@@ -95,14 +113,13 @@ pub fn build() -> gtk::Box {
             let _ = &keep;
             register_watcher(&acquired, &connection);
         },
-        |_, _| {},
+        |connection, _| emit(&connection, "StatusNotifierHostRegistered", None),
         |_, name| eprintln!("bunt-shell: could not own {name}; app menu bar items are off"),
     );
     container
 }
 
 fn register_watcher(inner: &Rc<Inner>, connection: &gio::DBusConnection) {
-    inner.connection.replace(Some(connection.clone()));
     let info = gio::DBusNodeInfo::for_xml(WATCHER_XML)
         .ok()
         .and_then(|node| node.lookup_interface(WATCHER_NAME));
@@ -120,9 +137,25 @@ fn register_watcher(inner: &Rc<Inner>, connection: &gio::DBusConnection) {
                 match method {
                     "RegisterStatusNotifierItem" => {
                         let service: String = params.child_value(0).get().unwrap_or_default();
-                        let address = Address::parse(&service, sender.unwrap_or_default());
+                        let Some(sender) = sender else {
+                            invocation.return_dbus_error(
+                                "org.freedesktop.DBus.Error.InvalidArgs",
+                                "Registration requires a sender",
+                            );
+                            return;
+                        };
+                        let address = Address::parse(&service, sender);
+                        if !gio::dbus_is_name(&address.bus)
+                            || glib::variant::ObjectPath::try_from(address.path.as_str()).is_err()
+                        {
+                            invocation.return_dbus_error(
+                                "org.freedesktop.DBus.Error.InvalidArgs",
+                                "Invalid status item address",
+                            );
+                            return;
+                        }
                         invocation.return_value(None);
-                        add_item(&inner, &connection, address);
+                        add_item(&inner, &connection, address, sender);
                     }
                     "RegisterStatusNotifierHost" => invocation.return_value(None),
                     _ => invocation.return_dbus_error(
@@ -147,10 +180,7 @@ fn register_watcher(inner: &Rc<Inner>, connection: &gio::DBusConnection) {
         .build();
     if let Err(err) = registered {
         eprintln!("bunt-shell: StatusNotifierWatcher: {err}");
-        return;
     }
-    // 셸이 호스트이기도 하다고 알린다 (앱은 호스트가 생기면 다시 등록한다)
-    emit(connection, "StatusNotifierHostRegistered", None);
 }
 
 fn emit(connection: &gio::DBusConnection, signal: &str, args: Option<&glib::Variant>) {
@@ -163,256 +193,488 @@ fn emit(connection: &gio::DBusConnection, signal: &str, args: Option<&glib::Vari
     }
 }
 
-fn add_item(inner: &Rc<Inner>, connection: &gio::DBusConnection, address: Address) {
-    if inner.items.borrow().contains_key(&address) {
+fn add_item(inner: &Rc<Inner>, connection: &gio::DBusConnection, address: Address, sender: &str) {
+    let key = (address.clone(), sender.to_owned());
+    if inner
+        .items
+        .borrow()
+        .get(&address)
+        .is_some_and(|item| item.view.proxy.name().as_deref() == Some(sender))
+        || !inner.pending.borrow_mut().insert(key.clone())
+    {
         return;
     }
     let weak = Rc::downgrade(inner);
     let connection = connection.clone();
     glib::spawn_future_local(async move {
-        let Ok(proxy) = gio::DBusProxy::new_future(
+        let result = gio::DBusProxy::new_future(
             &connection,
-            gio::DBusProxyFlags::NONE,
+            gio::DBusProxyFlags::DO_NOT_AUTO_START,
             None,
-            Some(&address.bus),
+            Some(&key.1),
             &address.path,
             ITEM_INTERFACE,
         )
-        .await
-        else {
-            return;
+        .await;
+        // A well-known name can move to another process. Bind property reads,
+        // activation and menus to the unique name that registered this item.
+        let owns_name = if address.bus == key.1 {
+            true
+        } else {
+            connection
+                .call_future(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetNameOwner",
+                    Some(&(&address.bus,).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    2000,
+                )
+                .await
+                .ok()
+                .and_then(|reply| reply.get::<(String,)>())
+                .is_some_and(|(owner,)| owner == key.1)
         };
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        let id: String = proxy
-            .cached_property("Id")
-            .and_then(|value| value.get())
-            .unwrap_or_default();
-        if HIDDEN_IDS.contains(&id.as_str()) {
+        inner.pending.borrow_mut().remove(&key);
+        let Ok(proxy) = result else {
+            return;
+        };
+        if !owns_name || proxy.name_owner().is_none() {
             return;
         }
-        let widget = item_widget(&proxy, &connection, &address);
-        inner.container.append(&widget);
-        inner.items.borrow_mut().insert(address.clone(), widget);
+        // The same publisher can register one object by path or by its bus name.
+        if inner.items.borrow().iter().any(|(registered, item)| {
+            registered.path == address.path && item.view.proxy.name().as_deref() == Some(&key.1)
+        }) {
+            return;
+        }
+        let old = inner.items.borrow_mut().remove(&address);
+        if let Some(old) = old {
+            unregister(&inner, &connection, &address, old);
+        }
+        let view = item_widget(proxy);
+        let gone = Rc::downgrade(&inner);
+        let taken = gone.clone();
+        let (taken_address, gone_address) = (address.clone(), address.clone());
+        let (taken_owner, gone_owner) = (key.1.clone(), key.1);
+        let bus = connection.clone();
+        let watch = crate::dbus::watch_name_owner(
+            &connection,
+            &address.bus,
+            gio::BusNameWatcherFlags::NONE,
+            move |connection, owner| {
+                if owner != taken_owner
+                    && let Some(inner) = taken.upgrade()
+                {
+                    remove_item(&inner, &connection, &taken_address, &taken_owner);
+                }
+            },
+            move || {
+                if let Some(inner) = gone.upgrade() {
+                    remove_item(&inner, &bus, &gone_address, &gone_owner);
+                }
+            },
+        );
+        inner.container.append(&view.widget);
+        inner
+            .items
+            .borrow_mut()
+            .insert(address.clone(), RegisteredItem { view, watch });
         emit(
             &connection,
             "StatusNotifierItemRegistered",
             Some(&(address.id(),).to_variant()),
         );
-
-        // 앱이 끝나면 항목을 치운다. gio-rs의 이름 감시를 그대로 쓰면 버스 데몬이 갑자기 끝날 때 GLib이
-        // 사라짐 처리기에 준 NULL 연결을 unwrap해 셸이 죽었다. 그 일을 막는 dbus::watch_name으로 옮겼다
-        let weak = Rc::downgrade(&inner);
-        let (gone, bus) = (address.clone(), connection.clone());
-        let watch = crate::dbus::watch_name(
-            &connection,
-            &address.bus,
-            |_| {},
-            move || {
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                if let Some(widget) = inner.items.borrow_mut().remove(&gone) {
-                    inner.container.remove(&widget);
-                    emit(
-                        &bus,
-                        "StatusNotifierItemUnregistered",
-                        Some(&(gone.id(),).to_variant()),
-                    );
-                }
-            },
-        );
-        // 이름 감시는 항목이 사라질 때 함께 멈춘다
-        if let Some(widget) = inner.items.borrow().get(&address) {
-            widget.connect_destroy(move |_| watch.stop());
-        }
     });
 }
 
-/// 아이콘: 테마 이름이 있으면 그것(기호 아이콘이 있으면 흰 메뉴 막대에 맞게 그것), 없으면 픽스맵
-fn update_icon(image: &gtk::Image, proxy: &gio::DBusProxy) {
-    let text = |name: &str| -> String {
-        proxy
-            .cached_property(name)
-            .and_then(|value| value.get())
-            .unwrap_or_default()
-    };
-    let status = text("Status");
-    let name = if status == "NeedsAttention" && !text("AttentionIconName").is_empty() {
-        text("AttentionIconName")
-    } else {
-        text("IconName")
-    };
-    if !name.is_empty() {
-        if let Some(display) = gdk::Display::default() {
-            let theme = gtk::IconTheme::for_display(&display);
-            let path = text("IconThemePath");
-            if !path.is_empty()
-                && !theme
-                    .search_path()
-                    .iter()
-                    .any(|p| p.to_str() == Some(&path))
-            {
-                theme.add_search_path(&path);
-            }
-            let symbolic = format!("{name}-symbolic");
-            if theme.has_icon(&symbolic) {
-                image.set_icon_name(Some(&symbolic));
-                return;
-            }
-        }
-        image.set_icon_name(Some(&name));
+fn remove_item(inner: &Inner, connection: &gio::DBusConnection, address: &Address, owner: &str) {
+    let mut items = inner.items.borrow_mut();
+    if !items
+        .get(address)
+        .is_some_and(|item| item.view.proxy.name().as_deref() == Some(owner))
+    {
         return;
     }
-    if let Some(texture) = pixmap(proxy) {
-        image.set_paintable(Some(&texture));
+    let old = items.remove(address).unwrap();
+    drop(items);
+    unregister(inner, connection, address, old);
+}
+
+fn unregister(
+    inner: &Inner,
+    connection: &gio::DBusConnection,
+    address: &Address,
+    item: RegisteredItem,
+) {
+    item.view.remove_button();
+    inner.container.remove(&item.view.widget);
+    emit(
+        connection,
+        "StatusNotifierItemUnregistered",
+        Some(&(address.id(),).to_variant()),
+    );
+}
+
+type ItemProperties = HashMap<String, glib::Variant>;
+const ITEM_PROPERTIES: &[(&str, &str)] = &[
+    ("Id", "s"),
+    ("Title", "s"),
+    ("Status", "s"),
+    ("Menu", "o"),
+    ("IconThemePath", "s"),
+    ("IconName", "s"),
+    ("IconPixmap", "a(iiay)"),
+    ("AttentionIconName", "s"),
+    ("AttentionIconPixmap", "a(iiay)"),
+];
+
+fn property_text<'a>(properties: &'a ItemProperties, name: &str) -> &'a str {
+    properties
+        .get(name)
+        .and_then(glib::Variant::str)
+        .unwrap_or_default()
+}
+
+struct ItemView {
+    widget: gtk::Box,
+    image: gtk::Image,
+    proxy: gio::DBusProxy,
+    theme: RefCell<Option<(String, gtk::IconTheme)>>,
+    menu_path: RefCell<Option<glib::variant::ObjectPath>>,
+    announced: RefCell<ItemProperties>,
+    refreshing: Cell<bool>,
+    refresh_again: Cell<bool>,
+}
+
+impl ItemView {
+    fn update(&self, properties: &ItemProperties) {
+        self.update_button(properties);
+        let button = self.widget.first_child().unwrap();
+        let id = property_text(properties, "Id");
+        let title = property_text(properties, "Title");
+        let label = if title.is_empty() { id } else { title };
+        self.widget
+            .set_tooltip_text((!label.is_empty()).then_some(label));
+        if label.is_empty() {
+            button.reset_property(gtk::AccessibleProperty::Label);
+        } else {
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+        }
+        let status = property_text(properties, "Status");
+        self.widget
+            .set_visible(status != "Passive" && !HIDDEN_IDS.contains(&id));
+        self.update_icon(properties, status == "NeedsAttention");
+    }
+
+    fn remove_button(&self) {
+        if let Some(old) = self.widget.first_child() {
+            if let Some(menu) = old.downcast_ref::<gtk::MenuButton>() {
+                if let Some(popover) = menu.popover() {
+                    popover.popdown();
+                    popover.insert_action_group("sni", gio::ActionGroup::NONE);
+                }
+                menu.set_popover(gtk::Popover::NONE);
+                menu.set_child(gtk::Widget::NONE);
+            } else if let Some(button) = old.downcast_ref::<gtk::Button>() {
+                button.set_child(gtk::Widget::NONE);
+            }
+            self.widget.remove(&old);
+        }
+    }
+
+    fn update_button(&self, properties: &ItemProperties) {
+        let path = properties
+            .get("Menu")
+            .and_then(|value| value.get::<glib::variant::ObjectPath>())
+            .filter(|path| !matches!(path.as_str(), "/" | "/NO_DBUSMENU"));
+        if self.widget.first_child().is_some() && path == *self.menu_path.borrow() {
+            return;
+        }
+        self.remove_button();
+        let button: gtk::Widget = if let Some(path) = &path {
+            let button = gtk::MenuButton::builder()
+                .child(&self.image)
+                .css_classes(["status-item"])
+                .build();
+            let menu = DbusMenu::new(
+                &self.proxy.connection(),
+                &self.proxy.name().unwrap(),
+                path.as_str(),
+            );
+            let popover = gtk::PopoverMenu::from_model(Some(&menu.model));
+            // Scope menu actions to the popover so button activation opens the menu.
+            popover.insert_action_group("sni", Some(&menu.actions));
+            popover.set_has_arrow(false);
+            crate::menu_names::follow(&popover);
+            button.set_popover(Some(&popover));
+            crate::popups::guard(&button);
+            popover.connect_show(move |_| menu.about_to_show());
+            button.upcast()
+        } else {
+            let button = gtk::Button::builder()
+                .child(&self.image)
+                .css_classes(["status-item"])
+                .build();
+            let target = self.proxy.clone();
+            button.connect_clicked(move |button| {
+                if button.parent().is_some() {
+                    crate::dbus::call(&target, "Activate", Some(&(0i32, 0i32).to_variant()));
+                }
+            });
+            button.upcast()
+        };
+        self.widget.append(&button);
+        self.menu_path.replace(path);
+    }
+
+    fn update_icon(&self, properties: &ItemProperties, needs_attention: bool) {
+        let path = property_text(properties, "IconThemePath");
+        let system_theme = gtk::IconTheme::for_display(&self.image.display());
+        let mut private_theme = self.theme.borrow_mut();
+        if !Path::new(path).is_absolute() {
+            *private_theme = None;
+        } else if private_theme.as_ref().is_none_or(|(old, _)| old != path) {
+            let theme = gtk::IconTheme::new();
+            // A search path belongs to its publishing item, not the desktop theme.
+            theme.set_search_path(&[Path::new(path)]);
+            theme.set_theme_name(Some("hicolor"));
+            *private_theme = Some((path.to_owned(), theme));
+        }
+        let themes = private_theme
+            .iter()
+            .map(|(_, theme)| theme)
+            .chain([&system_theme]);
+        let scale = self.image.scale_factor();
+        let resolve = |name_property, pixmap_property| {
+            let name = property_text(properties, name_property);
+            let named_icon = if Path::new(name).is_absolute() {
+                Path::new(name).is_file().then(|| {
+                    gtk::IconPaintable::for_file(&gio::File::for_path(name), ICON_SIZE, scale)
+                        .upcast::<gdk::Paintable>()
+                })
+            } else {
+                themes.clone().find_map(|theme| {
+                    let symbolic = format!("{name}-symbolic");
+                    let name = if !name.ends_with("-symbolic") && theme.has_icon(&symbolic) {
+                        &symbolic
+                    } else if theme.has_icon(name) {
+                        name
+                    } else {
+                        return None;
+                    };
+                    Some(
+                        theme
+                            .lookup_icon(
+                                name,
+                                &[],
+                                ICON_SIZE,
+                                scale,
+                                self.image.direction(),
+                                gtk::IconLookupFlags::empty(),
+                            )
+                            .upcast::<gdk::Paintable>(),
+                    )
+                })
+            };
+            named_icon.or_else(|| {
+                pixmap(
+                    properties.get(pixmap_property)?,
+                    ICON_SIZE.saturating_mul(scale),
+                )
+                .map(|texture| texture.upcast())
+            })
+        };
+        let paintable = needs_attention
+            .then(|| resolve("AttentionIconName", "AttentionIconPixmap"))
+            .flatten()
+            .or_else(|| resolve("IconName", "IconPixmap"));
+        if let Some(paintable) = paintable {
+            self.image.set_paintable(Some(&paintable));
+        } else {
+            self.image
+                .set_icon_name(Some("application-x-executable-symbolic"));
+        }
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        if self.refreshing.replace(true) {
+            self.refresh_again.set(true);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let proxy = self.proxy.clone();
+        glib::spawn_future_local(async move {
+            loop {
+                let mut properties = read_properties(&proxy).await;
+                let Some(view) = weak.upgrade().filter(|view| view.widget.parent().is_some())
+                else {
+                    break;
+                };
+                // A newer signal invalidates the entire in-flight snapshot.
+                if view.refresh_again.replace(false) {
+                    continue;
+                }
+                let mut announced = view.announced.borrow_mut();
+                announced.retain(|name, _| !properties.contains_key(name));
+                properties.extend(
+                    announced
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone())),
+                );
+                view.update(&properties);
+                view.refreshing.set(false);
+                break;
+            }
+        });
     }
 }
 
-/// IconPixmap: a(iiay), ARGB32 (네트워크 바이트 순서). 메뉴 막대 크기에 가장 가까운 것을 고른다
-fn pixmap(proxy: &gio::DBusProxy) -> Option<gdk::Texture> {
-    let pixmaps: Vec<(i32, i32, Vec<u8>)> = proxy.cached_property("IconPixmap")?.get()?;
-    let (width, height, argb) = pixmaps
+async fn read_properties(proxy: &gio::DBusProxy) -> ItemProperties {
+    let mut properties = proxy
+        .call_future(
+            "org.freedesktop.DBus.Properties.GetAll",
+            Some(&(ITEM_INTERFACE,).to_variant()),
+            gio::DBusCallFlags::NONE,
+            2000,
+        )
+        .await
+        .ok()
+        .and_then(|reply| reply.get::<(ItemProperties,)>())
+        .map(|(properties,)| properties)
+        .unwrap_or_default();
+    // Older publishers can implement Get while omitting GetAll or particular fields.
+    for &(name, signature) in ITEM_PROPERTIES {
+        if properties
+            .get(name)
+            .is_some_and(|value| value.type_().as_str() == signature)
+        {
+            continue;
+        }
+        properties.remove(name);
+        if let Some((value,)) = proxy
+            .call_future(
+                "org.freedesktop.DBus.Properties.Get",
+                Some(&(ITEM_INTERFACE, name).to_variant()),
+                gio::DBusCallFlags::NONE,
+                2000,
+            )
+            .await
+            .ok()
+            .and_then(|reply| reply.get::<(glib::Variant,)>())
+            .filter(|(value,)| value.type_().as_str() == signature)
+        {
+            properties.insert(name.to_owned(), value);
+        }
+    }
+    properties
+}
+
+/// IconPixmap uses ARGB32 in network byte order.
+fn pixmap(value: &glib::Variant, desired_width: i32) -> Option<gdk::Texture> {
+    let pixmaps: Vec<(i32, i32, Vec<u8>)> = value.get()?;
+    let (width, height, mut argb, stride) = pixmaps
         .into_iter()
-        .filter(|(w, h, data)| *w > 0 && *h > 0 && data.len() == (*w * *h * 4) as usize)
-        .min_by_key(|(w, _, _)| (w - ICON_SIZE * 2).abs())?;
-    let rgba: Vec<u8> = argb
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|[a, r, g, b]| [*r, *g, *b, *a])
-        .collect();
+        .filter_map(|(width, height, data)| {
+            let stride = usize::try_from(width).ok()?.checked_mul(4)?;
+            let len = stride.checked_mul(usize::try_from(height).ok()?)?;
+            (len != 0 && len == data.len()).then_some((width, height, data, stride))
+        })
+        .min_by_key(|(width, _, _, _)| width.abs_diff(desired_width))?;
+    for pixel in argb.chunks_exact_mut(4) {
+        pixel.rotate_left(1);
+    }
     Some(
         gdk::MemoryTexture::new(
             width,
             height,
             gdk::MemoryFormat::R8g8b8a8,
-            &glib::Bytes::from_owned(rgba),
-            (width * 4) as usize,
+            &glib::Bytes::from_owned(argb),
+            stride,
         )
         .upcast(),
     )
 }
 
-fn item_widget(
-    proxy: &gio::DBusProxy,
-    connection: &gio::DBusConnection,
-    address: &Address,
-) -> gtk::Widget {
+fn item_widget(proxy: gio::DBusProxy) -> Rc<ItemView> {
     let image = gtk::Image::new();
     image.set_pixel_size(ICON_SIZE);
-    update_icon(&image, proxy);
-    let menu_path: Option<glib::variant::ObjectPath> = proxy
-        .cached_property("Menu")
-        .and_then(|value| value.get())
-        .filter(|path: &glib::variant::ObjectPath| path.as_str() != "/");
-
-    let widget: gtk::Widget = match menu_path {
-        Some(menu_path) => {
-            let button = gtk::MenuButton::builder()
-                .child(&image)
-                .css_classes(["status-item"])
-                .build();
-            let menu = DbusMenu::new(connection, &address.bus, menu_path.as_str());
-            let popover = gtk::PopoverMenu::from_model(Some(&menu.model));
-            // 동작 묶음은 단추가 아니라 메뉴에 단다. 단추에 달면 GTK가 메뉴 항목의 동작을 단추의 접근성
-            // 동작으로 내보내, 에이전트가 단추를 누를 때 메뉴를 여는 대신 그 가운데 첫 항목을 실행했다
-            popover.insert_action_group("sni", Some(&menu.actions));
-            popover.set_has_arrow(false);
-            // 항목에 접근성 이름을 단다(GTK 4.24의 GtkModelButton은 이름이 비어 있다)
-            crate::menu_names::follow(&popover);
-            button.set_popover(Some(&popover));
-            crate::popups::guard(&button);
-            // 열기 직전에 앱에 알린다 (앱이 메뉴를 고칠 수 있다)
-            let opening = menu.clone();
-            popover.connect_show(move |_| opening.about_to_show());
-            // 메뉴 객체가 단추와 함께 산다
-            let keep = menu;
-            button.connect_destroy(move |_| {
-                let _ = &keep;
-            });
-            button.upcast()
-        }
-        None => {
-            let button = gtk::Button::builder()
-                .child(&image)
-                .css_classes(["status-item"])
-                .build();
-            let target = proxy.clone();
-            button.connect_clicked(move |_| {
-                crate::dbus::call(&target, "Activate", Some(&(0i32, 0i32).to_variant()));
-            });
-            button.upcast()
-        }
-    };
-
-    // 아이콘·상태가 바뀌면 다시 그린다. 신호를 받으면 캐시된 속성을 새로 읽는다
-    let (shown, target) = (widget.clone(), proxy.clone());
-    proxy.connect_local("g-signal", false, move |values| {
-        let signal: String = values.get(2)?.get().ok()?;
-        let target = target.clone();
-        let (shown, image) = (shown.clone(), image.clone());
-        if signal.starts_with("New") {
-            glib::spawn_future_local(async move {
-                for name in [
-                    "IconName",
-                    "IconPixmap",
-                    "AttentionIconName",
-                    "Status",
-                    "Title",
-                ] {
-                    if let Ok(reply) = target
-                        .connection()
-                        .call_future(
-                            target.name().as_deref(),
-                            &target.object_path(),
-                            "org.freedesktop.DBus.Properties",
-                            "Get",
-                            Some(&(ITEM_INTERFACE, name).to_variant()),
-                            None,
-                            gio::DBusCallFlags::NONE,
-                            -1,
-                        )
-                        .await
-                        && let Some(value) = reply.child_value(0).as_variant()
-                    {
-                        target.set_cached_property(name, Some(&value));
-                    }
+    let widget = gtk::Box::default();
+    widget.set_visible(false);
+    let view = Rc::new(ItemView {
+        widget,
+        image,
+        proxy,
+        theme: RefCell::default(),
+        menu_path: RefCell::default(),
+        announced: RefCell::default(),
+        refreshing: Cell::new(false),
+        refresh_again: Cell::new(false),
+    });
+    let weak = Rc::downgrade(&view);
+    view.proxy
+        .connect_local("g-properties-changed", false, move |values| {
+            let view = weak.upgrade()?;
+            let changed = values
+                .get(1)?
+                .get::<glib::Variant>()
+                .ok()?
+                .get::<ItemProperties>()?;
+            let invalidated = values.get(2)?.get::<Vec<String>>().ok()?;
+            {
+                let mut announced = view.announced.borrow_mut();
+                for name in invalidated {
+                    announced.remove(&name);
                 }
-                update_icon(&image, &target);
-                update_title(&shown, &target);
-                update_status(&shown, &target);
-            });
+                announced.extend(changed.into_iter().filter(|(name, value)| {
+                    ITEM_PROPERTIES
+                        .iter()
+                        .any(|(key, signature)| name == key && value.type_().as_str() == *signature)
+                }));
+            }
+            view.refresh();
+            None
+        });
+    let weak = Rc::downgrade(&view);
+    view.proxy.connect_local("g-signal", false, move |values| {
+        let signal: String = values.get(2)?.get().ok()?;
+        if signal.starts_with("New")
+            && let Some(view) = weak.upgrade()
+        {
+            {
+                let mut announced = view.announced.borrow_mut();
+                let changed: &[&str] = match signal.as_str() {
+                    "NewMenu" => &["Menu"],
+                    "NewIcon" => &["IconName", "IconPixmap"],
+                    "NewAttentionIcon" => &["AttentionIconName", "AttentionIconPixmap"],
+                    "NewIconThemePath" => &["IconThemePath"],
+                    "NewStatus" => &["Status"],
+                    "NewTitle" => &["Title"],
+                    _ => &[],
+                };
+                for name in changed {
+                    announced.remove(*name);
+                }
+                if signal == "NewStatus"
+                    && let Some((status,)) = values
+                        .get(3)
+                        .and_then(|value| value.get::<glib::Variant>().ok())
+                        .and_then(|value| value.get::<(String,)>())
+                {
+                    announced.insert("Status".to_owned(), status.to_variant());
+                }
+            }
+            view.refresh();
         }
         None
     });
-    update_title(&widget, proxy);
-    update_status(&widget, proxy);
-    widget
-}
-
-/// 앱이 정한 제목을 툴팁과 접근성 이름으로 단다. 접근성 이름을 정하지 않으면 GTK가 아이콘이나 열린 메뉴의 글을
-/// 이어 붙여 이름을 만들어, 메뉴를 연 동안 이름이 메뉴 항목 글이 되었다(다른 메뉴 막대 단추 extras::button과
-/// 같다). 제목이 없으면 툴팁만 비운다
-fn update_title(widget: &gtk::Widget, proxy: &gio::DBusProxy) {
-    let title: String = proxy
-        .cached_property("Title")
-        .and_then(|value| value.get())
-        .unwrap_or_default();
-    widget.set_tooltip_text(Some(title.as_str()).filter(|title| !title.is_empty()));
-    if !title.is_empty() {
-        widget.update_property(&[gtk::accessible::Property::Label(&title)]);
-    }
-}
-
-/// Passive 항목은 숨긴다 (명세: 지금 알릴 것이 없는 항목)
-fn update_status(widget: &gtk::Widget, proxy: &gio::DBusProxy) {
-    let status: String = proxy
-        .cached_property("Status")
-        .and_then(|value| value.get())
-        .unwrap_or_default();
-    widget.set_visible(status != "Passive");
+    view.refresh();
+    view
 }
 
 /// 앱이 com.canonical.dbusmenu로 내보낸 메뉴를 GMenu로 옮긴 것
@@ -425,6 +687,7 @@ struct MenuInner {
     path: String,
     model: gio::Menu,
     actions: gio::SimpleActionGroup,
+    revision: Cell<u64>,
     /// 메뉴가 바뀌었다는 신호 구독. 메뉴와 함께 사라진다
     subscription: RefCell<Option<gio::SignalSubscription>>,
 }
@@ -441,7 +704,7 @@ type Layout = (i32, HashMap<String, glib::Variant>, Vec<glib::Variant>);
 
 /// dbusmenu 항목의 동작 이름 (동작 묶음 "sni" 안)
 fn action_name(id: i32) -> String {
-    format!("item-{}", id.unsigned_abs())
+    format!("item-{id}")
 }
 
 /// GetLayout의 자식 항목들을 model에 넣고, 누를 수 있는 항목마다 (dbusmenu id, 켜짐)을 `items`에
@@ -541,6 +804,7 @@ impl DbusMenu {
             path: path.to_owned(),
             model: gio::Menu::new(),
             actions: gio::SimpleActionGroup::new(),
+            revision: Cell::new(0),
             subscription: RefCell::default(),
         }));
         menu.reload();
@@ -594,26 +858,36 @@ impl DbusMenu {
     }
 
     fn reload(&self) {
-        let menu = self.clone();
+        let revision = self.revision.get().wrapping_add(1);
+        self.revision.set(revision);
+        let weak = Rc::downgrade(&self.0);
+        let (connection, bus, path) =
+            (self.connection.clone(), self.bus.clone(), self.path.clone());
         glib::spawn_future_local(async move {
             let properties: Vec<String> = Vec::new();
-            let Ok(reply) = menu
-                .connection
+            let Ok(reply) = connection
                 .call_future(
-                    Some(&menu.bus),
-                    &menu.path,
+                    Some(&bus),
+                    &path,
                     MENU_INTERFACE,
                     "GetLayout",
                     Some(&(0i32, -1i32, properties).to_variant()),
                     None,
                     gio::DBusCallFlags::NONE,
-                    -1,
+                    2000,
                 )
                 .await
             else {
                 return;
             };
-            let Some(root) = reply.child_value(1).get::<Layout>() else {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let menu = DbusMenu(inner);
+            if menu.revision.get() != revision {
+                return;
+            }
+            let Some((_, root)) = reply.get::<(u32, Layout)>() else {
                 return;
             };
             menu.model.remove_all();
@@ -631,15 +905,19 @@ impl DbusMenu {
         for (id, enabled) in items {
             let action = gio::SimpleAction::new(&action_name(id), None);
             action.set_enabled(enabled);
-            let menu = self.clone();
-            action.connect_activate(move |_, _| menu.clicked(id));
+            let weak = Rc::downgrade(&self.0);
+            action.connect_activate(move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    DbusMenu(inner).clicked(id);
+                }
+            });
             self.actions.add_action(&action);
         }
     }
 
     fn clicked(&self, id: i32) {
         let timestamp = (glib::monotonic_time() / 1000) as u32;
-        let data = glib::Variant::from_variant(&0i32.to_variant());
+        let data = 0i32.to_variant();
         self.connection.call(
             Some(&self.bus),
             &self.path,
@@ -664,6 +942,487 @@ mod tests {
     use super::*;
 
     #[test]
+    fn independent_items_follow_their_publisher_and_icon_updates() {
+        use std::{
+            fs,
+            process::Command,
+            time::{Duration, Instant},
+        };
+
+        const CHILD: &str = "BUNT_STATUS_ITEMS_GTK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "status_items::tests::independent_items_follow_their_publisher_and_icon_updates", "--nocapture"])
+                .env(CHILD, "1")
+                .env("GTK_A11Y", "none")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        if gtk::init().is_err() {
+            eprintln!("no display; skipping the status items GTK test");
+            return;
+        }
+        let Some((_serial, bus)) = crate::service_dialog::test_bus() else {
+            eprintln!("no dbus-daemon; skipping the status items GTK test");
+            return;
+        };
+        let context = glib::MainContext::default();
+        let connect = || {
+            gio::DBusConnection::for_address_sync(
+                &bus.bus_address().unwrap(),
+                gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                    | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+                None,
+                gio::Cancellable::NONE,
+            )
+            .unwrap()
+        };
+        let wait_for = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(
+                    Instant::now() < deadline,
+                    "status item did not reach the expected state"
+                );
+                if !context.iteration(false) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let node = gio::DBusNodeInfo::for_xml(&format!(
+            r#"
+            <node><interface name="{ITEM_INTERFACE}">
+              <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+              <property name="Id" type="s" access="read"/>
+              <property name="Title" type="s" access="read"/>
+              <property name="IconThemePath" type="s" access="read"/>
+              <property name="IconName" type="s" access="read"/>
+              <property name="Status" type="s" access="read"/>
+              <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+            </interface><interface name="{PROPERTIES_INTERFACE}">
+              <method name="GetAll"><arg type="s" direction="in"/><arg type="a{{sv}}" direction="out"/></method>
+              <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+            </interface></node>
+        "#
+        ))
+        .unwrap();
+        let interface = node.lookup_interface(ITEM_INTERFACE).unwrap();
+        let shell = connect();
+        let inner = Rc::new(Inner {
+            container: gtk::Box::new(gtk::Orientation::Horizontal, 0),
+            items: RefCell::default(),
+            pending: RefCell::default(),
+        });
+        let theme = gtk::IconTheme::for_display(&inner.container.display());
+        let system_paths = theme.search_path();
+        let dir = std::env::temp_dir().join(format!("bunt-status-icons-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        const SHARED_BUS_NAME: &str = "org.kde.StatusNotifierItem.Test";
+        let activations = Rc::new(Cell::new(0));
+        let request_name = |service: &gio::DBusConnection| {
+            let reply = service
+                .call_sync(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "RequestName",
+                    Some(&(SHARED_BUS_NAME, 0u32).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    2000,
+                    gio::Cancellable::NONE,
+                )
+                .unwrap();
+            assert_eq!(reply.get::<(u32,)>(), Some((1,)));
+        };
+        let publishers = ["first", "second", "replacement"].map(|id| {
+            let icon_path = dir.join(id);
+            fs::create_dir(&icon_path).unwrap();
+            let icon = icon_path.join("bunt-test-shared.svg");
+            fs::write(
+                &icon,
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#,
+            )
+            .unwrap();
+            let properties = Rc::new(RefCell::new(ItemProperties::from([
+                ("Id".into(), id.to_variant()),
+                ("Title".into(), id.to_variant()),
+                (
+                    "IconThemePath".into(),
+                    icon_path.to_str().unwrap().to_variant(),
+                ),
+                ("IconName".into(), "bunt-test-shared".to_variant()),
+                ("Status".into(), "Active".to_variant()),
+                (
+                    "AttentionIconPixmap".into(),
+                    vec![(1i32, 1i32, vec![255u8, 0, 255, 0])].to_variant(),
+                ),
+            ])));
+            let service = connect();
+            let current = properties.clone();
+            let activated = activations.clone();
+            let registration = service
+                .register_object(DEFAULT_ITEM_PATH, &interface)
+                .property(move |_, _, _, _, name| current.borrow()[name].clone())
+                .method_call(move |_, _, _, _, _, _, invocation| {
+                    activated.set(activated.get() + 1);
+                    invocation.return_value(None);
+                })
+                .build()
+                .unwrap();
+            let unique_name = service.unique_name().unwrap();
+            let address = if id == "second" {
+                Address::parse(DEFAULT_ITEM_PATH, &unique_name)
+            } else {
+                Address::parse(SHARED_BUS_NAME, &unique_name)
+            };
+            if id != "replacement" {
+                if id == "first" {
+                    request_name(&service);
+                }
+                // Both requests arrive before the first proxy is ready.
+                add_item(&inner, &shell, address.clone(), &unique_name);
+                add_item(&inner, &shell, address.clone(), &unique_name);
+            }
+            (service, registration, properties, address, icon)
+        });
+        wait_for(&|| {
+            inner.items.borrow().len() == 2
+                && inner
+                    .items
+                    .borrow()
+                    .values()
+                    .all(|item| item.view.widget.is_visible())
+                && inner.pending.borrow().is_empty()
+        });
+        assert_eq!(inner.container.observe_children().n_items(), 2);
+        for (_, _, _, address, icon) in &publishers[..2] {
+            let view = inner.items.borrow()[address].view.clone();
+            let paintable = view
+                .image
+                .paintable()
+                .unwrap()
+                .downcast::<gtk::IconPaintable>()
+                .unwrap();
+            assert_eq!(paintable.file().unwrap().path().as_ref(), Some(icon));
+        }
+        assert_eq!(theme.search_path(), system_paths);
+
+        let (service, _, properties, address, _) = &publishers[0];
+        let view = inner.items.borrow()[address].view.clone();
+        assert_eq!(view.proxy.name(), service.unique_name());
+        let owner = service.unique_name().unwrap();
+        let alternate = Address::parse(DEFAULT_ITEM_PATH, &owner);
+        add_item(&inner, &shell, alternate, &owner);
+        wait_for(&|| inner.pending.borrow().is_empty());
+        assert_eq!(inner.container.observe_children().n_items(), 2);
+        properties
+            .borrow_mut()
+            .insert("Status".into(), "NeedsAttention".to_variant());
+        service
+            .emit_signal(
+                None,
+                DEFAULT_ITEM_PATH,
+                ITEM_INTERFACE,
+                "NewAttentionIcon",
+                None,
+            )
+            .unwrap();
+        wait_for(&|| {
+            view.image
+                .paintable()
+                .is_some_and(|icon| icon.is::<gdk::Texture>())
+        });
+        properties.borrow_mut().extend([
+            ("Status".into(), "Passive".to_variant()),
+            ("Title".into(), "".to_variant()),
+            ("IconName".into(), "bunt-test-not-installed".to_variant()),
+        ]);
+        service
+            .emit_signal(
+                None,
+                DEFAULT_ITEM_PATH,
+                PROPERTIES_INTERFACE,
+                "PropertiesChanged",
+                Some(
+                    &(
+                        ITEM_INTERFACE,
+                        properties.borrow().clone(),
+                        Vec::<String>::new(),
+                    )
+                        .to_variant(),
+                ),
+            )
+            .unwrap();
+        wait_for(&|| !view.widget.is_visible());
+        assert_eq!(
+            view.image.icon_name().as_deref(),
+            Some("application-x-executable-symbolic")
+        );
+        assert_eq!(view.widget.tooltip_text().as_deref(), Some("first"));
+
+        let bulk_available = Rc::new(Cell::new(true));
+        let held_reply: Rc<RefCell<Option<gio::DBusMethodInvocation>>> = Rc::default();
+        let hold_next_bulk = Rc::new(Cell::new(false));
+        let _legacy_properties = service
+            .register_object(
+                DEFAULT_ITEM_PATH,
+                &node.lookup_interface(PROPERTIES_INTERFACE).unwrap(),
+            )
+            .method_call({
+                let (bulk, hold, held, values) = (
+                    bulk_available.clone(),
+                    hold_next_bulk.clone(),
+                    held_reply.clone(),
+                    properties.clone(),
+                );
+                move |_, _, _, _, method, args, invocation| match method {
+                    "GetAll" if hold.replace(false) => {
+                        held.replace(Some(invocation));
+                    }
+                    "GetAll" if bulk.get() => {
+                        let mut snapshot = values.borrow().clone();
+                        // This publisher always omits Menu and Id from GetAll.
+                        snapshot.remove("Menu");
+                        snapshot.remove("Id");
+                        invocation.return_value(Some(&(snapshot,).to_variant()));
+                    }
+                    "Get" => {
+                        let (_, name) = args.get::<(String, String)>().unwrap();
+                        if let Some(value) = values.borrow().get(&name) {
+                            invocation.return_value(Some(&(value,).to_variant()));
+                        } else {
+                            invocation.return_dbus_error(
+                                "org.freedesktop.DBus.Error.UnknownProperty",
+                                &name,
+                            );
+                        }
+                    }
+                    _ => invocation
+                        .return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method),
+                }
+            })
+            .build()
+            .unwrap();
+        let signal = |name| {
+            service
+                .emit_signal(None, DEFAULT_ITEM_PATH, ITEM_INTERFACE, name, None)
+                .unwrap();
+        };
+
+        let menu_node = gio::DBusNodeInfo::for_xml(&format!(
+            r#"<node><interface name="{MENU_INTERFACE}">
+              <method name="GetLayout">
+                <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+                <arg type="u" direction="out"/><arg type="(ia{{sv}}av)" direction="out"/>
+              </method>
+              <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/>
+                <arg type="v" direction="in"/><arg type="u" direction="in"/></method>
+            </interface></node>"#
+        ))
+        .unwrap();
+        let menu_interface = menu_node.lookup_interface(MENU_INTERFACE).unwrap();
+        let events: Rc<RefCell<Vec<String>>> = Rc::default();
+        let _menus = ["/OldMenu", "/NewMenu"].map(|path| {
+            let events = events.clone();
+            service
+                .register_object(path, &menu_interface)
+                .method_call(move |_, _, _, _, method, _, invocation| {
+                    if method == "GetLayout" {
+                        let child = entry(5, &[("label", path.to_variant())], &[]);
+                        let root = entry(0, &[], &[child]);
+                        invocation.return_value(Some(&glib::Variant::tuple_from_iter([
+                            1u32.to_variant(),
+                            root,
+                        ])));
+                    } else {
+                        events.borrow_mut().push(path.to_owned());
+                        invocation.return_value(None);
+                    }
+                })
+                .build()
+                .unwrap()
+        });
+        let menu_button = || {
+            view.widget
+                .first_child()?
+                .downcast::<gtk::MenuButton>()
+                .ok()
+        };
+        let menu_label = |button: &gtk::MenuButton| {
+            let popover = button.popover()?.downcast::<gtk::PopoverMenu>().ok()?;
+            let model = popover.menu_model()?.downcast::<gio::Menu>().ok()?;
+            sections(&model).first()?.first().map(|item| item.0.clone())
+        };
+        let (old_path, new_path) = (
+            glib::variant::ObjectPath::try_from("/OldMenu").unwrap(),
+            glib::variant::ObjectPath::try_from("/NewMenu").unwrap(),
+        );
+        let absolute_icon = publishers[0].4.with_file_name("absolute.svg");
+        fs::write(
+            &absolute_icon,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"/>"#,
+        )
+        .unwrap();
+        bulk_available.set(false);
+        properties.borrow_mut().extend([
+            ("Status".into(), "Active".to_variant()),
+            ("Menu".into(), old_path.to_variant()),
+            (
+                "IconName".into(),
+                absolute_icon.to_str().unwrap().to_variant(),
+            ),
+        ]);
+        signal("NewMenu");
+        wait_for(&|| menu_button().as_ref().and_then(menu_label).as_deref() == Some("/OldMenu"));
+        assert!(view.widget.is_visible());
+        let icon = view
+            .image
+            .paintable()
+            .unwrap()
+            .downcast::<gtk::IconPaintable>()
+            .unwrap();
+        assert_eq!(icon.file().unwrap().path().as_ref(), Some(&absolute_icon));
+        assert_eq!(icon.intrinsic_width(), ICON_SIZE);
+        let old_button = menu_button().unwrap();
+        let old_popover = old_button.popover().unwrap();
+        old_popover.activate_action("sni.item-5", None).unwrap();
+        wait_for(&|| events.borrow().len() == 1);
+
+        bulk_available.set(true);
+        properties
+            .borrow_mut()
+            .insert("Menu".into(), new_path.to_variant());
+        signal("NewMenu");
+        wait_for(&|| menu_button().as_ref().and_then(menu_label).as_deref() == Some("/NewMenu"));
+        assert!(old_button.popover().is_none());
+        assert!(old_popover.activate_action("sni.item-5", None).is_err());
+        menu_button()
+            .unwrap()
+            .popover()
+            .unwrap()
+            .activate_action("sni.item-5", None)
+            .unwrap();
+        wait_for(&|| events.borrow().len() == 2);
+        assert_eq!(&*events.borrow(), &["/OldMenu", "/NewMenu"]);
+
+        // This publisher can announce Menu without returning it from Get or GetAll.
+        properties.borrow_mut().remove("Menu");
+        let menu_change = ItemProperties::from([("Menu".into(), old_path.to_variant())]);
+        let announce_menu = || {
+            service
+                .emit_signal(
+                    None,
+                    DEFAULT_ITEM_PATH,
+                    PROPERTIES_INTERFACE,
+                    "PropertiesChanged",
+                    Some(&(ITEM_INTERFACE, &menu_change, Vec::<String>::new()).to_variant()),
+                )
+                .unwrap();
+        };
+        announce_menu();
+        wait_for(&|| menu_button().as_ref().and_then(menu_label).as_deref() == Some("/OldMenu"));
+        signal("NewMenu");
+        wait_for(&|| menu_button().is_none());
+        let activate = view
+            .widget
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        activate.emit_clicked();
+        wait_for(&|| activations.get() == 1);
+
+        // A slow earlier GetAll must never overwrite a later status or its click target.
+        let mut stale = properties.borrow().clone();
+        stale.insert("Title".into(), "stale".to_variant());
+        let applied_stale = Rc::new(Cell::new(false));
+        let observed = applied_stale.clone();
+        view.widget
+            .connect_notify_local(Some("tooltip-text"), move |widget, _| {
+                if widget.tooltip_text().as_deref() == Some("stale") {
+                    observed.set(true);
+                }
+            });
+        hold_next_bulk.set(true);
+        signal("NewTitle");
+        wait_for(&|| held_reply.borrow().is_some());
+        properties
+            .borrow_mut()
+            .insert("Id".into(), "Fcitx".to_variant());
+        signal("NewIcon");
+        wait_for(&|| view.refresh_again.get());
+        held_reply
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .return_value(Some(&(stale,).to_variant()));
+        wait_for(&|| !view.widget.is_visible());
+        assert!(!applied_stale.get());
+        properties
+            .borrow_mut()
+            .insert("Id".into(), "first".to_variant());
+        signal("NewIcon");
+        wait_for(&|| view.widget.is_visible());
+
+        announce_menu();
+        wait_for(&|| menu_button().as_ref().and_then(menu_label).as_deref() == Some("/OldMenu"));
+        let released_popover = menu_button().unwrap().popover().unwrap();
+        let released = service
+            .call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "ReleaseName",
+                Some(&(SHARED_BUS_NAME,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+                gio::Cancellable::NONE,
+            )
+            .unwrap();
+        assert_eq!(released.get::<(u32,)>(), Some((1,)));
+        wait_for(&|| inner.items.borrow().len() == 1);
+        assert!(!inner.items.borrow().contains_key(address));
+        assert_eq!(inner.container.observe_children().n_items(), 1);
+        assert!(!service.is_closed());
+        assert!(
+            released_popover
+                .activate_action("sni.item-5", None)
+                .is_err()
+        );
+        activate.emit_clicked();
+
+        let (replacement, _, _, same_address, _) = &publishers[2];
+        request_name(replacement);
+        add_item(
+            &inner,
+            &shell,
+            same_address.clone(),
+            &replacement.unique_name().unwrap(),
+        );
+        wait_for(&|| {
+            inner
+                .items
+                .borrow()
+                .get(same_address)
+                .is_some_and(|item| item.view.widget.is_visible())
+        });
+        let new = inner.items.borrow()[same_address].view.clone();
+        assert_eq!(new.proxy.name(), replacement.unique_name());
+        assert_eq!(new.widget.tooltip_text().as_deref(), Some("replacement"));
+        assert!(new.widget.is_visible());
+        assert_eq!(activations.get(), 1);
+        assert_eq!(events.borrow().len(), 2);
+        service.close_sync(gio::Cancellable::NONE).unwrap();
+        replacement.close_sync(gio::Cancellable::NONE).unwrap();
+        wait_for(&|| inner.items.borrow().len() == 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn items_register_by_bus_name_or_path() {
         assert_eq!(
             Address::parse("org.kde.StatusNotifierItem-42-1", ":1.7"),
@@ -686,6 +1445,12 @@ mod tests {
         assert_eq!(plain_label("_Open"), "Open");
         assert_eq!(plain_label("Save__As"), "Save_As");
         assert_eq!(plain_label("Quit"), "Quit");
+    }
+
+    #[test]
+    fn dbus_menu_ids_preserve_the_sign() {
+        assert_ne!(action_name(-42), action_name(42));
+        assert!(gio::Action::name_is_valid(&action_name(i32::MIN)));
     }
 
     /// dbusmenu 항목 하나 (ia{sv}av). 속성 값과 자식은 앱이 보내듯 상자(v)에 넣는다
