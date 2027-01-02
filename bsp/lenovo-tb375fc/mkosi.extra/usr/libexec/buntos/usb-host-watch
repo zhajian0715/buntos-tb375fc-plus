@@ -244,8 +244,14 @@ relieve() {
 watch_lines() {
 	local act=$1 line now hits=() kept last=-$QUIET
 	local pending="" pending_at=0 level=0 shed_at=-$SHED_GAP exhausted=0 held=() held_until=0 rc
+	local read_deadline=()
 	while :; do
-		if IFS= read -r -t "$TICK" line; then
+		# Wake for a timeout only while classifying a failure or holding a hub.
+		read_deadline=()
+		if [[ -n $pending ]] || ((${#held[@]} > 0)); then
+			read_deadline=(-t "$TICK")
+		fi
+		if IFS= read -r "${read_deadline[@]}" line; then
 			now=${line%%[ .]*}
 			[[ $now =~ ^[0-9]+$ ]] || continue
 		else

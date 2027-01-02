@@ -122,6 +122,14 @@ const NAMESPACE: &str = "bunt-osk";
 const READ_TOUCH: Duration = Duration::from_millis(12);
 const READ_POINTER: Duration = Duration::from_millis(150);
 const READ_TYPING: Duration = Duration::from_millis(10);
+
+fn reader_interval(mode: InputMode, revealed: bool) -> Duration {
+    match (mode, revealed) {
+        (_, true) => READ_TYPING,
+        (InputMode::Touch, false) => READ_TOUCH,
+        (InputMode::Pointer, false) => READ_POINTER,
+    }
+}
 const HIDE_DELAY: Duration = Duration::from_millis(250);
 const DIALOG_GAP: i32 = 16;
 
@@ -708,6 +716,7 @@ struct Inner {
     save_timer: RefCell<Option<glib::SourceId>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     reader: RefCell<Option<glib::SourceId>>,
+    input_mode: Cell<InputMode>,
     listeners: RefCell<Vec<Box<dyn Fn(bool)>>>,
     on_edge_radial: RefCell<Option<Rc<dyn Fn(EdgeSide, i32)>>>,
     on_script_action: RefCell<Option<Rc<dyn Fn(String, u32)>>>,
@@ -803,6 +812,7 @@ impl Osk {
             save_timer: RefCell::default(),
             hide_timer: RefCell::default(),
             reader: RefCell::default(),
+            input_mode: Cell::new(InputMode::Pointer),
             listeners: RefCell::default(),
             on_edge_radial: RefCell::default(),
             on_script_action: RefCell::default(),
@@ -823,7 +833,7 @@ impl Osk {
         osk.clip_input();
         osk.apply_presentation();
         osk.0.compositor.watch_text_input();
-        osk.read_every(READ_POINTER);
+        osk.sync_reader_interval();
 
         let on_mode = osk.clone();
         mode::watch(move |mode| on_mode.mode_changed(mode));
@@ -2015,12 +2025,10 @@ impl Osk {
     }
 
     fn mode_changed(&self, mode: InputMode) {
+        self.0.input_mode.set(mode);
         self.read_text_input();
         self.decide(|rules| rules.mode(mode));
-        self.read_every(match mode {
-            InputMode::Touch => READ_TOUCH,
-            InputMode::Pointer => READ_POINTER,
-        });
+        self.sync_reader_interval();
     }
 
     fn read_text_input(&self) {
@@ -2234,7 +2242,8 @@ impl Osk {
         inner.compositor.quick_paste(generation, selection_token);
     }
 
-    fn read_every(&self, interval: Duration) {
+    fn sync_reader_interval(&self) {
+        let interval = reader_interval(self.0.input_mode.get(), self.0.keyboard.is_revealed());
         let weak = Rc::downgrade(&self.0);
         let timer = glib::timeout_add_local(interval, move || {
             let Some(inner) = weak.upgrade() else {
@@ -2270,7 +2279,7 @@ impl Osk {
         if !inner.keyboard.is_revealed() {
             inner.keyboard.reveal();
             inner.compositor.show_candidates(true);
-            self.read_every(READ_TYPING);
+            self.sync_reader_interval();
         }
         self.reposition_satellites_only();
         self.sync_quick_paste();
@@ -2315,7 +2324,7 @@ impl Osk {
         inner.window.set_visible(false);
         inner.keyboard.conceal();
         inner.compositor.show_candidates(false);
-        self.read_every(READ_TOUCH);
+        self.sync_reader_interval();
         self.apply_input_region();
         set_insets(0, 0);
     }
@@ -2669,6 +2678,14 @@ fn placement(how: Avoid, keyboard: i32) -> Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hiding_the_keyboard_restores_the_idle_reader_for_the_current_mode() {
+        assert_eq!(reader_interval(InputMode::Pointer, true), READ_TYPING);
+        assert_eq!(reader_interval(InputMode::Touch, true), READ_TYPING);
+        assert_eq!(reader_interval(InputMode::Touch, false), READ_TOUCH);
+        assert_eq!(reader_interval(InputMode::Pointer, false), READ_POINTER);
+    }
 
     #[test]
     fn zero_shift_invariant_holds_across_all_wing_directions_and_tuner_states() {

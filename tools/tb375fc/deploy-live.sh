@@ -142,6 +142,7 @@ REQUIRED_FILES=(
   "${TB_SYSTEMD}/buntos-slot-keep.service"
   "${TB_LIBEXEC}/wifi-boot-kick"
   "${TB_LIBEXEC}/charge-guard"
+  "${TB_LIBEXEC}/usb-host-watch"
   "${TB_OVERLAY}/usr/sbin/buntos-factory"
   "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation"
   "${REPO_ROOT}/tools/tb375fc/tb-app-launch"
@@ -295,7 +296,9 @@ cp -f "${TB_SYSTEMD}/buntos-wifi-boot-kick.service" "${TB_SYSTEMD}/buntos-slot-k
       "${STAGE_DIR}/payload/systemd/"
 bash -n "${TB_LIBEXEC}/charge-guard"
 bash -n "${TB_LIBEXEC}/wifi-boot-kick"
-cp -f "${TB_LIBEXEC}/charge-guard" "${TB_LIBEXEC}/wifi-boot-kick" "${STAGE_DIR}/payload/libexec/"
+bash -n "${TB_LIBEXEC}/usb-host-watch"
+cp -f "${TB_LIBEXEC}/charge-guard" "${TB_LIBEXEC}/wifi-boot-kick" \
+      "${TB_LIBEXEC}/usb-host-watch" "${STAGE_DIR}/payload/libexec/"
 sh -n "${TB_OVERLAY}/usr/sbin/buntos-factory"
 sh -n "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation"
 cp -f "${TB_OVERLAY}/usr/sbin/buntos-factory" "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation" "${STAGE_DIR}/payload/sbin/"
@@ -1387,6 +1390,7 @@ BOOT_ARTIFACTS=(
   'systemd/buntos-slot-keep.service|/etc/systemd/system/buntos-slot-keep.service|0644'
   'libexec/wifi-boot-kick|/usr/libexec/buntos/wifi-boot-kick|0755'
   'libexec/charge-guard|/usr/libexec/buntos/charge-guard|0755'
+  'libexec/usb-host-watch|/usr/libexec/buntos/usb-host-watch|0755'
   'sbin/buntos-factory|/usr/sbin/buntos-factory|0755'
   'sbin/buntos-usb-workstation|/usr/sbin/buntos-usb-workstation|0755'
 )

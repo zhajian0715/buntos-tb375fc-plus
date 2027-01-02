@@ -45,9 +45,10 @@ EOF
   chmod 0755 "/usr/local/bin/$app"
 done
 printf 'stock guard\n' > /usr/libexec/buntos/charge-guard
+printf 'stock host watch\n' > /usr/libexec/buntos/usb-host-watch
 printf 'local fallback\n' > /usr/local/sbin/tb-usb-net-fallback
 printf 'stock factory\n' > /usr/sbin/buntos-factory
-chmod 0755 /usr/libexec/buntos/charge-guard /usr/local/sbin/tb-usb-net-fallback /usr/sbin/buntos-factory
+chmod 0755 /usr/libexec/buntos/{charge-guard,usb-host-watch} /usr/local/sbin/tb-usb-net-fallback /usr/sbin/buntos-factory
 printf 'custom foot\n' > /root/.config/foot/foot.ini
 printf 'custom tmux\n' > /root/.tmux.conf
 
@@ -100,6 +101,7 @@ options=(--allow-dirty --release-dir /tmp/release --no-reload-shell --usb-net-fa
 backup=/var/backups/tb375fc-deploy
 wifi_unit=/etc/systemd/system/buntos-wifi-boot-kick.service
 guard=/usr/libexec/buntos/charge-guard
+host_watch=/usr/libexec/buntos/usb-host-watch
 fallback=/usr/local/sbin/tb-usb-net-fallback
 factory=/usr/sbin/buntos-factory
 workstation=/usr/sbin/buntos-usb-workstation
@@ -119,6 +121,7 @@ grep -F 'succeeded cleanly' /tmp/log
 [ ! -e "$wifi_unit" ]
 [ ! -e "$backup/current" ]
 grep -Fx 'stock guard' "$guard"
+grep -Fx 'stock host watch' "$host_watch"
 grep -Fx 'local fallback' "$fallback"
 grep -Fx 'stock factory' "$factory"
 [ ! -e "$workstation" ]
@@ -130,6 +133,7 @@ grep -F 'verified normal and charge-only systemd boot ordering' /tmp/log
 [ -f "$wifi_unit" ]
 [ -L "$greeter_link" ]
 cmp -s tools/tb375fc/tb-usb-net-fallback "$fallback"
+cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/usb-host-watch "$host_watch"
 cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/sbin/buntos-factory "$factory"
 cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/sbin/buntos-usb-workstation "$workstation"
 
@@ -159,6 +163,7 @@ grep -F 'Restored system files' /tmp/log
 [ ! -e "$wifi_unit" ]
 [ ! -L "$greeter_link" ]
 grep -Fx 'stock guard' "$guard"
+grep -Fx 'stock host watch' "$host_watch"
 grep -Fx 'local fallback' "$fallback"
 grep -Fx 'stock factory' "$factory"
 [ ! -e "$workstation" ]
