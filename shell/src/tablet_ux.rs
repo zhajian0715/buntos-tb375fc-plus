@@ -823,6 +823,10 @@ impl TabletUx {
             window.set_margin(edge, 0);
         }
         window.set_child(Some(&canvas));
+        // Keep the full drag canvas, but only sample behind its visible
+        // controls (pill/orb, radial fan and placement buttons).
+        crate::blur_region::clip_blur_to_child(&window);
+        crate::blur_region::set_blur_widgets(&window, [canvas.clone().upcast()]);
 
         let initial_items = cfg.persistent.radial_items.clone();
         let initial_side = cfg.persistent.side;

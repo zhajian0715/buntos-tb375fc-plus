@@ -201,7 +201,11 @@ pub fn open(app: &gtk::Application, tr: &Rc<Translations>, services: &Services, 
     window.set_child(Some(&root));
     crate::blur_region::set_blur_widgets(
         &window,
-        [gallery.clone().upcast(), board.clone().upcast()],
+        [
+            gallery.clone().upcast(),
+            board.clone().upcast(),
+            editor.float.clone().upcast(),
+        ],
     );
     editor.redraw();
     editor.filter();

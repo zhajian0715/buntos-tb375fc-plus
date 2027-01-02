@@ -14,7 +14,10 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     rc::Rc,
-    sync::OnceLock,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,7 +26,7 @@ use gtk4::{self as gtk, gdk, glib, prelude::*};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     backend::ObjectId,
-    protocol::{wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry},
+    protocol::{wl_callback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry},
 };
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
@@ -126,6 +129,19 @@ impl BlurGlobals {
 
     fn flush(&self) {
         let _ = self.queue.borrow().flush();
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for RegistryState {
+    fn event(
+        _: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        ready: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        ready.store(true, Ordering::Release);
     }
 }
 
@@ -358,7 +374,7 @@ fn collect_widget_rects(
 struct WindowBlurData {
     active: RefCell<Option<ActiveEffect>>,
     targets: RefCell<Option<Vec<gtk::Widget>>>,
-    layout_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
+    layout_handler: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
     post_map_timer: RefCell<Option<glib::SourceId>>,
 }
 
@@ -418,31 +434,11 @@ fn sync_window_blur(
 
     let surface_id = wl_surface.id();
     let mut guard = data.active.borrow_mut();
-    let mut invalidated_stale = false;
     if guard.as_ref().is_some_and(|current| {
         current.surface_id != surface_id || current.manager_generation != manager_generation
     }) && let Some(prev) = guard.take()
     {
         prev.destroy();
-        invalidated_stale = true;
-    }
-    if rects.is_empty() {
-        if let Some(entry) = guard.as_mut()
-            && entry.last_rects.as_ref().is_none_or(|r| !r.is_empty())
-        {
-            entry.effect.set_blur_region(None);
-            entry.last_rects = Some(Vec::new());
-            globals.flush();
-            if !in_layout_phase {
-                surface.queue_render();
-            }
-        } else if invalidated_stale {
-            globals.flush();
-            if !in_layout_phase {
-                surface.queue_render();
-            }
-        }
-        return;
     }
     let entry = guard.get_or_insert_with(|| ActiveEffect {
         surface_id,
@@ -454,6 +450,8 @@ fn sync_window_blur(
         return;
     }
     entry.last_rects = Some(rects.clone());
+    // Clear the previous panel when switching to a non-blurred mode.
+    // An empty region cannot be used to enable glass on a full-size canvas.
     let region = compositor.create_region(&qh, ());
     for &(x, y, w, h) in &rects {
         region.add(x, y, w, h);
@@ -466,6 +464,50 @@ fn sync_window_blur(
     if !in_layout_phase {
         surface.queue_render();
     }
+}
+
+/// GTK may finish painting before GDK commits the new buffer. Wait for the
+/// compositor to consume a commit carrying the updated region. GDK reads the
+/// shared connection, so only dispatch already queued events here.
+pub fn after_region_commit(
+    window: &gtk::ApplicationWindow,
+    apply: impl Fn() + 'static,
+) -> Option<gtk::TickCallbackId> {
+    let surface = window
+        .surface()?
+        .downcast::<gdk4_wayland::WaylandSurface>()
+        .ok()?;
+    let wl_surface = surface.wl_surface()?;
+    let globals = globals(&WidgetExt::display(window))?;
+    let data = window_data(window);
+    let ready = Arc::new(AtomicBool::new(false));
+    let requested = std::cell::Cell::new(false);
+    let started = std::time::Instant::now();
+    window.queue_draw();
+    Some(window.add_tick_callback(move |window, _| {
+        let Some((_, _, _, qh)) = globals.handles() else {
+            apply();
+            return glib::ControlFlow::Break;
+        };
+        // A compositor can withhold callbacks for covered surfaces. Stop
+        // requesting ticks in that case and restore normal docked presentation.
+        if ready.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(1) {
+            apply();
+            return glib::ControlFlow::Break;
+        }
+        if !requested.get() {
+            sync_window_blur(window, &data, false);
+            if data.active.borrow().as_ref().is_some_and(|effect| {
+                effect.last_rects.as_ref().is_some_and(|r| !r.is_empty())
+            }) {
+                wl_surface.frame(&qh, ready.clone());
+                globals.flush();
+                requested.set(true);
+                window.queue_draw();
+            }
+        }
+        glib::ControlFlow::Continue
+    }))
 }
 
 /// 오버레이 창의 흐림 대상 위젯들을 직접 지정한다(제어 센터 편집의 갤러리·보드·끌기 타일 등)
@@ -490,12 +532,17 @@ pub fn clip_blur_to_child(window: &gtk::ApplicationWindow) {
             };
             let weak = window.downgrade();
             let data_for_layout = data.clone();
-            let id = surface.connect_layout(move |_, _, _| {
+            // A GtkFixed can move children without resizing its surface. Read
+            // their allocations after GTK layout and before the same frame's
+            // paint/commit. This never requests a continuous frame clock.
+            let clock = surface.frame_clock();
+            let id = clock.connect_local("layout", true, move |_| {
                 if let Some(window) = weak.upgrade() {
                     sync_window_blur(&window, &data_for_layout, true);
                 }
+                None
             });
-            *data.layout_handler.borrow_mut() = Some((surface, id));
+            *data.layout_handler.borrow_mut() = Some((clock, id));
         });
     }
 
@@ -531,8 +578,8 @@ pub fn clip_blur_to_child(window: &gtk::ApplicationWindow) {
 
     window.connect_unrealize(move |window| {
         data.cancel_post_map_timer();
-        if let Some((surface, id)) = data.layout_handler.borrow_mut().take() {
-            surface.disconnect(id);
+        if let Some((clock, id)) = data.layout_handler.borrow_mut().take() {
+            clock.disconnect(id);
         }
         if let Some(prev) = data.active.borrow_mut().take() {
             prev.destroy();
@@ -546,6 +593,68 @@ pub fn clip_blur_to_child(window: &gtk::ApplicationWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_canvas_tracks_visible_controls_after_layout() {
+        // GTK initialisation belongs to one thread. Run this fixture in its
+        // own process even when cargo runs the other shell tests in parallel.
+        const CHILD: &str = "BUNT_BLUR_CANVAS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "blur_region::tests::fixed_canvas_tracks_visible_controls_after_layout"])
+                .env(CHILD, "1")
+                .env("GSK_RENDERER", "cairo")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        if gtk::init().is_err() {
+            eprintln!("no display: skipping the GTK canvas fixture");
+            return;
+        }
+        let window = gtk::ApplicationWindow::builder()
+            .decorated(false)
+            .default_width(900)
+            .default_height(640)
+            .build();
+        let canvas = gtk::Fixed::new();
+        let handle = gtk::DrawingArea::new();
+        handle.set_size_request(44, 44);
+        let menu = gtk::DrawingArea::new();
+        menu.set_size_request(280, 200);
+        menu.set_visible(false);
+        canvas.put(&handle, 100., 120.);
+        canvas.put(&menu, 200., 160.);
+        window.set_child(Some(&canvas));
+        clip_blur_to_child(&window);
+        set_blur_widgets(&window, [canvas.clone().upcast()]);
+        window.present();
+        let data = window_data(&window);
+        let rects = || {
+            collect_widget_rects(&window, &window.surface().unwrap(), data.targets.borrow().as_deref())
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() && start.elapsed() < Duration::from_secs(3) {
+                glib::MainContext::default().iteration(false);
+            }
+            assert!(done());
+        };
+        wait(&|| handle.width() == 44);
+        let before = rects();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].2 < 200 && before[0].3 < 200);
+        canvas.move_(&handle, 600., 320.);
+        menu.set_visible(true);
+        wait(&|| menu.width() == 280 && rects()[0].0 == before[0].0 + 500);
+        assert_eq!(rects().len(), 2);
+        menu.set_visible(false);
+        assert_eq!(rects().len(), 1);
+        handle.set_visible(false);
+        assert!(rects().is_empty());
+        window.destroy();
+    }
 
     #[test]
     fn blur_margin_covers_full_dual_kawase_footprint_across_scales() {

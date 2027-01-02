@@ -712,6 +712,8 @@ struct Inner {
     monitors_list_signal: RefCell<Option<(glib::WeakRef<gtk::gio::ListModel>, glib::SignalHandlerId)>>,
     last_layout: Cell<Option<ZeroShiftLayout>>,
     pending_layout: Cell<bool>,
+    presentation_mode: Cell<Option<OskMode>>,
+    docked_paint: RefCell<Option<gtk::TickCallbackId>>,
     save_dirty: Cell<bool>,
     save_timer: RefCell<Option<glib::SourceId>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
@@ -772,6 +774,7 @@ impl Osk {
             window.set_margin(edge, 0);
         }
         window.set_child(Some(&canvas));
+        crate::blur_region::clip_blur_to_child(&window);
 
         let osk = Self(Rc::new(Inner {
             app: app.clone(),
@@ -808,6 +811,8 @@ impl Osk {
             monitors_list_signal: RefCell::default(),
             last_layout: Cell::new(None),
             pending_layout: Cell::new(false),
+            presentation_mode: Cell::new(None),
+            docked_paint: RefCell::default(),
             save_dirty: Cell::new(false),
             save_timer: RefCell::default(),
             hide_timer: RefCell::default(),
@@ -1840,14 +1845,46 @@ impl Osk {
             .canvas
             .move_(inner.keyboard.widget(), f64::from(left), f64::from(top));
 
-        inner
-            .compositor
-            .set_presentation(mode, mode == OskMode::Docked);
+        let blur = mode == OskMode::Docked;
+        // Floating and split use their own opaque backgrounds. An explicit
+        // region there would also opt the surface into ordinary app blur.
+        crate::blur_region::set_blur_widgets(
+            &inner.window,
+            blur.then(|| inner.canvas.clone().upcast()),
+        );
+        if inner.presentation_mode.replace(Some(mode)) != Some(mode) {
+            self.cancel_docked_paint();
+            // The presentation request is immediate, but the Wayland blur
+            // region is double buffered. On a live transition the old surface
+            // has no blur hint yet. Enable glass only after the new commit.
+            if blur && inner.window.is_mapped() {
+                inner.compositor.set_presentation(mode, false);
+                let weak = Rc::downgrade(inner);
+                let tick = crate::blur_region::after_region_commit(&inner.window, move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.docked_paint.take();
+                        inner.compositor.set_presentation(OskMode::Docked, true);
+                    }
+                });
+                if tick.is_none() {
+                    inner.compositor.set_presentation(mode, true);
+                }
+                inner.docked_paint.replace(tick);
+            } else {
+                inner.compositor.set_presentation(mode, blur);
+            }
+        }
         inner.keyboard.reflow_candidates();
         self.reposition_satellites_only();
         if inner.keyboard.is_revealed() {
             let (fill, centered) = insets_for(mode, panel);
             set_insets(fill, centered);
+        }
+    }
+
+    fn cancel_docked_paint(&self) {
+        if let Some(tick) = self.0.docked_paint.borrow_mut().take() {
+            tick.remove();
         }
     }
 
@@ -1910,6 +1947,13 @@ impl Osk {
     }
 
     fn clip_input(&self) {
+        let weak = Rc::downgrade(&self.0);
+        self.0.window.connect_unmap(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.presentation_mode.set(None);
+                Osk(inner).cancel_docked_paint();
+            }
+        });
         let weak = Rc::downgrade(&self.0);
         self.0.window.connect_realize(move |window| {
             let Some(surface) = window.surface() else {
