@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Idempotent, transactional live deployment script for Lenovo Xiaoxin Pad Pro 12.7 2025 (TB375FC) buntOS.
-# Stages stripped release binaries (bunt-comp, bunt-shell, bunt-settings), auto-brightness daemon,
+# Stages stripped release binaries (bunt-comp, bunt-shell, bunt-settings, buntd-agent), auto-brightness daemon,
 # systemd user drop-in, and modprobe.d override into /usr/local & /etc (never clobbering vendor
-# /usr/lib files or /usr/bin/bunt-{shell,settings}), with per-generation backup and automatic rollback.
+# /usr/lib files or /usr/bin/bunt-{shell,settings} or /usr/bin/buntd-agent), with per-generation backup and automatic rollback.
 
 set -euo pipefail
 
@@ -133,7 +133,7 @@ mkdir -p "${STAGE_DIR}/payload/bin" \
 
 echo "[1/5] Preparing stripped aarch64 release binaries & staging payload..."
 if [ "$(uname -s)" = "Darwin" ]; then
-  for bin in bunt-comp bunt-shell bunt-settings; do
+  for bin in bunt-comp bunt-shell bunt-settings buntd-agent; do
     limactl shell "$LIMA_VM" -- bash -c '
       set -euo pipefail
       src="$1"
@@ -147,7 +147,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     chmod 0755 "${STAGE_DIR}/payload/bin/${bin}"
   done
 else
-  for bin in bunt-comp bunt-shell bunt-settings; do
+  for bin in bunt-comp bunt-shell bunt-settings buntd-agent; do
     src="${LIMA_RELEASE_DIR}/${bin}"
     [ -x "$src" ] || { echo "Missing binary: $src" >&2; exit 1; }
     cp -f "$src" "${STAGE_DIR}/payload/bin/${bin}"
@@ -173,7 +173,7 @@ import hashlib, os, struct, sys
 payload = sys.argv[1]
 digests = {}
 
-for name in ("bunt-comp", "bunt-shell", "bunt-settings"):
+for name in ("bunt-comp", "bunt-shell", "bunt-settings", "buntd-agent"):
     p = os.path.join(payload, "bin", name)
     st = os.stat(p)
     if st.st_size < 1024 * 1024:
@@ -187,6 +187,8 @@ for name in ("bunt-comp", "bunt-shell", "bunt-settings"):
     if hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
         raise SystemExit(f"{name}: not a 64-bit little-endian ELF")
     (e_type, e_machine) = struct.unpack("<HH", hdr[16:20])
+    if e_type not in (2, 3):
+        raise SystemExit(f"{name}: expected ET_EXEC (2) or ET_DYN (3), got e_type={e_type}")
     if e_machine != 183:
         raise SystemExit(f"{name}: expected EM_AARCH64 (183), got {e_machine}")
     digests[name] = h.hexdigest()
@@ -202,6 +204,7 @@ with open(os.path.join(payload, "digests.env"), "w", encoding="utf-8") as out:
     out.write(f"EXPECTED_COMP_SHA='{digests['bunt-comp']}'\n")
     out.write(f"EXPECTED_SHELL_SHA='{digests['bunt-shell']}'\n")
     out.write(f"EXPECTED_SETTINGS_SHA='{digests['bunt-settings']}'\n")
+    out.write(f"EXPECTED_AGENT_SHA='{digests['buntd-agent']}'\n")
     out.write(f"EXPECTED_AB_SHA='{digests['auto-brightness']}'\n")
     out.write(f"EXPECTED_GB_SHA='{digests['greeter-brightness']}'\n")
     out.write(f"EXPECTED_UX_CTL_SHA='{digests['tb-ux-ctl']}'\n")
@@ -399,7 +402,7 @@ COPYFILE_DISABLE=1 tar "${TAR_XATTR_OPTS[@]}" -C "${STAGE_DIR}/payload" -czf - .
 
 echo "[4/5] Applying transactional installs, live activations & in-transaction verification on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA}' bash -s" <<'APPLY'
+  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AGENT_SHA='${EXPECTED_AGENT_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA}' bash -s" <<'APPLY'
 set -euo pipefail
 
 # M3: Hold an exclusive lock across backup, install, activation, verification, commit, and pruning.
@@ -429,6 +432,8 @@ MANIFEST="${GEN_DIR}/manifest.tsv"
 
 DEPLOY_COMMITTED=0
 AB_RESTARTED=0
+AGENT_INSTALLED=0
+AGENT_RESTARTED=0
 GREETER_ENABLED_BY_US=0
 ROOT_USER_MGR_TOUCHED=0
 ROOT_WP_STOPPED=0
@@ -717,6 +722,16 @@ PY
   if [ "$AB_RESTARTED" -eq 1 ]; then
     systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
   fi
+  if [ "$AGENT_RESTARTED" -eq 1 ] || [ "$AGENT_INSTALLED" -eq 1 ]; then
+    if [ "${AGENT_WAS_ACTIVE:-0}" -eq 1 ]; then
+      systemctl --user -M "${TARGET_USER}@" restart buntd-agent.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+    else
+      rb_agent_state="$(systemctl --user -M "${TARGET_USER}@" is-active buntd-agent.service 2>/dev/null || true)"
+      if [ "$rb_agent_state" != "inactive" ] && [ "$rb_agent_state" != "failed" ]; then
+        systemctl --user -M "${TARGET_USER}@" stop buntd-agent.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
+      fi
+    fi
+  fi
   # Helper: recover the target user's Wayland session via greetd auto-relogin against restored binaries (MED-3).
   recover_user_session_via_greetd() {
     if [ "$greetd_restore_ok" -ne 1 ] || [ -n "$ORIG_GREETD_CFG" ]; then
@@ -982,6 +997,27 @@ AB_WAS_ACTIVE=0
 if systemctl --user -M "${TARGET_USER}@" is-active --quiet buntos-auto-brightness.service 2>/dev/null; then
   AB_WAS_ACTIVE=1
 fi
+AGENT_WAS_ACTIVE=0
+AGENT_BASELINE_STATE=""
+AGENT_BASELINE_RC=1
+for _ in $(seq 1 20); do
+  AGENT_BASELINE_RC=0
+  AGENT_BASELINE_STATE="$(systemctl --user -M "${TARGET_USER}@" is-active buntd-agent.service 2>/dev/null)" || AGENT_BASELINE_RC=$?
+  if [ "$AGENT_BASELINE_RC" -eq 3 ]; then
+    case "$AGENT_BASELINE_STATE" in
+      activating|reloading|deactivating) sleep 0.25; continue ;;
+    esac
+  fi
+  break
+done
+if [ "$AGENT_BASELINE_RC" -eq 0 ] && [ "$AGENT_BASELINE_STATE" = "active" ]; then
+  AGENT_WAS_ACTIVE=1
+elif [ "$AGENT_BASELINE_RC" -eq 3 ] && { [ "$AGENT_BASELINE_STATE" = "inactive" ] || [ "$AGENT_BASELINE_STATE" = "failed" ]; }; then
+  AGENT_WAS_ACTIVE=0
+else
+  echo "ERROR: unable to confirm pre-deploy buntd-agent.service baseline state (state='${AGENT_BASELINE_STATE:-empty}', rc=${AGENT_BASELINE_RC})" >&2
+  exit 1
+fi
 if systemctl --user -M "${TARGET_USER}@" is-active --quiet tb-snip-pin.service 2>/dev/null; then
   SNIP_WAS_ACTIVE=1
 fi
@@ -1022,9 +1058,13 @@ elif [ -f /usr/local/libexec/tb375fc/bunt-shell ]; then
 fi
 
 # 1. Stage stripped release binaries & auto-brightness daemon (NEVER touch /usr/bin/bunt-shell or /usr/bin/bunt-settings!).
+# NOTE: buntd-agent MUST be installed directly at /usr/bin/buntd-agent (no drop-in override) because bunt-comp authenticates
+# it by matching caller device+inode against /usr/bin/buntd-agent (comp/src/dbus.rs).
 atomic_install "${REMOTE_STAGE}/bin/bunt-comp" /usr/bin/bunt-comp 0755 root root
 atomic_install "${REMOTE_STAGE}/bin/bunt-shell" /usr/local/libexec/tb375fc/bunt-shell 0755 root root
 atomic_install "${REMOTE_STAGE}/bin/bunt-settings" /usr/local/libexec/tb375fc/bunt-settings 0755 root root
+AGENT_INSTALLED=1
+atomic_install "${REMOTE_STAGE}/bin/buntd-agent" /usr/bin/buntd-agent 0755 root root
 atomic_install "${REMOTE_STAGE}/libexec/auto-brightness" /usr/local/libexec/tb375fc/auto-brightness 0755 root root
 atomic_install "${REMOTE_STAGE}/libexec/greeter-brightness" /usr/local/libexec/tb375fc/greeter-brightness 0755 root root
 
@@ -1095,6 +1135,10 @@ systemctl --user -M "${TARGET_USER}@" daemon-reload
 if [ "$AB_WAS_ACTIVE" -eq 1 ]; then
   AB_RESTARTED=1
   systemctl --user -M "${TARGET_USER}@" restart buntos-auto-brightness.service
+fi
+if [ "$AGENT_WAS_ACTIVE" -eq 1 ]; then
+  AGENT_RESTARTED=1
+  systemctl --user -M "${TARGET_USER}@" restart buntd-agent.service
 fi
 
 # Capture previous live sysctl values before applying 90-tb375fc-quiet.conf (M1).
@@ -1373,6 +1417,7 @@ verify_sha() {
 verify_sha /usr/bin/bunt-comp "$EXPECTED_COMP_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-shell "$EXPECTED_SHELL_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-settings "$EXPECTED_SETTINGS_SHA"
+verify_sha /usr/bin/buntd-agent "$EXPECTED_AGENT_SHA"
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
 verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
 verify_sha /usr/local/bin/tb-ux-ctl "$EXPECTED_UX_CTL_SHA"
@@ -1438,6 +1483,58 @@ if [ "$ab_state" = "active" ]; then
   echo "  verified auto-brightness PID ${ab_pid}: ${ab_cmd}"
 fi
 
+agent_state=""
+agent_rc=1
+for _ in $(seq 1 20); do
+  agent_rc=0
+  agent_state="$(systemctl --user -M "${TARGET_USER}@" is-active buntd-agent.service 2>/dev/null)" || agent_rc=$?
+  if [ "$agent_rc" -eq 3 ]; then
+    case "$agent_state" in
+      activating|reloading|deactivating) sleep 0.25; continue ;;
+    esac
+  fi
+  break
+done
+echo "  buntd-agent.service=${agent_state:-empty} (rc=${agent_rc})"
+if [ "$agent_state" = "failed" ]; then
+  echo "ERROR: buntd-agent.service is in failed state after deploy" >&2
+  exit 1
+fi
+agent_exec="$(systemctl --user -M "${TARGET_USER}@" show -p ExecStart --value buntd-agent.service 2>/dev/null || true)"
+agent_exec_paths="$(printf '%s\n' "$agent_exec" | sed -n 's/^[[:space:]]*{[[:space:]]*path=\([^ ;]*\)[[:space:]]*;.*/\1/p')"
+if [ "$agent_exec_paths" != "/usr/bin/buntd-agent" ]; then
+  echo "ERROR: buntd-agent.service effective ExecStart path is '${agent_exec_paths:-none}' (expected exactly /usr/bin/buntd-agent; raw=${agent_exec})" >&2
+  exit 1
+fi
+if [ "$AGENT_WAS_ACTIVE" -eq 1 ] && { [ "$agent_rc" -ne 0 ] || [ "$agent_state" != "active" ]; }; then
+  echo "ERROR: buntd-agent.service was active before deploy but is now '${agent_state:-empty}' (rc=${agent_rc})" >&2
+  exit 1
+fi
+if [ "$agent_rc" -eq 0 ] && [ "$agent_state" = "active" ]; then
+  agent_pid="$(systemctl --user -M "${TARGET_USER}@" show -p MainPID --value buntd-agent.service)"
+  if [ -z "$agent_pid" ] || [ "$agent_pid" = "0" ] || [ ! -r "/proc/${agent_pid}/exe" ]; then
+    echo "ERROR: buntd-agent.service is active but MainPID=${agent_pid} is invalid" >&2
+    exit 1
+  fi
+  agent_exe="$(readlink -f "/proc/${agent_pid}/exe" || true)"
+  if [ "$agent_exe" != "/usr/bin/buntd-agent" ]; then
+    echo "ERROR: buntd-agent MainPID ${agent_pid} exe=${agent_exe} (expected /usr/bin/buntd-agent)" >&2
+    exit 1
+  fi
+  echo "  verified buntd-agent PID ${agent_pid}: ${agent_exe}"
+elif [ "$agent_rc" -eq 3 ] && [ "$agent_state" = "inactive" ]; then
+  agent_sock_rc=0
+  agent_sock_state="$(systemctl --user -M "${TARGET_USER}@" is-active buntd-agent.socket 2>/dev/null)" || agent_sock_rc=$?
+  if [ "$agent_sock_rc" -ne 0 ] || [ "$agent_sock_state" != "active" ]; then
+    echo "ERROR: buntd-agent.service is inactive and buntd-agent.socket is '${agent_sock_state:-empty}' (rc=${agent_sock_rc}, expected active)" >&2
+    exit 1
+  fi
+  echo "  verified buntd-agent.socket=active (ExecStart=/usr/bin/buntd-agent)"
+else
+  echo "ERROR: buntd-agent.service is in unexpected state '${agent_state:-empty}' (rc=${agent_rc}; expected active/rc=0 or inactive/rc=3)" >&2
+  exit 1
+fi
+
 now_comp_pid="$(pgrep -u "$TARGET_UID" -x bunt-comp | head -n1 || true)"
 if [ -z "$now_comp_pid" ]; then
   if [ "$RELOAD_COMP" -eq 1 ] || [ "$COMP_WAS_RUNNING" -eq 1 ]; then
@@ -1483,6 +1580,7 @@ find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort | head 
 echo "  generation ${GEN_ID} committed (backup retained at ${GEN_DIR})"
 
 ls -lh /usr/bin/bunt-comp \
+       /usr/bin/buntd-agent \
        /usr/local/libexec/tb375fc/bunt-shell \
        /usr/local/libexec/tb375fc/bunt-settings \
        /usr/local/libexec/tb375fc/auto-brightness \

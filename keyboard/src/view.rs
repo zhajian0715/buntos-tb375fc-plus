@@ -3213,6 +3213,7 @@ mod tests {
         window.destroy();
         typing_into_the_focused_field_of_the_window(&context);
         floating_227px_pod_with_globe_and_palm_guard_keeps_hide_and_resize_within_bounds(&context);
+        floating_multi_scale_visual_and_allocation_regression(&context);
     }
 
     /// 후보 줄과 펼침 판. 위 시험에서 부른다
@@ -3497,5 +3498,374 @@ mod tests {
             grip_bounds
         );
         window.destroy();
+    }
+
+    /// Multi-scale (1.5x live TB375FC 1963x1227, 2.0x 1472x920, 2.75x 1070x669) Xvfb GTK4
+    /// visual & allocation regression: verifies zero key overlap, zero grid clipping, non-overlapping
+    /// toolbar controls, zero-shift on-demand candidates, and decoupled CSS surface opacity.
+    fn floating_multi_scale_visual_and_allocation_regression(context: &glib::MainContext) {
+        struct Case {
+            label: &'static str,
+            screen_h: i32,
+            target_w: i32,
+            row_h: i32,
+            palm_guard_px: i32,
+            expect_paste_visible: bool,
+        }
+        let cases = [
+            // TB375FC 1.5x (2944x1840 -> 1963x1227): 64mm pod ≈ 460px, 42px rows, 10mm palm guard ≈ 72px
+            Case {
+                label: "1.5x-64mm-42px",
+                screen_h: 1227,
+                target_w: 460,
+                row_h: 42,
+                palm_guard_px: 72,
+                expect_paste_visible: true,
+            },
+            // TB375FC 2.0x (2944x1840 -> 1472x920): 64mm pod ≈ 345px, 31px rows, 10mm palm guard ≈ 54px
+            Case {
+                label: "2.0x-64mm-31px",
+                screen_h: 920,
+                target_w: 345,
+                row_h: 31,
+                palm_guard_px: 54,
+                expect_paste_visible: true,
+            },
+            // TB375FC 2.75x (2944x1840 -> 1070x669): 58mm pod ≈ 227px, 24px compact rows, 39px palm guard
+            Case {
+                label: "2.75x-58mm-24px",
+                screen_h: 669,
+                target_w: 227,
+                row_h: 24,
+                palm_guard_px: 39,
+                expect_paste_visible: false,
+            },
+        ];
+
+        for case in cases {
+            let sent = Rc::new(RefCell::new(Vec::new()));
+            let keyboard = Keyboard::new(Rc::new(Record(sent)), Room::Window);
+            keyboard.enable_shell_controls();
+            keyboard.set_screen_height(case.screen_h);
+            keyboard.set_mode(OskMode::Floating);
+            keyboard.set_globe(true);
+            keyboard.set_scroll_supported(true);
+            keyboard.set_script(Script::Hangul);
+            keyboard.set_quick_paste(Some("TB375FC-regression"));
+            keyboard.set_palm_guard_px(case.palm_guard_px);
+            keyboard.set_row_height_override(Some(case.row_h));
+            keyboard.set_target_width(case.target_w);
+            keyboard.set_panel_opacity(0.65);
+            keyboard.reveal();
+
+            let (top_before, panel_h_before) = keyboard.heights();
+            let total_h = top_before + panel_h_before;
+            keyboard.widget().set_size_request(case.target_w, total_h);
+
+            let fixed = gtk::Fixed::new();
+            fixed.put(keyboard.widget(), 0.0, 0.0);
+            let window = gtk::Window::builder()
+                .default_width(case.target_w + 80)
+                .default_height(total_h + 80)
+                .child(&fixed)
+                .build();
+            window.present();
+
+            let inner = &keyboard.0;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (inner.panel.width() <= 0
+                || inner.grid.width() <= 0
+                || !inner.revealer.is_child_revealed())
+                && Instant::now() < deadline
+            {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..20 {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // 1. Panel width must not inflate beyond target_w
+            let panel_w = inner.panel.width();
+            let panel_h = inner.panel.height();
+            assert!(
+                panel_w > 0 && panel_w <= case.target_w,
+                "[{}] panel width {}px exceeded target {}px",
+                case.label,
+                panel_w,
+                case.target_w
+            );
+            assert!(panel_h > 0, "[{}] panel height must be positive", case.label);
+
+            // 2. Decoupled CSS surface opacity keeps panel widget opacity at 1.0 and installs dynamic CSS rules
+            assert!(
+                (inner.panel.opacity() - 1.0).abs() < 1e-6,
+                "[{}] panel widget opacity must stay 1.0 under decoupled CSS alpha",
+                case.label
+            );
+            assert!(
+                inner.panel.has_css_class("osk-surface-alpha"),
+                "[{}] panel must carry osk-surface-alpha class at 0.65 opacity",
+                case.label
+            );
+            assert!(
+                inner
+                    .panel_opacity
+                    .get()
+                    .is_some_and(|v| (v - 0.65).abs() < 1e-6),
+                "[{}] panel_opacity must be recorded as 0.65, got {:?}",
+                case.label,
+                inner.panel_opacity.get()
+            );
+            {
+                let prov_guard = inner.opacity_provider.borrow();
+                let (_, provider) = prov_guard
+                    .as_ref()
+                    .expect("set_panel_opacity(0.65) must install dynamic CSS provider");
+                let css_text = provider.to_string();
+                assert!(
+                    css_text.contains("65%") && css_text.contains("69%"),
+                    "[{}] opacity CSS provider missing expected 65%/69% alpha rules: {css_text}",
+                    case.label
+                );
+            }
+
+            // 3. All visible toolbar controls stay inside panel H+V bounds and never overlap each other
+            let toolbar = inner.toolbar.as_ref().expect("window mode has toolbar");
+            assert!(toolbar.hide_btn.is_visible(), "[{}] hide_btn hidden", case.label);
+            assert!(
+                toolbar.resize_grip.is_visible(),
+                "[{}] resize_grip hidden",
+                case.label
+            );
+            assert_eq!(
+                toolbar.quick_paste_btn.is_visible(),
+                case.expect_paste_visible,
+                "[{}] unexpected quick_paste_btn visibility",
+                case.label
+            );
+            let max_x = panel_w as f32 + 0.5;
+            let max_y = panel_h as f32 + 0.5;
+            let toolbar_controls: [(&str, &gtk::Widget); 10] = [
+                ("hide_btn", toolbar.hide_btn.upcast_ref()),
+                ("resize_grip", toolbar.resize_grip.upcast_ref()),
+                ("quick_paste_btn", toolbar.quick_paste_btn.upcast_ref()),
+                ("size_btn", toolbar.size_btn.upcast_ref()),
+                ("wing_btn", toolbar.wing_btn.upcast_ref()),
+                ("tuner_btn", toolbar.tuner_btn.upcast_ref()),
+                ("mode_btn", toolbar.mode_btn.upcast_ref()),
+                ("hand_btn", toolbar.hand_btn.upcast_ref()),
+                ("hanja_btn", toolbar.hanja_btn.upcast_ref()),
+                ("puck_mode_btn", toolbar.puck_mode_btn.upcast_ref()),
+            ];
+            let mut visible_toolbar_bounds: Vec<(&str, graphene::Rect)> = Vec::new();
+            for (name, w) in toolbar_controls {
+                let expected_visible = if name == "quick_paste_btn" {
+                    case.expect_paste_visible
+                } else {
+                    true
+                };
+                assert_eq!(
+                    w.is_visible(),
+                    expected_visible,
+                    "[{}] unexpected visibility for toolbar control {}",
+                    case.label,
+                    name
+                );
+                if !expected_visible {
+                    continue;
+                }
+                let b = w
+                    .compute_bounds(&inner.panel)
+                    .unwrap_or_else(|| panic!("[{}] {} missing panel bounds", case.label, name));
+                assert!(
+                    b.width() > 0.0 && b.height() > 0.0,
+                    "[{}] toolbar control {} has non-positive bounds {:?}",
+                    case.label,
+                    name,
+                    b
+                );
+                assert!(
+                    b.x() >= -0.5
+                        && b.y() >= -0.5
+                        && b.x() + b.width() <= max_x
+                        && b.y() + b.height() <= max_y,
+                    "[{}] toolbar control {} {:?} clipped outside panel ({panel_w}x{panel_h})",
+                    case.label,
+                    name,
+                    b
+                );
+                visible_toolbar_bounds.push((name, b));
+            }
+            let expected_toolbar_count = if case.expect_paste_visible { 10 } else { 9 };
+            assert_eq!(
+                visible_toolbar_bounds.len(),
+                expected_toolbar_count,
+                "[{}] expected {} visible toolbar controls, got {}",
+                case.label,
+                expected_toolbar_count,
+                visible_toolbar_bounds.len()
+            );
+            for (i, (na, a)) in visible_toolbar_bounds.iter().enumerate() {
+                for (nb, b) in visible_toolbar_bounds.iter().skip(i + 1) {
+                    let ox = (a.x() + a.width()).min(b.x() + b.width()) - a.x().max(b.x());
+                    let oy = (a.y() + a.height()).min(b.y() + b.height()) - a.y().max(b.y());
+                    assert!(
+                        ox <= 0.5 || oy <= 0.5,
+                        "[{}] toolbar controls {} ({:?}) and {} ({:?}) overlap by ({ox:.1}, {oy:.1})",
+                        case.label,
+                        na,
+                        a,
+                        nb,
+                        b
+                    );
+                }
+            }
+
+            // 4. All visible grid keys stay inside grid AND panel bounds with zero pairwise overlap,
+            //    and required Globe (NextSource) + Return keys are present & visible
+            let grid_w = inner.grid.width() as f32;
+            let grid_h = inner.grid.height() as f32;
+            let mut has_globe = false;
+            let mut has_return = false;
+            let key_bounds: Vec<(graphene::Rect, graphene::Rect)> = inner
+                .placed
+                .borrow()
+                .iter()
+                .filter(|p| p.at.0 != BAR_ROW && p.slot.is_visible())
+                .map(|p| {
+                    if p.key.action == Action::NextSource {
+                        has_globe = true;
+                    }
+                    if p.key.action == Action::Return {
+                        has_return = true;
+                    }
+                    let gb = p
+                        .slot
+                        .compute_bounds(&inner.grid)
+                        .expect("placed grid key must have grid bounds");
+                    let pb = p
+                        .slot
+                        .compute_bounds(&inner.panel)
+                        .expect("placed grid key must have panel bounds");
+                    (gb, pb)
+                })
+                .collect();
+            assert!(has_globe, "[{}] Globe (NextSource) key missing or hidden", case.label);
+            assert!(has_return, "[{}] Return key missing or hidden", case.label);
+            assert!(
+                key_bounds.len() >= 26,
+                "[{}] expected at least 26 visible grid keys, got {}",
+                case.label,
+                key_bounds.len()
+            );
+            for (i, (a, ap)) in key_bounds.iter().enumerate() {
+                assert!(
+                    a.width() > 0.0 && a.height() > 0.0,
+                    "[{}] key #{i} has non-positive bounds {:?}",
+                    case.label,
+                    a
+                );
+                assert!(
+                    a.x() >= -0.5
+                        && a.y() >= -0.5
+                        && a.x() + a.width() <= grid_w + 0.5
+                        && a.y() + a.height() <= grid_h + 0.5,
+                    "[{}] key #{i} {:?} clipped outside grid ({grid_w}x{grid_h})",
+                    case.label,
+                    a
+                );
+                assert!(
+                    ap.x() >= -0.5
+                        && ap.y() >= -0.5
+                        && ap.x() + ap.width() <= max_x
+                        && ap.y() + ap.height() <= max_y,
+                    "[{}] key #{i} {:?} clipped outside panel ({panel_w}x{panel_h})",
+                    case.label,
+                    ap
+                );
+                for (j, (b, _)) in key_bounds.iter().enumerate().skip(i + 1) {
+                    let ox = (a.x() + a.width()).min(b.x() + b.width()) - a.x().max(b.x());
+                    let oy = (a.y() + a.height()).min(b.y() + b.height()) - a.y().max(b.y());
+                    assert!(
+                        ox <= 0.5 || oy <= 0.5,
+                        "[{}] keys #{i} ({:?}) and #{j} ({:?}) overlap by ({ox:.1}, {oy:.1})",
+                        case.label,
+                        a,
+                        b
+                    );
+                }
+            }
+
+            // 5. On-demand candidates must actually allocate & render WITHOUT shifting panel/grid Y coordinates
+            let panel_b_before = inner
+                .panel
+                .compute_bounds(keyboard.widget())
+                .expect("panel bounds before candidates");
+            let grid_b_before = inner
+                .grid
+                .compute_bounds(keyboard.widget())
+                .expect("grid bounds before candidates");
+            keyboard.set_candidates(Candidates {
+                serial: 1,
+                texts: vec!["你好".into(), "世界".into(), "测试".into()],
+                highlighted: Some(0),
+            });
+            for _ in 0..20 {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                !inner.candidates.is_empty(),
+                "[{}] candidates unexpectedly empty after set_candidates",
+                case.label
+            );
+            assert!(
+                inner.candidates.row().is_visible()
+                    && inner.candidates.row().width() > 0
+                    && inner.candidates.row().height() > 0,
+                "[{}] candidate strip not visible/allocated ({}x{})",
+                case.label,
+                inner.candidates.row().width(),
+                inner.candidates.row().height()
+            );
+            let (top_with_cands, panel_h_with_cands) = keyboard.heights();
+            assert_eq!(
+                panel_h_with_cands, panel_h_before,
+                "[{}] on-demand candidates shifted panel_h ({panel_h_before} -> {panel_h_with_cands})",
+                case.label
+            );
+            assert!(
+                top_with_cands >= top_before,
+                "[{}] top_room shrunk when candidates appeared",
+                case.label
+            );
+            let panel_b_after = inner
+                .panel
+                .compute_bounds(keyboard.widget())
+                .expect("panel bounds after candidates");
+            let grid_b_after = inner
+                .grid
+                .compute_bounds(keyboard.widget())
+                .expect("grid bounds after candidates");
+            assert!(
+                (panel_b_after.y() - panel_b_before.y()).abs() <= 0.5
+                    && (panel_b_after.height() - panel_b_before.height()).abs() <= 0.5,
+                "[{}] panel shifted when candidates appeared: {:?} -> {:?}",
+                case.label,
+                panel_b_before,
+                panel_b_after
+            );
+            assert!(
+                (grid_b_after.y() - grid_b_before.y()).abs() <= 0.5,
+                "[{}] grid Y shifted when candidates appeared: {:?} -> {:?}",
+                case.label,
+                grid_b_before,
+                grid_b_after
+            );
+
+            window.destroy();
+        }
     }
 }
