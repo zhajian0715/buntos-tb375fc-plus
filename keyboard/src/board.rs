@@ -97,6 +97,11 @@ impl Board {
         layout::split_rows(self.script, self.page, self.shift, globe)
     }
 
+    /// 悬浮单手舱(Floating) 40칸 紧凑模式 네 줄
+    pub fn compact_rows(&self, globe: bool, puck_on_left: bool) -> [Vec<Slot>; 4] {
+        layout::compact_rows(self.script, self.page, self.shift, globe, puck_on_left)
+    }
+
     /// 입력 소스가 바뀌었다. 바뀌었으면 true
     pub fn set_script(&mut self, script: Script) -> bool {
         std::mem::replace(&mut self.script, script) != script

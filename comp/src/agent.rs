@@ -131,8 +131,8 @@ impl BuntState {
                 let pos = Point::<f64, Logical>::from((x, y));
                 let _ = reply.send(match stopped {
                     Some(why) => Err(why),
-                    // 화면 키보드는 사람만 누른다. 에이전트가 누르면 막은 앱에도 글을 칠 수 있다 (osk.rs)
-                    None if self.over_keyboard(pos) => Err(Refused::Keyboard),
+                    // 화면 키보드와 태블릿 영구 오버레이는 사람만 누른다 (osk.rs)
+                    None if self.over_protected_shell_overlay(pos) => Err(Refused::Keyboard),
                     // 사람이 포인터를 쓰는 중이면(R2b), 누르기가 키보드 포커스를 옮기면 키보드를 쓰는 중이어도(R2a) 거절한다
                     None => self
                         .admit(self.press_touches(pos), now)
@@ -535,7 +535,12 @@ impl BuntState {
     /// 휠을 돌릴 전역 논리 좌표. 처음과 100ms 뒤에 다시 돌릴 때 같은 확인을 한다
     fn wheel_point(&self, at: &WheelAt) -> Result<Point<f64, Logical>, Refused> {
         match at {
-            WheelAt::Screen(pos) => Ok(*pos),
+            WheelAt::Screen(pos) => {
+                if self.over_protected_shell_overlay(*pos) {
+                    return Err(Refused::Keyboard);
+                }
+                Ok(*pos)
+            }
             WheelAt::Window { window, local } => match self.reach(window, *local) {
                 Reach::At(pos) => Ok(pos),
                 Reach::Behind => Err(Refused::Covered),
@@ -1180,9 +1185,9 @@ fn human_only(namespace: &str) -> bool {
     AUTH_NAMESPACES.contains(&namespace)
 }
 
-/// 셸의 화면 키보드인지. 에이전트에게 알리지 않고 누르게 하지도 않는다 (osk.rs)
-fn on_screen_keyboard(namespace: &str) -> bool {
-    namespace == crate::osk::KEYBOARD_NAMESPACE
+/// 셸의 화면 키보드 또는 태블릿 영구 오버레이인지. 에이전트에게 알리지 않고 누르게 하지도 않는다 (osk.rs)
+fn protected_shell_overlay(namespace: &str) -> bool {
+    crate::osk::is_protected_shell_overlay(namespace)
 }
 
 /// 레이어 표면 하나와 지금 그리는 자리 (placed_layers). 시험은 표면 없이(`()`) 만든다
@@ -1200,8 +1205,8 @@ struct PlacedLayer<S = WlSurface> {
 fn listed<S>(placed: Vec<PlacedLayer<S>>) -> Vec<LayerInfo> {
     placed
         .into_iter()
-        // 화면 키보드도 뺀다: 에이전트가 키보드를 누르는 길을 열지 않는다
-        .filter(|layer| !human_only(&layer.namespace) && !on_screen_keyboard(&layer.namespace))
+        // 화면 키보드와 태블릿 오버레이도 뺀다: 에이전트가 누르는 길을 열지 않는다
+        .filter(|layer| !human_only(&layer.namespace) && !protected_shell_overlay(&layer.namespace))
         .map(|layer| LayerInfo {
             pid: layer.pid,
             namespace: layer.namespace,
@@ -1224,8 +1229,8 @@ fn choose_layer<'a, S>(
     if human_only(namespace) {
         return Err(Refused::AuthDialog);
     }
-    // 화면 키보드는 사람만 누른다 (osk.rs)
-    if on_screen_keyboard(namespace) {
+    // 화면 키보드와 태블릿 오버레이는 사람만 누른다 (osk.rs)
+    if protected_shell_overlay(namespace) {
         return Err(Refused::Keyboard);
     }
     placed
@@ -1414,15 +1419,40 @@ mod tests {
             area: Rectangle::new((0, 446).into(), (1280, 354).into()),
             scale: 1.0,
         });
+        placed.push(PlacedLayer {
+            pid: 10,
+            namespace: crate::osk::TABLET_UX_NAMESPACE.into(),
+            surface: (),
+            area: Rectangle::new((0, 0).into(), (1280, 800).into()),
+            scale: 1.0,
+        });
         assert_eq!(
             choose_layer(&placed, 10, crate::osk::KEYBOARD_NAMESPACE).err(),
             Some(Refused::Keyboard)
         );
-        assert!(
-            listed(placed)
-                .iter()
-                .all(|layer| layer.namespace != crate::osk::KEYBOARD_NAMESPACE)
+        assert_eq!(
+            choose_layer(&placed, 10, crate::osk::TABLET_UX_NAMESPACE).err(),
+            Some(Refused::Keyboard)
         );
+        let visible = listed(placed);
+        assert!(
+            visible
+                .iter()
+                .all(|layer| !protected_shell_overlay(&layer.namespace))
+        );
+        assert!(visible.iter().any(|layer| layer.namespace == "bunt-menubar"));
+        assert!(visible.iter().any(|layer| layer.namespace == "bunt-dock"));
         assert!(!human_only(crate::osk::KEYBOARD_NAMESPACE));
+        assert!(!human_only(crate::osk::TABLET_UX_NAMESPACE));
+
+        // Screen-coordinate click & wheel dispatch must reject points hitting either protected overlay.
+        assert!(crate::osk::is_protected_shell_overlay(
+            crate::osk::KEYBOARD_NAMESPACE
+        ));
+        assert!(crate::osk::is_protected_shell_overlay(
+            crate::osk::TABLET_UX_NAMESPACE
+        ));
+        assert!(!crate::osk::is_protected_shell_overlay("bunt-menubar"));
+        assert!(!crate::osk::is_protected_shell_overlay("bunt-dock"));
     }
 }

@@ -18,9 +18,9 @@ use std::{
 
 use bunt_i18n::Translations;
 use bunt_keyboard::{
-    Candidates, ChordModifiers, Commands, CompositorKeyboard, EdgePullKind, EdgeSide, GripSide,
-    HandSide, InputMode, KeySink, Keyboard, OskMode, Output, Room, TOOLBAR_HEIGHT, TextInputEvent,
-    WindowAction, clamp_scale, mode, next_scale_preset,
+    BAR_HEIGHT, Candidates, ChordModifiers, Commands, CompositorKeyboard, EdgePullKind, EdgeSide,
+    GripSide, HandSide, InputMode, KeySink, Keyboard, OskMode, Output, Room, TOOLBAR_HEIGHT,
+    TextInputEvent, WindowAction, clamp_scale, mode, next_scale_preset,
     rules::{Decision, Rules},
 };
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -32,8 +32,8 @@ use crate::{
     tablet_ux_config::{
         DEFAULT_PROTO_B_WIDTH_MM, DEFAULT_SCRIPT_TIMEOUT_SEC, HandAnchor, MAX_JOYSTICK_HZ,
         MAX_OPACITY, MAX_PALM_GUARD_MM, MAX_ROW_HEIGHT_PX, MAX_WIDTH_MM, MIN_JOYSTICK_HZ,
-        MIN_OPACITY, MIN_PALM_GUARD_MM, MIN_ROW_HEIGHT_PX, MIN_WIDTH_MM, PrototypePreset,
-        ShortcutAction, ShortcutItem, TabletUxConfig, WingDirection,
+        MIN_OPACITY, MIN_PALM_GUARD_MM, MIN_ROW_HEIGHT_PX, MIN_WIDTH_MM, MonitorMetrics,
+        PrototypePreset, ShortcutAction, ShortcutItem, TabletUxConfig, WingDirection,
     },
 };
 
@@ -136,6 +136,83 @@ const WING_HEIGHT_STACK: i32 = 112;
 const TUNER_WIDTH: i32 = 296;
 const TUNER_HEIGHT: i32 = 316;
 
+/// Quick one-tap snap positions for the floating keyboard pod (`(x_ratio, y_ratio, Option<HandAnchor>)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickSnapPreset {
+    LeftTop,
+    CenterTop,
+    LeftBottom,
+    CenterBottom,
+    RightBottom,
+    RightTop,
+}
+
+impl QuickSnapPreset {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::LeftTop,
+        Self::CenterTop,
+        Self::RightTop,
+        Self::LeftBottom,
+        Self::CenterBottom,
+        Self::RightBottom,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::LeftTop => "左上",
+            Self::CenterTop => "上中",
+            Self::LeftBottom => "左下",
+            Self::CenterBottom => "下中",
+            Self::RightBottom => "右下",
+            Self::RightTop => "右上",
+        }
+    }
+
+    pub(crate) const fn target(self) -> (f64, f64, Option<HandAnchor>) {
+        match self {
+            Self::LeftTop => (0.02, 0.14, Some(HandAnchor::Left)),
+            Self::CenterTop => (0.50, 0.14, None),
+            Self::LeftBottom => (0.02, 0.92, Some(HandAnchor::Left)),
+            Self::CenterBottom => (0.50, 0.92, None),
+            Self::RightBottom => (0.98, 0.92, Some(HandAnchor::Right)),
+            Self::RightTop => (0.98, 0.14, Some(HandAnchor::Right)),
+        }
+    }
+
+    pub(crate) fn matches(self, xr: f64, yr: f64) -> bool {
+        let (tx, ty, _) = self.target();
+        (xr - tx).abs() <= 0.12 && (yr - ty).abs() <= 0.16
+    }
+}
+
+/// Choose the floating keyboard quick-snap target that goes to the active grip side
+/// Keep the configured hand if the touch history does not show a clear side.
+pub(crate) fn resolve_smart_grip_snap(
+    grip: GripSide,
+    current_hand: HandAnchor,
+    current_yr: f64,
+    cursor: Option<(i32, i32, i32, i32)>,
+    screen_h: i32,
+) -> QuickSnapPreset {
+    let hand = match grip {
+        GripSide::Left => HandAnchor::Left,
+        GripSide::Right => HandAnchor::Right,
+        GripSide::Both | GripSide::Unknown => current_hand,
+    };
+    let prefer_top = if let Some((_, cy, _, ch)) = cursor {
+        let mid_y = cy + ch.max(16) / 2;
+        mid_y > (screen_h.max(320) * 3) / 5
+    } else {
+        current_yr < 0.42
+    };
+    match (hand, prefer_top) {
+        (HandAnchor::Left, false) => QuickSnapPreset::LeftBottom,
+        (HandAnchor::Left, true) => QuickSnapPreset::LeftTop,
+        (HandAnchor::Right, false) => QuickSnapPreset::RightBottom,
+        (HandAnchor::Right, true) => QuickSnapPreset::RightTop,
+    }
+}
+
 /// Logical pixel rectangle on the stationary full-screen Layer::Overlay surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rect {
@@ -177,14 +254,17 @@ pub(crate) fn resolve_wing_rect(
     let resolved = match dir {
         WingDirection::Inner => inner_dir,
         WingDirection::Auto => {
+            let can_top = kb.y - WING_GAP - WING_HEIGHT_STACK >= FLOATING_MARGIN_TOP;
             let can_left = kb.x - WING_GAP - WING_WIDTH_SIDE >= FLOATING_MARGIN_X;
             let can_right = kb.x + kb.w + WING_GAP + WING_WIDTH_SIDE <= sw - FLOATING_MARGIN_X;
-            let can_top = kb.y - WING_GAP - WING_HEIGHT_STACK >= FLOATING_MARGIN_TOP;
-            match inner_dir {
-                WingDirection::Left if can_left => WingDirection::Left,
-                WingDirection::Right if can_right => WingDirection::Right,
-                _ if can_top => WingDirection::Top,
-                _ => WingDirection::Bottom,
+            if can_top {
+                WingDirection::Top
+            } else {
+                match inner_dir {
+                    WingDirection::Left if can_left => WingDirection::Left,
+                    WingDirection::Right if can_right => WingDirection::Right,
+                    _ => WingDirection::Bottom,
+                }
             }
         }
         explicit => explicit,
@@ -250,20 +330,39 @@ pub(crate) fn resolve_wing_rect(
 }
 
 /// Resolve the collapsible `🎛️` live tuner drawer rect around `kb` without shifting `kb`.
+/// Returns `None` if no non-overlapping placement exists on screen so the tuner can never cover
+/// the main keyboard or floating candidate strip.
 pub(crate) fn resolve_tuner_rect(
     screen: (i32, i32),
     kb: Rect,
     wing: Option<Rect>,
     hand: HandAnchor,
-) -> Rect {
+) -> Option<Rect> {
     let (sw, sh) = (screen.0.max(320), screen.1.max(320));
     let w = TUNER_WIDTH.min((sw - 2 * FLOATING_MARGIN_X).max(220));
     let h = TUNER_HEIGHT.min((sh - FLOATING_MARGIN_TOP - FLOATING_MARGIN_BOTTOM).max(200));
     let max_x = (sw - w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
     let max_y = (sh - h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
 
+    let inner_x = match hand {
+        HandAnchor::Right => (kb.x - WING_GAP - w).clamp(FLOATING_MARGIN_X, max_x),
+        HandAnchor::Left => (kb.x + kb.w + WING_GAP).clamp(FLOATING_MARGIN_X, max_x),
+    };
+    let outer_x = match hand {
+        HandAnchor::Right => (kb.x + kb.w + WING_GAP).clamp(FLOATING_MARGIN_X, max_x),
+        HandAnchor::Left => (kb.x - WING_GAP - w).clamp(FLOATING_MARGIN_X, max_x),
+    };
+    let opp_x = match hand {
+        HandAnchor::Right => FLOATING_MARGIN_X,
+        HandAnchor::Left => max_x,
+    };
+    let same_x = match hand {
+        HandAnchor::Right => max_x,
+        HandAnchor::Left => FLOATING_MARGIN_X,
+    };
+
     let candidates = [
-        // 1. Directly above keyboard toolbar
+        // 1. Directly above keyboard / candidate anchor
         Rect {
             x: kb.x.clamp(FLOATING_MARGIN_X, max_x),
             y: (kb.y - WING_GAP - h).clamp(FLOATING_MARGIN_TOP, max_y),
@@ -272,20 +371,35 @@ pub(crate) fn resolve_tuner_rect(
         },
         // 2. Inner side of keyboard
         Rect {
-            x: match hand {
-                HandAnchor::Right => (kb.x - WING_GAP - w).clamp(FLOATING_MARGIN_X, max_x),
-                HandAnchor::Left => (kb.x + kb.w + WING_GAP).clamp(FLOATING_MARGIN_X, max_x),
-            },
+            x: inner_x,
             y: (kb.y + kb.h - h).clamp(FLOATING_MARGIN_TOP, max_y),
             w,
             h,
         },
-        // 3. Opposite horizontal edge
+        // 3. Outer side of keyboard (e.g. when user dragged pod away from its preferred edge)
         Rect {
-            x: match hand {
-                HandAnchor::Right => FLOATING_MARGIN_X,
-                HandAnchor::Left => max_x,
-            },
+            x: outer_x,
+            y: (kb.y + kb.h - h).clamp(FLOATING_MARGIN_TOP, max_y),
+            w,
+            h,
+        },
+        // 4. Directly below keyboard
+        Rect {
+            x: kb.x.clamp(FLOATING_MARGIN_X, max_x),
+            y: (kb.y + kb.h + WING_GAP).clamp(FLOATING_MARGIN_TOP, max_y),
+            w,
+            h,
+        },
+        // 5. Opposite horizontal edge (top)
+        Rect {
+            x: opp_x,
+            y: FLOATING_MARGIN_TOP,
+            w,
+            h,
+        },
+        // 6. Same-side top corner
+        Rect {
+            x: same_x,
             y: FLOATING_MARGIN_TOP,
             w,
             h,
@@ -294,10 +408,10 @@ pub(crate) fn resolve_tuner_rect(
     for cand in candidates {
         let hits_wing = wing.is_some_and(|wr| cand.intersects(wr));
         if !hits_wing && !cand.intersects(kb) {
-            return cand;
+            return Some(cand);
         }
     }
-    candidates[0]
+    None
 }
 
 /// Compute complete Zero-Shift layout for main keyboard + optional satellite wing + optional tuner.
@@ -309,37 +423,22 @@ pub(crate) fn compute_zero_shift_layout(
     tuner_open: bool,
     hand: HandAnchor,
 ) -> ZeroShiftLayout {
-    let wing = wing_open.then(|| resolve_wing_rect(screen, kb, wing_dir, hand));
-    let tuner = tuner_open.then(|| resolve_tuner_rect(screen, kb, wing, hand));
+    let mut wing = wing_open.then(|| resolve_wing_rect(screen, kb, wing_dir, hand));
+    let mut tuner = tuner_open
+        .then(|| resolve_tuner_rect(screen, kb, wing, hand))
+        .flatten();
+    // When Auto picked Top wing and left no room for an open Tuner, fall back to Inner wing
+    // if doing so lets both Wing and Tuner coexist cleanly without overlapping `kb`.
+    if wing_open && tuner_open && wing_dir == WingDirection::Auto && tuner.is_none() {
+        let inner_wing = resolve_wing_rect(screen, kb, WingDirection::Inner, hand);
+        if !inner_wing.intersects(kb)
+            && let Some(inner_tuner) = resolve_tuner_rect(screen, kb, Some(inner_wing), hand)
+        {
+            wing = Some(inner_wing);
+            tuner = Some(inner_tuner);
+        }
+    }
     ZeroShiftLayout { kb, wing, tuner }
-}
-
-/// Auto-dodge vertical anchor when the active text cursor rect overlaps the floating keyboard.
-pub(crate) fn cursor_dodge_top(
-    screen_h: i32,
-    kb: Rect,
-    cursor: (i32, i32, i32, i32),
-) -> i32 {
-    let cursor_rect = Rect {
-        x: cursor.0,
-        y: cursor.1,
-        w: cursor.2.max(2),
-        h: cursor.3.max(16),
-    };
-    if !kb.intersects(cursor_rect) {
-        return kb.y;
-    }
-    let gap = 14;
-    let max_top = (screen_h - kb.h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
-    let below = cursor_rect.y + cursor_rect.h + gap;
-    if below + kb.h <= screen_h - FLOATING_MARGIN_BOTTOM {
-        return below.clamp(FLOATING_MARGIN_TOP, max_top);
-    }
-    let above = cursor_rect.y - gap - kb.h;
-    if above >= FLOATING_MARGIN_TOP {
-        return above.clamp(FLOATING_MARGIN_TOP, max_top);
-    }
-    kb.y
 }
 
 fn floating_origin(
@@ -408,6 +507,28 @@ fn compute_resized_scale(start_scale: f64, screen_w: i32, offset_x: f64, offset_
 /// Compute Wayland input region rects for the main keyboard (supporting Split center passthrough)
 /// plus any visible Zero-Shift satellite wing and live tuner drawer.
 #[allow(clippy::too_many_arguments)]
+/// Expand the satellite collision rect upward by `BAR_HEIGHT` when Floating on-demand candidates
+/// are visible so Top Wing / Live Tuner never cover or intercept candidate taps (main keyboard
+/// anchor itself stays strictly stationary — 0 px shift).
+pub(crate) fn satellite_anchor_rect(
+    kb_panel_rect: Rect,
+    mode: OskMode,
+    floating_candidates: bool,
+) -> Rect {
+    if mode == OskMode::Floating && floating_candidates {
+        let new_y = (kb_panel_rect.y - BAR_HEIGHT).max(0);
+        let added = kb_panel_rect.y - new_y;
+        Rect {
+            x: kb_panel_rect.x,
+            y: new_y,
+            w: kb_panel_rect.w,
+            h: kb_panel_rect.h + added,
+        }
+    } else {
+        kb_panel_rect
+    }
+}
+
 fn input_rects(
     mode: OskMode,
     dx: i32,
@@ -418,12 +539,16 @@ fn input_rects(
     split_gap: Option<(f64, f64)>,
     candidates_expanded: bool,
     sheet_top: i32,
+    floating_candidates: bool,
     wing: Option<Rect>,
     tuner: Option<Rect>,
 ) -> Vec<(i32, i32, i32, i32)> {
-    let mut rects = Vec::with_capacity(6);
+    let mut rects = Vec::with_capacity(7);
     if width > 0 && panel > 0 {
         let y = dy + room;
+        if mode == OskMode::Floating && floating_candidates && room >= BAR_HEIGHT {
+            rects.push((dx, y - BAR_HEIGHT, width, BAR_HEIGHT));
+        }
         if mode == OskMode::Split
             && let Some((gap_start, gap_end)) = split_gap
         {
@@ -525,7 +650,10 @@ struct WingUi {
 
 struct TunerUi {
     container: gtk::Box,
+    reset_btn: gtk::Button,
     proto_btns: [(PrototypePreset, gtk::Button); 4],
+    snap_btns: [(QuickSnapPreset, gtk::Button); 6],
+    smart_snap_btn: gtk::Button,
     dir_btns: [(WingDirection, gtk::Button); 6],
     width_scale: gtk::Scale,
     width_val: gtk::Label,
@@ -571,7 +699,9 @@ struct Inner {
     floating_pos: Cell<(i32, i32)>,
     drag_start_pos: Cell<(i32, i32)>,
     resize_start_scale: Cell<f64>,
-    last_screen: Cell<(i32, i32)>,
+    last_metrics: Cell<MonitorMetrics>,
+    monitor_signals: RefCell<Option<(glib::WeakRef<gdk::Monitor>, Vec<glib::SignalHandlerId>)>>,
+    monitors_list_signal: RefCell<Option<(glib::WeakRef<gtk::gio::ListModel>, glib::SignalHandlerId)>>,
     last_layout: Cell<Option<ZeroShiftLayout>>,
     pending_layout: Cell<bool>,
     save_dirty: Cell<bool>,
@@ -664,7 +794,9 @@ impl Osk {
             floating_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
             drag_start_pos: Cell::new((FLOATING_MARGIN_X, FLOATING_MARGIN_TOP)),
             resize_start_scale: Cell::new(1.0),
-            last_screen: Cell::new((0, 0)),
+            last_metrics: Cell::new(MonitorMetrics::tb375fc_2x()),
+            monitor_signals: RefCell::default(),
+            monitors_list_signal: RefCell::default(),
             last_layout: Cell::new(None),
             pending_layout: Cell::new(false),
             save_dirty: Cell::new(false),
@@ -711,9 +843,19 @@ impl Osk {
         self.decide(Rules::toggle_manual);
     }
 
+    pub fn has_pending_save(&self) -> bool {
+        self.0.save_dirty.get()
+    }
+
     /// Hot-reload `TabletUxConfig` from disk (called by Phase 3 `gio::FileMonitor` with 0 polling).
+    /// Preserves unsaved local `[keyboard]` Tuner edits when `save_dirty` is set so a self-generated
+    /// monitor event (e.g. immediately after clicking Reset Defaults) never clobbers a follow-up slider drag.
     pub fn reload_tablet_config(&self, cfg: TabletUxConfig) {
-        self.0.tablet_cfg.replace(cfg.sanitized());
+        let mut next = cfg.sanitized();
+        if self.0.save_dirty.get() {
+            next.keyboard = self.0.tablet_cfg.borrow().keyboard.clone();
+        }
+        self.0.tablet_cfg.replace(next);
         self.sync_keyboard_from_config();
         self.rebuild_wing_chips();
         self.sync_tuner_controls();
@@ -868,6 +1010,8 @@ impl Osk {
 
     fn sync_keyboard_from_config(&self) {
         let inner = &self.0;
+        let metrics = MonitorMetrics::from_window(&inner.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
         let cfg = inner.tablet_cfg.borrow();
         let kb_cfg = &cfg.keyboard;
         let mode = self.effective_mode();
@@ -877,13 +1021,13 @@ impl Osk {
         inner.keyboard.set_mode(mode);
         inner.keyboard.set_mode_label(kb_cfg.prototype.toolbar_label());
         inner.keyboard.set_hand_side(to_hand_side(kb_cfg.hand));
-        inner.keyboard.set_palm_guard_px(kb_cfg.palm_guard_px());
+        inner.keyboard.set_palm_guard_px(kb_cfg.palm_guard_px_for(metrics));
         inner
             .keyboard
             .set_joystick_max_hz(kb_cfg.joystick_max_hz as f32);
         inner.keyboard.set_panel_opacity(kb_cfg.opacity);
         let row_override = match mode {
-            OskMode::Floating => Some(kb_cfg.row_height_px),
+            OskMode::Floating => Some(kb_cfg.row_height_px_for(metrics)),
             OskMode::Split | OskMode::Docked => None,
         };
         inner.keyboard.set_row_height_override(row_override);
@@ -1048,6 +1192,22 @@ impl Osk {
             });
         }
 
+        // Position changes are explicit, including placement based on the last grip hint.
+        for (preset, btn) in &self.0.tuner_ui.snap_btns {
+            let preset = *preset;
+            let weak = Rc::downgrade(&self.0);
+            btn.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Osk(inner).snap_to_preset(preset);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.smart_snap_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                Osk(inner).snap_to_detected_grip();
+            }
+        });
         // Wing direction buttons in live tuner (ZERO shift on main keyboard!)
         for (dir, btn) in &self.0.tuner_ui.dir_btns {
             let dir = *dir;
@@ -1158,6 +1318,38 @@ impl Osk {
                 osk.sync_keyboard_from_config();
                 osk.schedule_save();
             });
+
+        let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.reset_btn.connect_clicked(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let mut candidate = inner.tablet_cfg.borrow().clone();
+            candidate.keyboard = crate::tablet_ux_config::KeyboardUxConfig::default();
+            let Some(path) = crate::tablet_ux_config::tablet_ux_config_path() else {
+                eprintln!(
+                    "bunt-shell: failed to persist keyboard reset: config path unavailable"
+                );
+                return;
+            };
+            if let Err(err) = candidate.save_keyboard_section_to(&path) {
+                eprintln!(
+                    "bunt-shell: failed to persist keyboard reset to {}: {err}",
+                    path.display()
+                );
+                return;
+            }
+            cancel(&inner.save_timer);
+            inner.save_dirty.set(false);
+            let next_scale = clamp_scale(candidate.keyboard.width_mm / DEFAULT_PROTO_B_WIDTH_MM);
+            inner.tablet_cfg.replace(candidate);
+            inner.scale.set(next_scale);
+            inner.keyboard.set_scale(next_scale);
+            let osk = Osk(inner);
+            osk.sync_keyboard_from_config();
+            osk.sync_tuner_controls();
+            osk.apply_presentation();
+        });
     }
 
     fn sync_tuner_controls(&self) {
@@ -1172,6 +1364,25 @@ impl Osk {
                 btn.remove_css_class("active");
             }
         }
+        let (ax, ay) = if self.is_landscape() {
+            (kb.landscape_anchor_x, kb.landscape_anchor_y)
+        } else {
+            (kb.portrait_anchor_x, kb.portrait_anchor_y)
+        };
+        let is_floating = matches!(kb.prototype, PrototypePreset::ProtoB | PrototypePreset::ProtoA);
+        for (snap, btn) in &inner.tuner_ui.snap_btns {
+            if is_floating && snap.matches(ax, ay) {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        }
+        let grip_label = match inner.last_grip.get() {
+            GripSide::Left => "按左手握持归位",
+            GripSide::Right => "按右手握持归位",
+            GripSide::Both | GripSide::Unknown => "按握持归位",
+        };
+        inner.tuner_ui.smart_snap_btn.set_label(grip_label);
         for (dir, btn) in &inner.tuner_ui.dir_btns {
             if *dir == kb.wing_direction {
                 btn.add_css_class("active");
@@ -1311,7 +1522,59 @@ impl Osk {
             cfg.save_keyboard_section();
         }
         self.sync_keyboard_from_config();
+        self.sync_tuner_controls();
         self.apply_presentation();
+    }
+
+    pub(crate) fn snap_to_preset(&self, preset: QuickSnapPreset) {
+        let is_landscape = self.is_landscape();
+        {
+            let mut cfg = self.0.tablet_cfg.borrow_mut();
+            if matches!(
+                cfg.keyboard.prototype,
+                PrototypePreset::Docked | PrototypePreset::ProtoC
+            ) {
+                cfg.keyboard.prototype = PrototypePreset::ProtoB;
+            }
+            let (xr, yr, hand_opt) = preset.target();
+            if let Some(hand) = hand_opt {
+                cfg.keyboard.hand = hand;
+            }
+            if is_landscape {
+                cfg.keyboard.landscape_anchor_x = xr;
+                cfg.keyboard.landscape_anchor_y = yr;
+            } else {
+                cfg.keyboard.portrait_anchor_x = xr;
+                cfg.keyboard.portrait_anchor_y = yr;
+            }
+            cfg.save_keyboard_section();
+        }
+        self.sync_keyboard_from_config();
+        self.sync_tuner_controls();
+        self.apply_presentation();
+    }
+
+    pub(crate) fn snap_to_detected_grip(&self) {
+        let metrics = MonitorMetrics::from_window(&self.0.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        let is_landscape = metrics.logical_w >= metrics.logical_h;
+        let (hand, yr) = {
+            let cfg = self.0.tablet_cfg.borrow();
+            let yr = if is_landscape {
+                cfg.keyboard.landscape_anchor_y
+            } else {
+                cfg.keyboard.portrait_anchor_y
+            };
+            (cfg.keyboard.hand, yr)
+        };
+        let preset = resolve_smart_grip_snap(
+            self.0.last_grip.get(),
+            hand,
+            yr,
+            self.0.cursor_rect.get(),
+            metrics.logical_h,
+        );
+        self.snap_to_preset(preset);
     }
 
     fn effective_mode(&self) -> OskMode {
@@ -1328,8 +1591,8 @@ impl Osk {
     }
 
     fn is_landscape(&self) -> bool {
-        let (sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
-        sw >= sh
+        let metrics = MonitorMetrics::from_window(&self.0.window).unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        metrics.logical_w >= metrics.logical_h
     }
 
     fn cycle_prototype(&self) {
@@ -1364,10 +1627,11 @@ impl Osk {
         if self.effective_mode() != OskMode::Floating || !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        let Some((screen_w, screen_h)) = monitor_size(&inner.window) else {
+        let Some(metrics) = MonitorMetrics::from_window(&inner.window) else {
             return;
         };
-        let (win_w, room, panel) = self.current_geometry(OskMode::Floating, screen_w);
+        let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
+        let (win_w, room, panel) = self.current_geometry(OskMode::Floating, metrics);
         let win_h = room + panel;
         let max_left = (screen_w - win_w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
         let max_top = (screen_h - win_h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
@@ -1386,8 +1650,9 @@ impl Osk {
         if self.effective_mode() != OskMode::Floating {
             return;
         }
-        if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
-            let (win_w, room, panel) = self.current_geometry(OskMode::Floating, screen_w);
+        if let Some(metrics) = MonitorMetrics::from_window(&inner.window) {
+            let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
+            let (win_w, room, panel) = self.current_geometry(OskMode::Floating, metrics);
             let win_h = room + panel;
             let (left, top) = inner.floating_pos.get();
             let (xr, yr) = origin_to_ratios(screen_w, screen_h, win_w, win_h, left, top);
@@ -1408,9 +1673,10 @@ impl Osk {
         if self.effective_mode() != OskMode::Floating {
             return;
         }
-        let Some((screen_w, _)) = monitor_size(&inner.window) else {
+        let Some(metrics) = MonitorMetrics::from_window(&inner.window) else {
             return;
         };
+        let screen_w = metrics.logical_w;
         let next_scale =
             compute_resized_scale(inner.resize_start_scale.get(), screen_w, offset_x, offset_y);
         if (next_scale - inner.scale.get()).abs() < 0.01 {
@@ -1439,14 +1705,18 @@ impl Osk {
         });
     }
 
+    fn target_width(&self, mode: OskMode, metrics: MonitorMetrics) -> i32 {
+        match mode {
+            OskMode::Floating => self.0.tablet_cfg.borrow().keyboard.pod_width_px_for(metrics),
+            OskMode::Docked | OskMode::Split => metrics.logical_w,
+        }
+    }
+
     /// Use the same panel size before reveal, during animation, and after a mode change.
-    fn current_geometry(&self, mode: OskMode, screen_w: i32) -> (i32, i32, i32) {
+    fn current_geometry(&self, mode: OskMode, metrics: MonitorMetrics) -> (i32, i32, i32) {
         let inner = &self.0;
         let (room, panel) = inner.keyboard.heights();
-        let req_w = match mode {
-            OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
-            OskMode::Docked | OskMode::Split => screen_w,
-        };
+        let req_w = self.target_width(mode, metrics);
         let (width, min_panel) = inner.keyboard.measure_panel(req_w);
         (width, room, panel.max(min_panel))
     }
@@ -1455,9 +1725,11 @@ impl Osk {
     /// main keyboard rect (strict 0px main-keyboard shift guarantee).
     fn reposition_satellites_only(&self) {
         let inner = &self.0;
-        let (screen_w, screen_h) = monitor_size(&inner.window).unwrap_or((1472, 920));
+        let metrics = MonitorMetrics::from_window(&inner.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
         let mode = self.effective_mode();
-        let (kb_w, room, panel) = self.current_geometry(mode, screen_w);
+        let (kb_w, room, panel) = self.current_geometry(mode, metrics);
         let (left, top) = inner.floating_pos.get();
         let kb_panel_rect = Rect {
             x: left,
@@ -1465,6 +1737,7 @@ impl Osk {
             w: kb_w,
             h: panel,
         };
+        let anchor_rect = satellite_anchor_rect(kb_panel_rect, mode, inner.has_candidates.get());
         let (wing_dir, hand) = {
             let cfg = inner.tablet_cfg.borrow();
             let focus = inner.focus.borrow();
@@ -1481,7 +1754,7 @@ impl Osk {
         let revealed = inner.keyboard.is_revealed();
         let layout = compute_zero_shift_layout(
             (screen_w, screen_h),
-            kb_panel_rect,
+            anchor_rect,
             revealed && inner.wing_open.get(),
             wing_dir,
             revealed && inner.tuner_open.get(),
@@ -1515,36 +1788,36 @@ impl Osk {
         if inner.keyboard.mode() != mode {
             inner.keyboard.set_mode(mode);
         }
-        let (screen_w, screen_h) = monitor_size(&inner.window).unwrap_or((1472, 920));
-        inner.last_screen.set((screen_w, screen_h));
+        let metrics = MonitorMetrics::from_window(&inner.window)
+            .unwrap_or_else(MonitorMetrics::tb375fc_2x);
+        let (screen_w, screen_h) = (metrics.logical_w, metrics.logical_h);
+        inner.last_metrics.set(metrics);
+        {
+            let cfg = inner.tablet_cfg.borrow();
+            inner.keyboard.set_palm_guard_px(cfg.keyboard.palm_guard_px_for(metrics));
+            let row_override = match mode {
+                OskMode::Floating => Some(cfg.keyboard.row_height_px_for(metrics)),
+                OskMode::Split | OskMode::Docked => None,
+            };
+            inner.keyboard.set_row_height_override(row_override);
+        }
         inner.keyboard.set_screen_height(screen_h);
-        let (measured_w, room, panel) = self.current_geometry(mode, screen_w);
+        inner.keyboard.set_target_width(self.target_width(mode, metrics));
+        let (measured_w, room, panel) = self.current_geometry(mode, metrics);
         let total_h = room + panel;
         inner.keyboard.widget().set_size_request(measured_w, total_h);
 
         let (left, top) = match mode {
             OskMode::Floating => {
-                let (xr, yr, auto_dodge) = {
+                let (xr, yr) = {
                     let cfg = inner.tablet_cfg.borrow();
-                    let (xr, yr) = if screen_w >= screen_h {
+                    if screen_w >= screen_h {
                         (cfg.keyboard.landscape_anchor_x, cfg.keyboard.landscape_anchor_y)
                     } else {
                         (cfg.keyboard.portrait_anchor_x, cfg.keyboard.portrait_anchor_y)
-                    };
-                    (xr, yr, cfg.keyboard.cursor_auto_dodge)
+                    }
                 };
-                let (left, mut top) =
-                    floating_origin(screen_w, screen_h, measured_w, total_h, xr, yr);
-                if auto_dodge && let Some(cursor) = inner.cursor_rect.get() {
-                    let kb_rect = Rect {
-                        x: left,
-                        y: top,
-                        w: measured_w,
-                        h: total_h,
-                    };
-                    top = cursor_dodge_top(screen_h, kb_rect, cursor);
-                }
-                (left, top)
+                floating_origin(screen_w, screen_h, measured_w, total_h, xr, yr)
             }
             OskMode::Docked | OskMode::Split => {
                 let top = (screen_h - total_h).max(0);
@@ -1568,6 +1841,64 @@ impl Osk {
         }
     }
 
+    fn clear_monitor_signals(&self) {
+        if let Some((prev_mon, ids)) = self.0.monitor_signals.borrow_mut().take()
+            && let Some(prev) = prev_mon.upgrade()
+        {
+            for id in ids {
+                prev.disconnect(id);
+            }
+        }
+    }
+
+    fn clear_monitors_list_signal(&self) {
+        if let Some((prev_list, id)) = self.0.monitors_list_signal.borrow_mut().take()
+            && let Some(list) = prev_list.upgrade()
+        {
+            list.disconnect(id);
+        }
+    }
+
+    fn track_monitor_geometry(&self, monitor: &gdk::Monitor) {
+        self.clear_monitor_signals();
+        let weak_geom = Rc::downgrade(&self.0);
+        let id_geom = monitor.connect_geometry_notify(move |_| {
+            if let Some(inner) = weak_geom.upgrade() {
+                Osk(inner).schedule_presentation();
+            }
+        });
+        let weak_w = Rc::downgrade(&self.0);
+        let id_w = monitor.connect_width_mm_notify(move |_| {
+            if let Some(inner) = weak_w.upgrade() {
+                Osk(inner).schedule_presentation();
+            }
+        });
+        let weak_h = Rc::downgrade(&self.0);
+        let id_h = monitor.connect_height_mm_notify(move |_| {
+            if let Some(inner) = weak_h.upgrade() {
+                Osk(inner).schedule_presentation();
+            }
+        });
+        self.0
+            .monitor_signals
+            .replace(Some((monitor.downgrade(), vec![id_geom, id_w, id_h])));
+    }
+
+    fn reconcile_active_monitor(&self) {
+        let display = WidgetExt::display(&self.0.window);
+        let active = self
+            .0
+            .window
+            .surface()
+            .and_then(|s| display.monitor_at_surface(&s))
+            .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>());
+        if let Some(monitor) = active {
+            self.track_monitor_geometry(&monitor);
+        } else {
+            self.clear_monitor_signals();
+        }
+    }
+
     fn clip_input(&self) {
         let weak = Rc::downgrade(&self.0);
         self.0.window.connect_realize(move |window| {
@@ -1575,23 +1906,51 @@ impl Osk {
                 return;
             };
             let display = WidgetExt::display(window);
-            if let Some(monitor) = display
-                .monitor_at_surface(&surface)
-                .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
-            {
-                let weak_rot = weak.clone();
-                monitor.connect_geometry_notify(move |_| {
-                    if let Some(inner) = weak_rot.upgrade() {
-                        Osk(inner).schedule_presentation();
+            if let Some(inner) = weak.upgrade() {
+                let osk = Osk(inner);
+                osk.reconcile_active_monitor();
+                osk.clear_monitors_list_signal();
+                let monitors = display.monitors();
+                let weak_hotplug = weak.clone();
+                let id_hotplug = monitors.connect_items_changed(move |_, _, _, _| {
+                    if let Some(inner) = weak_hotplug.upgrade() {
+                        let osk = Osk(inner);
+                        osk.reconcile_active_monitor();
+                        osk.schedule_presentation();
                     }
                 });
+                osk.0
+                    .monitors_list_signal
+                    .replace(Some((monitors.downgrade(), id_hotplug)));
             }
+            let weak_scale = weak.clone();
+            surface.connect_scale_notify(move |_| {
+                if let Some(inner) = weak_scale.upgrade() {
+                    Osk(inner).schedule_presentation();
+                }
+            });
+            let weak_enter = weak.clone();
+            surface.connect_enter_monitor(move |_, monitor| {
+                if let Some(inner) = weak_enter.upgrade() {
+                    let osk = Osk(inner);
+                    osk.track_monitor_geometry(monitor);
+                    osk.schedule_presentation();
+                }
+            });
+            let weak_leave = weak.clone();
+            surface.connect_leave_monitor(move |_, _| {
+                if let Some(inner) = weak_leave.upgrade() {
+                    let osk = Osk(inner);
+                    osk.reconcile_active_monitor();
+                    osk.schedule_presentation();
+                }
+            });
             let weak = weak.clone();
             surface.connect_layout(move |_, _, _| {
                 if let Some(inner) = weak.upgrade() {
                     let osk = Osk(inner);
-                    if let Some(size) = monitor_size(&osk.0.window)
-                        && size != osk.0.last_screen.get()
+                    if let Some(metrics) = MonitorMetrics::from_window(&osk.0.window)
+                        && metrics != osk.0.last_metrics.get()
                     {
                         osk.schedule_presentation();
                     } else {
@@ -1600,6 +1959,14 @@ impl Osk {
                     }
                 }
             });
+        });
+        let weak_unr = Rc::downgrade(&self.0);
+        self.0.window.connect_unrealize(move |_| {
+            if let Some(inner) = weak_unr.upgrade() {
+                let osk = Osk(inner);
+                osk.clear_monitor_signals();
+                osk.clear_monitors_list_signal();
+            }
         });
     }
 
@@ -1613,8 +1980,7 @@ impl Osk {
             let (dx, dy) = inner.window.surface_transform();
             let mode = self.effective_mode();
             let (left, top) = inner.floating_pos.get();
-            let (screen_w, _) = monitor_size(&inner.window).unwrap_or((1472, 920));
-            let (width, room, panel) = self.current_geometry(mode, screen_w);
+            let (width, room, panel) = self.current_geometry(mode, inner.last_metrics.get());
             let layout = inner.last_layout.get();
             let wing = layout.and_then(|l| l.wing).map(|r| Rect {
                 x: r.x + dx.floor() as i32,
@@ -1638,6 +2004,7 @@ impl Osk {
                 inner.keyboard.split_gap_ratios(),
                 inner.keyboard.is_candidates_expanded(),
                 inner.keyboard.candidate_sheet_top(),
+                inner.has_candidates.get(),
                 wing,
                 tuner,
             ) {
@@ -1664,7 +2031,13 @@ impl Osk {
                 TextInputEvent::Changed(active) => {
                     self.0.text_input_active.set(active);
                     self.0.keyboard.reset_gestures();
-                    self.0.has_candidates.set(false);
+                    let had_candidates = self.0.has_candidates.replace(false);
+                    if had_candidates {
+                        self.0.keyboard.set_candidates(Candidates::default());
+                        if self.effective_mode() == OskMode::Floating {
+                            self.reposition_satellites_only();
+                        }
+                    }
                     if !active {
                         self.0.compositor_quick_paste_eligible.set(false);
                         self.0.quick_paste_generation.set(0);
@@ -1714,39 +2087,7 @@ impl Osk {
                     dirty_quick_paste = true;
                 }
                 TextInputEvent::EdgePull { side, kind, y_px } => match kind {
-                    EdgePullKind::ShortOsk => {
-                        let hand = match side {
-                            EdgeSide::Left => HandAnchor::Left,
-                            EdgeSide::Right => HandAnchor::Right,
-                        };
-                        let (sw, sh) = monitor_size(&self.0.window).unwrap_or((1472, 920));
-                        let yr = (f64::from(y_px) / f64::from(sh.max(1))).clamp(0.15, 0.96);
-                        {
-                            let mut cfg = self.0.tablet_cfg.borrow_mut();
-                            // Edge inward pull always summons a one-handed pod on that side
-                            if matches!(
-                                cfg.keyboard.prototype,
-                                PrototypePreset::Docked | PrototypePreset::ProtoC
-                            ) {
-                                cfg.keyboard.prototype = PrototypePreset::ProtoB;
-                            }
-                            cfg.keyboard.hand = hand;
-                            let xr = match hand {
-                                HandAnchor::Left => 0.02,
-                                HandAnchor::Right => 0.98,
-                            };
-                            if sw >= sh {
-                                cfg.keyboard.landscape_anchor_x = xr;
-                                cfg.keyboard.landscape_anchor_y = yr;
-                            } else {
-                                cfg.keyboard.portrait_anchor_x = xr;
-                                cfg.keyboard.portrait_anchor_y = yr;
-                            }
-                        }
-                        self.sync_keyboard_from_config();
-                        self.sync_tuner_controls();
-                        self.decide(Rules::show_pinned);
-                    }
+                    EdgePullKind::ShortOsk => self.decide(Rules::show_pinned),
                     EdgePullKind::LongRadial => {
                         let cb = self.0.on_edge_radial.borrow().clone();
                         if let Some(cb) = cb {
@@ -1755,29 +2096,9 @@ impl Osk {
                     }
                 },
                 TextInputEvent::GripHint(side) => {
-                    self.0.last_grip.set(side);
-                    if self.0.tablet_cfg.borrow().keyboard.grip_auto_side
-                        && !self.0.keyboard.is_revealed()
-                    {
-                        let next_hand = match side {
-                            GripSide::Left => Some(HandAnchor::Left),
-                            GripSide::Right => Some(HandAnchor::Right),
-                            GripSide::Unknown | GripSide::Both => None,
-                        };
-                        if let Some(hand) = next_hand {
-                            let mut cfg = self.0.tablet_cfg.borrow_mut();
-                            if cfg.keyboard.hand != hand {
-                                cfg.keyboard.hand = hand;
-                                let xr = match hand {
-                                    HandAnchor::Left => 0.02,
-                                    HandAnchor::Right => 0.98,
-                                };
-                                cfg.keyboard.landscape_anchor_x = xr;
-                                cfg.keyboard.portrait_anchor_x = xr;
-                                drop(cfg);
-                                self.sync_keyboard_from_config();
-                            }
-                        }
+                    let prev_grip = self.0.last_grip.replace(side);
+                    if prev_grip != side && self.0.tuner_open.get() {
+                        self.sync_tuner_controls();
                     }
                 }
                 TextInputEvent::InputDeviceHint { stylus } => {
@@ -1786,15 +2107,7 @@ impl Osk {
                         self.decide(Rules::stylus_suppress);
                     }
                 }
-                TextInputEvent::CursorRect(rect) => {
-                    if self.0.cursor_rect.replace(rect) != rect
-                        && self.0.keyboard.is_revealed()
-                        && self.effective_mode() == OskMode::Floating
-                        && self.0.tablet_cfg.borrow().keyboard.cursor_auto_dodge
-                    {
-                        self.apply_presentation();
-                    }
-                }
+                TextInputEvent::CursorRect(rect) => self.0.cursor_rect.set(rect),
                 TextInputEvent::FocusContext {
                     generation,
                     app_id,
@@ -1835,8 +2148,11 @@ impl Osk {
     fn offer(&self, candidates: Candidates) {
         if self.0.keyboard.is_revealed() {
             let has = !candidates.texts.is_empty();
-            self.0.has_candidates.set(has);
+            let had = self.0.has_candidates.replace(has);
             self.0.keyboard.set_candidates(candidates);
+            if had != has && self.effective_mode() == OskMode::Floating {
+                self.reposition_satellites_only();
+            }
         }
     }
 
@@ -1960,7 +2276,7 @@ impl Osk {
         self.sync_quick_paste();
         self.apply_input_region();
         let mode = self.effective_mode();
-        let (_, _, panel) = self.current_geometry(mode, inner.last_screen.get().0);
+        let (_, _, panel) = self.current_geometry(mode, inner.last_metrics.get());
         let (fill, centered) = insets_for(mode, panel);
         set_insets(fill, centered);
         self.notify_visibility(true);
@@ -2059,16 +2375,28 @@ fn build_wing_ui() -> WingUi {
 fn build_tuner_ui() -> TunerUi {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(4)
         .css_classes(["osk-tuner-panel"])
         .visible(false)
         .build();
+    let header = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let title = gtk::Label::builder()
-        .label("⚙ 键盘形态与尺寸实时调节")
+        .label("键盘位置与布局")
         .css_classes(["osk-tuner-title"])
         .xalign(0.0)
+        .hexpand(true)
         .build();
-    container.append(&title);
+    let reset_btn = gtk::Button::builder()
+        .label("恢复默认")
+        .css_classes(["osk-tuner-reset"])
+        .focusable(false)
+        .build();
+    header.append(&title);
+    header.append(&reset_btn);
+    container.append(&header);
 
     let proto_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -2090,6 +2418,32 @@ fn build_tuner_ui() -> TunerUi {
         proto_row.append(&btn);
         (p, btn)
     });
+    let snap_grid = gtk::Grid::builder()
+        .column_spacing(4)
+        .row_spacing(4)
+        .column_homogeneous(true)
+        .build();
+    let mut index = 0;
+    let snap_btns = QuickSnapPreset::ALL.map(|preset| {
+        let btn = gtk::Button::builder()
+            .label(preset.label())
+            .css_classes(["osk-tuner-seg"])
+            .focusable(false)
+            .tooltip_text("一键就位悬浮键盘")
+            .build();
+        snap_grid.attach(&btn, index % 3, index / 3, 1, 1);
+        index += 1;
+        (preset, btn)
+    });
+    container.append(&snap_grid);
+
+    let smart_snap_btn = gtk::Button::builder()
+        .label("按握持归位")
+        .css_classes(["osk-tuner-seg"])
+        .focusable(false)
+        .tooltip_text("用最近的触摸判断握持侧。无法判断时沿用当前手侧。")
+        .build();
+    container.append(&smart_snap_btn);
     container.append(&proto_row);
 
     let dir_row = gtk::Box::builder()
@@ -2116,6 +2470,18 @@ fn build_tuner_ui() -> TunerUi {
     });
     container.append(&dir_row);
 
+    let sliders_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(5)
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&sliders_box)
+        .build();
+    container.append(&scroller);
+
     let mk_slider = |name: &str, min: f64, max: f64, step: f64| {
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -2140,7 +2506,7 @@ fn build_tuner_ui() -> TunerUi {
         row.append(&lbl);
         row.append(&scale);
         row.append(&val);
-        container.append(&row);
+        sliders_box.append(&row);
         (scale, val)
     };
 
@@ -2162,7 +2528,10 @@ fn build_tuner_ui() -> TunerUi {
 
     TunerUi {
         container,
+        reset_btn,
         proto_btns,
+        snap_btns,
+        smart_snap_btn,
         dir_btns,
         width_scale,
         width_val,
@@ -2190,18 +2559,6 @@ fn next_source(sources: &InputSources) -> Option<String> {
     let index = list.iter().position(|source| source.id == current.id)?;
     list.get((index + 1) % list.len())
         .map(|source| source.id.clone())
-}
-
-fn monitor_size(window: &gtk::ApplicationWindow) -> Option<(i32, i32)> {
-    let display = WidgetExt::display(window);
-    window
-        .surface()
-        .and_then(|surface| display.monitor_at_surface(&surface))
-        .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
-        .map(|monitor| {
-            let geom = monitor.geometry();
-            (geom.width(), geom.height())
-        })
 }
 
 /// 셸의 창이 키보드를 피하는 법
@@ -2369,7 +2726,8 @@ mod tests {
             h: 310,
         };
         let wr = resolve_wing_rect(screen, kb_right, WingDirection::Auto, HandAnchor::Right);
-        assert!(wr.x + wr.w <= kb_right.x);
+        assert!(wr.y + wr.h <= kb_right.y);
+        assert!(!wr.intersects(kb_right));
 
         let kb_left = Rect {
             x: 12,
@@ -2378,7 +2736,42 @@ mod tests {
             h: 310,
         };
         let wl = resolve_wing_rect(screen, kb_left, WingDirection::Auto, HandAnchor::Left);
-        assert!(wl.x >= kb_left.x + kb_left.w);
+        assert!(wl.y + wl.h <= kb_left.y);
+        assert!(!wl.intersects(kb_left));
+
+        // When keyboard is near the top edge, Auto falls back to inner side (Left for Right hand)
+        let kb_top = Rect {
+            x: 1072,
+            y: 50,
+            w: 388,
+            h: 310,
+        };
+        let wt = resolve_wing_rect(screen, kb_top, WingDirection::Auto, HandAnchor::Right);
+        assert!(wt.x + wt.w <= kb_top.x);
+        assert!(!wt.intersects(kb_top));
+
+        // On compact screens where Top wing would block an open Tuner, Auto falls back to Inner
+        // so both Wing and Tuner fit without overlapping `kb`.
+        let compact = (920, 720);
+        let kb_compact = Rect {
+            x: 240,
+            y: 370,
+            w: 440,
+            h: 330,
+        };
+        let joint = compute_zero_shift_layout(
+            compact,
+            kb_compact,
+            true,
+            WingDirection::Auto,
+            true,
+            HandAnchor::Right,
+        );
+        let wing = joint.wing.expect("wing present");
+        let tuner = joint.tuner.expect("tuner fits alongside inner wing");
+        assert!(!wing.intersects(kb_compact));
+        assert!(!tuner.intersects(kb_compact));
+        assert!(!tuner.intersects(wing));
     }
 
     #[test]
@@ -2393,21 +2786,6 @@ mod tests {
         let wr = resolve_wing_rect(screen, kb_docked, WingDirection::Inner, HandAnchor::Right);
         assert!(!wr.intersects(kb_docked));
         assert!(wr.y + wr.h <= kb_docked.y);
-    }
-
-    #[test]
-    fn cursor_auto_dodge_moves_keyboard_out_of_cursor_overlap() {
-        let kb = Rect {
-            x: 1072,
-            y: 580,
-            w: 388,
-            h: 300,
-        };
-        // Cursor far away -> no shift
-        assert_eq!(cursor_dodge_top(920, kb, (200, 200, 2, 24)), 580);
-        // Cursor inside keyboard -> dodges above cursor
-        let dodged = cursor_dodge_top(920, kb, (1120, 640, 2, 24));
-        assert!(dodged + kb.h <= 640);
     }
 
     #[test]
@@ -2435,12 +2813,170 @@ mod tests {
             gap,
             false,
             88,
+            false,
             wing,
             tuner,
         );
         assert_eq!(rects.len(), 4);
         assert_eq!(rects[2], (880, 590, 184, 300));
         assert_eq!(rects[3], (1072, 260, 296, 316));
+    }
+
+    #[test]
+    fn quick_snap_presets_and_smart_grip_snap_cover_corners_and_avoid_low_cursor() {
+        assert_eq!(
+            QuickSnapPreset::LeftBottom.target(),
+            (0.02, 0.92, Some(HandAnchor::Left))
+        );
+        assert_eq!(
+            QuickSnapPreset::RightTop.target(),
+            (0.98, 0.14, Some(HandAnchor::Right))
+        );
+        assert_eq!(QuickSnapPreset::CenterBottom.target(), (0.50, 0.92, None));
+        assert!(QuickSnapPreset::RightBottom.matches(0.96, 0.90));
+        assert!(!QuickSnapPreset::RightBottom.matches(0.04, 0.90));
+
+        // Left grip with upper-half cursor -> LeftBottom
+        assert_eq!(
+            resolve_smart_grip_snap(
+                GripSide::Left,
+                HandAnchor::Right,
+                0.92,
+                Some((200, 200, 2, 24)),
+                1227,
+            ),
+            QuickSnapPreset::LeftBottom
+        );
+        // Right grip with bottom-area cursor -> RightTop (avoids covering bottom editor line)
+        assert_eq!(
+            resolve_smart_grip_snap(
+                GripSide::Right,
+                HandAnchor::Right,
+                0.92,
+                Some((900, 1050, 2, 24)),
+                1227,
+            ),
+            QuickSnapPreset::RightTop
+        );
+        // Ambiguous grip respects the configured hand.
+        assert_eq!(
+            resolve_smart_grip_snap(GripSide::Unknown, HandAnchor::Left, 0.20, None, 1227),
+            QuickSnapPreset::LeftTop
+        );
+    }
+
+    #[test]
+    fn floating_on_demand_candidates_add_zero_shift_input_rect_above_panel() {
+        let without = input_rects(
+            OskMode::Floating,
+            900,
+            500,
+            BAR_HEIGHT,
+            518,
+            212,
+            None,
+            false,
+            36,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(without, vec![(900, 500 + BAR_HEIGHT, 518, 212)]);
+
+        let with = input_rects(
+            OskMode::Floating,
+            900,
+            500,
+            BAR_HEIGHT,
+            518,
+            212,
+            None,
+            false,
+            36,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            with,
+            vec![
+                (900, 500, 518, BAR_HEIGHT),
+                (900, 500 + BAR_HEIGHT, 518, 212),
+            ]
+        );
+    }
+
+    #[test]
+    fn top_satellite_clears_floating_candidate_strip() {
+        for (sw, sh, kb_x, kb_y, kb_w, kb_h) in [
+            // 2.0x logical (1472x920)
+            (1472, 920, 920, 620, 520, 224),
+            // 1.5x logical (1963x1227)
+            (1963, 1227, 1240, 820, 690, 280),
+        ] {
+            let panel = Rect {
+                x: kb_x,
+                y: kb_y,
+                w: kb_w,
+                h: kb_h,
+            };
+            let cand = Rect {
+                x: kb_x,
+                y: kb_y - BAR_HEIGHT,
+                w: kb_w,
+                h: BAR_HEIGHT,
+            };
+            let anchor = satellite_anchor_rect(panel, OskMode::Floating, true);
+            let layout = compute_zero_shift_layout(
+                (sw, sh),
+                anchor,
+                true,
+                WingDirection::Top,
+                true,
+                HandAnchor::Right,
+            );
+            let wing = layout.wing.expect("top wing placed");
+            assert!(
+                wing.y + wing.h <= cand.y,
+                "top wing ({wing:?}) overlapped floating candidate strip ({cand:?})"
+            );
+            let tuner = layout.tuner.expect("tuner placed");
+            let overlaps_cand = tuner.x < cand.x + cand.w
+                && tuner.x + tuner.w > cand.x
+                && tuner.y < cand.y + cand.h
+                && tuner.y + tuner.h > cand.y;
+            assert!(
+                !overlaps_cand,
+                "tuner ({tuner:?}) overlapped floating candidate strip ({cand:?})"
+            );
+        }
+
+        // Regression for mid-left right-hand pod where top/inner/opposite-top all collide with
+        // the expanded candidate anchor, while the outer right side is free.
+        let panel = Rect {
+            x: 200,
+            y: 364,
+            w: 388,
+            h: 212,
+        };
+        let cand = Rect {
+            x: 200,
+            y: 364 - BAR_HEIGHT,
+            w: 388,
+            h: BAR_HEIGHT,
+        };
+        let anchor = satellite_anchor_rect(panel, OskMode::Floating, true);
+        let layout = compute_zero_shift_layout(
+            (1472, 920),
+            anchor,
+            false,
+            WingDirection::Auto,
+            true,
+            HandAnchor::Right,
+        );
+        let tuner = layout.tuner.expect("tuner placed in free outer-right area");
+        assert!(!tuner.intersects(cand), "tuner ({tuner:?}) overlapped candidate strip ({cand:?})");
+        assert!(!tuner.intersects(panel), "tuner ({tuner:?}) overlapped panel ({panel:?})");
     }
 
     #[test]

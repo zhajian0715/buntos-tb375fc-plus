@@ -399,12 +399,19 @@ fn screen_locked() -> Failure {
     )
 }
 
-/// 셸의 화면 키보드는 사람만 누른다 (atspi::KEYBOARD_WINDOW)
-fn on_screen_keyboard() -> Failure {
-    (
-        protocol::NOT_ALLOWED,
-        "the on-screen keyboard is only for people; enter keys with press or type".into(),
-    )
+/// 셸의 화면 키보드 또는 태블릿 영구 오버레이는 사람만 누른다 (atspi::PROTECTED_OVERLAY_WINDOWS)
+fn protected_overlay_failure(name: &str) -> Failure {
+    if name == KEYBOARD_WINDOW {
+        (
+            protocol::NOT_ALLOWED,
+            "the on-screen keyboard is only for people; enter keys with press or type".into(),
+        )
+    } else {
+        (
+            protocol::NOT_ALLOWED,
+            "the tablet touch overlay is only for people".into(),
+        )
+    }
 }
 
 fn blocked_app() -> Failure {
@@ -979,11 +986,11 @@ impl Agent {
         })?;
         apps.retain(|app| app.name != LOCK_WINDOW);
         for app in &mut apps {
-            // 화면 키보드도 뺀다: 에이전트가 키보드의 키를 누르는 길을 열지 않는다
+            // 화면 키보드와 태블릿 오버레이도 뺀다: 에이전트가 누르는 길을 열지 않는다
             app.windows.retain(|window| {
                 !atspi::is_human_only(&window.title)
                     && window.title != LOCK_WINDOW
-                    && window.title != KEYBOARD_WINDOW
+                    && !atspi::is_protected_overlay(&window.title)
             });
         }
         Ok(apps)
@@ -1251,6 +1258,7 @@ impl Agent {
             self.a11y = None;
             agent_error(format!("cannot read {bus}: {err}"))
         })?;
+        prune_protected_overlay_items(&mut items);
         let wanted = in_scope(&items, roots, options.hidden);
         let busy = wanted
             .iter()
@@ -1536,9 +1544,9 @@ impl Agent {
         if window_title == LOCK_WINDOW {
             return Err(screen_locked());
         }
-        // 화면 키보드의 키는 사람만 누른다
-        if window_title == KEYBOARD_WINDOW {
-            return Err(on_screen_keyboard());
+        // 화면 키보드와 태블릿 오버레이는 사람만 누른다
+        if atspi::is_protected_overlay(&window_title) {
+            return Err(protected_overlay_failure(&window_title));
         }
         Ok(Target {
             bus,
@@ -2227,7 +2235,7 @@ impl Agent {
             .filter(|layer| {
                 !atspi::is_human_only(&layer.namespace)
                     && layer.namespace != LOCK_WINDOW
-                    && layer.namespace != KEYBOARD_WINDOW
+                    && !atspi::is_protected_overlay(&layer.namespace)
             })
             .find(|layer| layer.namespace == query)
             .map(Surface::Layer)
@@ -2714,6 +2722,31 @@ fn find_window<'a>(
             owners.join(", ")
         ))),
     }
+}
+
+/// Remove protected human-only shell overlay windows (`bunt-osk`, `bunt-tablet-ux`) and all of
+/// their descendants from an AT-SPI item list so even a `ROOT`-scoped snapshot never leaks them.
+fn prune_protected_overlay_items(items: &mut Vec<Item>) {
+    let mut blocked: HashSet<String> = items
+        .iter()
+        .filter(|item| item.parent == ROOT && atspi::is_protected_overlay(&item.name))
+        .map(|item| item.path.clone())
+        .collect();
+    if blocked.is_empty() {
+        return;
+    }
+    loop {
+        let before = blocked.len();
+        for item in items.iter() {
+            if blocked.contains(&item.parent) {
+                blocked.insert(item.path.clone());
+            }
+        }
+        if blocked.len() == before {
+            break;
+        }
+    }
+    items.retain(|item| !blocked.contains(&item.path));
 }
 
 /// 범위 안에서 값, 내용, 속성을 따로 읽을 객체의 번호
@@ -3411,9 +3444,9 @@ async fn compositor_surface(a11y: &A11y, pid: u32, title: &str) -> Result<Surfac
     if title == LOCK_WINDOW {
         return Err(screen_locked());
     }
-    // 화면 키보드의 키는 사람만 누른다
-    if title == KEYBOARD_WINDOW {
-        return Err(on_screen_keyboard());
+    // 화면 키보드와 태블릿 오버레이는 사람만 누른다
+    if atspi::is_protected_overlay(title) {
+        return Err(protected_overlay_failure(title));
     }
     let windows = a11y
         .windows()
@@ -3445,11 +3478,11 @@ fn choose_surface(
             layers
                 .iter()
                 .rev()
-                // 화면 키보드도 고르지 않는다 (컴포지터도 알리지 않는다)
+                // 화면 키보드와 태블릿 오버레이도 고르지 않는다 (컴포지터도 알리지 않는다)
                 .filter(|layer| {
                     !atspi::is_human_only(&layer.namespace)
                         && layer.namespace != LOCK_WINDOW
-                        && layer.namespace != KEYBOARD_WINDOW
+                        && !atspi::is_protected_overlay(&layer.namespace)
                 })
                 .find(|layer| layer.pid == pid && layer.namespace == title)
                 .map(|layer| Surface::Layer(layer.clone()))
@@ -4325,12 +4358,20 @@ mod tests {
         assert!(!placed.focused);
     }
 
-    /// 셸의 화면 키보드는 사람만 누른다: 레이어 표면이 알려져도 고르지 않는다 (atspi::KEYBOARD_WINDOW)
+    /// 셸의 화면 키보드와 태블릿 오버레이는 사람만 누른다: 레이어 표면이 알려져도 고르지 않는다
     #[test]
     fn the_on_screen_keyboard_is_never_a_surface_to_press() {
-        let layers = [layer(10, "bunt-dock"), layer(10, KEYBOARD_WINDOW)];
+        let layers = [
+            layer(10, "bunt-dock"),
+            layer(10, KEYBOARD_WINDOW),
+            layer(10, atspi::TABLET_UX_WINDOW),
+        ];
         assert_eq!(
             chosen(choose_surface(&[], &layers, 10, KEYBOARD_WINDOW)),
+            None
+        );
+        assert_eq!(
+            chosen(choose_surface(&[], &layers, 10, atspi::TABLET_UX_WINDOW)),
             None
         );
         assert_eq!(
@@ -4339,6 +4380,7 @@ mod tests {
         );
         // 사람만 답하는 창이 아니므로 떠 있어도 에이전트의 다른 동작을 막지 않는다
         assert!(!atspi::is_human_only(KEYBOARD_WINDOW));
+        assert!(!atspi::is_human_only(atspi::TABLET_UX_WINDOW));
     }
 
     #[test]
@@ -4699,6 +4741,56 @@ mod tests {
             ..field
         };
         assert!(!accessible_field(&label, false, "GTK"));
+    }
+
+    #[test]
+    fn prune_protected_overlay_items_strips_osk_and_tablet_ux_subtrees_under_root() {
+        let mut items = vec![
+            Item {
+                path: ROOT.into(),
+                name: "bunt-shell".into(),
+                ..Item::default()
+            },
+            Item {
+                path: "/win/osk".into(),
+                parent: ROOT.into(),
+                name: KEYBOARD_WINDOW.into(),
+                ..Item::default()
+            },
+            Item {
+                path: "/win/osk/key_a".into(),
+                parent: "/win/osk".into(),
+                name: "a".into(),
+                ..Item::default()
+            },
+            Item {
+                path: "/win/tablet".into(),
+                parent: ROOT.into(),
+                name: atspi::TABLET_UX_WINDOW.into(),
+                ..Item::default()
+            },
+            Item {
+                path: "/win/tablet/pill".into(),
+                parent: "/win/tablet".into(),
+                name: "pill".into(),
+                ..Item::default()
+            },
+            Item {
+                path: "/win/panel".into(),
+                parent: ROOT.into(),
+                name: "bunt-menubar".into(),
+                ..Item::default()
+            },
+            Item {
+                path: "/win/panel/clock".into(),
+                parent: "/win/panel".into(),
+                name: "12:00".into(),
+                ..Item::default()
+            },
+        ];
+        prune_protected_overlay_items(&mut items);
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, [ROOT, "/win/panel", "/win/panel/clock"]);
     }
 
     #[test]

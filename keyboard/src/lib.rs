@@ -36,16 +36,17 @@ pub use compositor::{
 };
 pub use embed::embed;
 pub use joystick::{
-    DEFAULT_JOYSTICK_MAX_HZ, JoystickConfig, JoystickDirection, JoystickEvent, JoystickMode,
-    JoystickState, MAX_JOYSTICK_MAX_HZ, MIN_JOYSTICK_MAX_HZ, NavPuck, clamp_joystick_max_hz,
+    CRUISE_DWELL_MS, DEFAULT_JOYSTICK_MAX_HZ, JoystickConfig, JoystickDirection, JoystickEvent,
+    JoystickMode, JoystickState, MAX_JOYSTICK_MAX_HZ, MIN_JOYSTICK_MAX_HZ, NavPuck,
+    clamp_joystick_max_hz,
 };
 pub use layout::{Command, Commands, Script};
 pub use mode::InputMode;
 pub use sink::{EditableKeys, KeySink};
 pub use view::{
-    HandSide, Keyboard, MAX_SCALE, MIN_SCALE, NAV_STRIP_HEIGHT, Room, SCALE_LARGE, SCALE_MEDIUM,
-    SCALE_SMALL, TOOLBAR_HEIGHT, WeakKeyboard, clamp_scale, next_scale_preset, scale_preset_label,
-    scaled_row_height,
+    BAR_HEIGHT, HandSide, Keyboard, MAX_SCALE, MIN_SCALE, NAV_STRIP_HEIGHT, Room, SCALE_LARGE,
+    SCALE_MEDIUM, SCALE_SMALL, TOOLBAR_HEIGHT, WeakKeyboard, clamp_scale, next_scale_preset,
+    scale_preset_label, scaled_row_height,
 };
 
 #[cfg(test)]

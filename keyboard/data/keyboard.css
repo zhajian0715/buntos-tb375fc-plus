@@ -121,32 +121,17 @@
   background: var(--osk-key-function);
 }
 
-/* 悬浮圆角面板（不走合成器模糊，保持清晰圆角与柔和投影） */
+/* 悬浮圆角面板（不走合成器模糊，保持清晰圆角与柔和投影；inset 描边零布局增量） */
 .osk.floating {
   background: var(--osk-floating-bg);
   border-radius: 18px;
-  border: 1px solid var(--glass-highlight);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px var(--glass-highlight);
-}
-
-.osk.floating .osk-key {
-  margin: 2px;
-  font-size: 17px;
-}
-
-.osk.floating .osk-key.function {
-  font-size: 13px;
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--glass-highlight), 0 12px 32px rgba(0, 0, 0, 0.28);
 }
 
 .osk.floating .osk-bar-button {
   margin: 1px;
   font-size: 12px;
-}
-
-.osk.floating .osk-hint {
-  margin-top: 1px;
-  margin-right: 3px;
-  font-size: 9px;
 }
 
 /* 分体模式面板透明，中央走廊直透底层应用 */
@@ -156,10 +141,10 @@
   box-shadow: none;
 }
 
-/* 集成顶部工具栏：大小预设 / 模式切换 / 拖拽把手 / 收起 */
+/* 集成顶部工具栏：大小预设 / 模式切换 / 拖拽把手 / 收起；32px + 2×2px padding = 精确 36px */
 .osk-toolbar {
-  min-height: 36px;
-  padding: 0 3px;
+  min-height: 32px;
+  padding: 2px 3px;
 }
 
 .osk-tool-btn {
@@ -211,15 +196,15 @@
   opacity: 0.45;
 }
 
-/* 悬浮模式右下角连续缩放手柄 (0.75x–1.35x) */
+/* 悬浮模式工具栏右侧连续缩放手柄 (0.75x–1.35x)，不遮挡 Row-4 任意键帽 */
 .osk-resize-grip {
-  min-width: 32px;
-  min-height: 32px;
-  margin: 2px;
-  border-radius: 8px;
+  min-width: 24px;
+  min-height: 28px;
+  margin: 0;
+  border-radius: 7px;
   color: var(--label-secondary);
-  font-size: 14px;
-  opacity: 0.65;
+  font-size: 13px;
+  opacity: 0.75;
 }
 
 .osk-resize-grip:hover,
@@ -254,6 +239,65 @@
 
 .osk-palm-key:active {
   background: var(--osk-key);
+}
+
+.osk-palm-key.on {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* 悬浮单手舱紧凑工具栏与护掌按钮：匹配 .osk.floating，保证 2.0x/2.75x 最小宽与 24-31px 行高不溢出 */
+.osk.floating .osk-toolbar {
+  min-height: 32px;
+  padding: 2px 2px;
+}
+
+.osk.floating .osk-tool-btn,
+.osk.floating .osk-nav-mode-btn,
+.osk.floating .osk-resize-grip {
+  min-width: 18px;
+  min-height: 24px;
+  padding: 0 1px;
+}
+
+.osk.floating .osk-drag-pill {
+  min-width: 10px;
+}
+
+.osk.floating .osk-quick-paste {
+  min-height: 24px;
+  padding: 0 4px;
+}
+
+.osk.floating .osk-palm-key {
+  min-height: 20px;
+  padding: 0 2px;
+}
+
+/* 悬浮单手舱键帽紧凑排版：保证 24–31px 校准行高与 2.75x 58mm (227px) 窄宽不被撑破 */
+.osk.floating .osk-key {
+  margin: 2px 1px;
+  font-size: 16px;
+}
+
+.osk.floating .osk-key.function {
+  font-size: 12px;
+}
+
+.osk.floating .osk-hint {
+  margin: 1px 4px 0 0;
+  font-size: 9px;
+  opacity: 0.72;
+}
+
+/* 悬浮单手舱按需候选条：仅在有候选时贴齐面板上沿浮现，主键盘 0 px 位移；用 inset 描边确保外框严格精确 48px */
+.osk-floating-candidates {
+  min-height: 48px;
+  padding: 0 6px;
+  border-radius: 14px;
+  background: var(--osk-bg);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--glass-highlight), 0 6px 20px rgba(0, 0, 0, 0.22);
 }
 
 .osk-nav-strip {
@@ -303,6 +347,17 @@
 
 .osk-nav-puck.scroll-mode {
   background: color-mix(in srgb, var(--accent) 22%, var(--osk-key-function));
+}
+
+/* Row-4 集成摇杆：边框与玻璃槽完全由 Cairo 自绘，不附加 44px+border 外扩以免撑破 42px 行高 */
+.osk-nav-puck.integrated,
+.osk-nav-puck.integrated.active,
+.osk-nav-puck.integrated.scroll-mode {
+  min-width: 0;
+  min-height: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
 }
 
 .osk-nav-hint {
