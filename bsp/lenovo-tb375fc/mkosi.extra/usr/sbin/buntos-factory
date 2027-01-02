@@ -17,6 +17,8 @@
 # 이미지 하나의 조건(recovery-action의 factory_image와 같다. 여기서는 두 프로필의 부트 이미지와 modules.dep까지 본다):
 # 읽기 전용 서브볼륨, /usr/lib/buntos/image.info의 version=이 이름과 같고 kernel=<커널 판>이 있다, 그 판의
 # /usr/lib/modules/<판>/modules.dep와 /usr/lib/buntos/boot/<판>/boot-dev.img·boot-release.img가 있다.
+#   buntos-factory receive --trial <sha256> <bytes>  Stage a verified image under trials/ without replacing a factory image.
+#   buntos-factory try --trial <version>             Boot that exact staged image once and return to the current default.
 # 맨 위(subvolid=5)는 /run/buntos 아래에 붙였다가 뗀다. receive·firmware·try는 한 번에 하나만 돈다($RUN/factory.lock).
 # 시험(initramfs/factory-test.sh)은 BUNTOS_FACTORY_* 값으로 루트·자리·명령줄·커널 판을 바꾼다.
 set -u
@@ -25,6 +27,7 @@ BOOTCONF_LIB=${BUNTOS_FACTORY_BOOTCONF:-/usr/lib/buntos/bootconf.sh}
 . "$BOOTCONF_LIB"
 ROOT=${BUNTOS_FACTORY_ROOT:-/}
 ROOT=${ROOT%/}
+USB_WORKSTATION=${BUNTOS_FACTORY_USB_WORKSTATION:-$ROOT/usr/sbin/buntos-usb-workstation}
 RUN=${BUNTOS_FACTORY_RUN:-/run/buntos}
 CMDLINE=${BUNTOS_FACTORY_CMDLINE:-/proc/cmdline}
 RELEASE=${BUNTOS_FACTORY_RELEASE:-$(uname -r)}
@@ -33,7 +36,7 @@ INFO=usr/lib/buntos/image.info
 MARGIN_PERCENT=20
 
 usage() {
-	echo "사용법: buntos-factory status | receive <sha256> <바이트> | firmware | try" >&2
+	echo "사용법: buntos-factory status | receive [--trial] <sha256> <bytes> | firmware | try [--trial <version> [--usb-key <public-key>]]" >&2
 	exit 2
 }
 
@@ -226,6 +229,15 @@ do_status() {
 	[ "$n" -gt 0 ] || echo "images/: none (buntos-factory receive)"
 	[ ! -e "$top/images/.incoming" ] || echo "images/.incoming: left by a receive that stopped; the next receive deletes it"
 	if firmware_check; then echo "firmware/: $fw_count files, matching SHA256SUMS"; else echo "firmware/: $why"; fi
+	for i in "$top"/trials/*; do
+		[ -e "$i" ] || continue
+		name=${i##*/}
+		if image_ok "$i" "$name"; then
+			echo "trials/$name: kernel $kernel"
+		else
+			echo "trials/$name: not usable ($why)"
+		fi
+	done
 	for r in "$top"/roots/*; do
 		[ -e "$r" ] || continue
 		name=roots/${r##*/}
@@ -250,29 +262,29 @@ do_status() {
 
 # 이름을 바꾸다 멈춘 receive가 옆으로 옮겨 둔 옛 판(images/.<판>.old)을, 그 이름이 비어 있으면 되돌린다
 restore_old() {
-	local o x
-	for o in "$top/images"/.*.old; do
+	local store="$1" o x
+	for o in "$store"/.*.old; do
 		[ -e "$o" ] || continue
 		x=${o##*/}
 		x=${x#.}
 		x=${x%.old}
-		[ -e "$top/images/$x" ] || mv "$o" "$top/images/$x" || return 1
+		[ -e "$store/$x" ] || mv "$o" "$store/$x" || return 1
 	done
 }
 
 # 받다 멈춘 것(images/.incoming)과 이름 바꾸기에 쓴 images/.<판>.new·.old를 지운다
 drop_incoming() {
-	local e
-	for e in "$top/images/.incoming"/* "$top/images/.incoming"/.[!.]* "$top/images"/.*.new "$top/images"/.*.old; do
+	local store="$1" e
+	for e in "$store/.incoming"/* "$store/.incoming"/.[!.]* "$store"/.*.new "$store"/.*.old; do
 		[ -e "$e" ] || [ -L "$e" ] || continue
 		remove "$e" || echo "buntos-factory: could not delete ${e#"$top"/}" >&2
 	done
-	rmdir "$top/images/.incoming" 2>/dev/null
-	[ ! -e "$top/images/.incoming" ]
+	rmdir "$store/.incoming" 2>/dev/null
+	[ ! -e "$store/.incoming" ]
 }
 
 do_receive() {
-	local want="$1" size="$2" inc free need rc got bytes name n i old
+	local want="$1" size="$2" bucket="$3" store inc free need rc got bytes name n i old
 	case $want in *[!0-9a-f]*) usage ;; esac
 	[ "${#want}" = 64 ] || usage
 	case $size in '' | 0* | *[!0-9]*) usage ;; esac
@@ -281,21 +293,22 @@ do_receive() {
 	cd / || die "cannot cd /"
 	lock
 	open_top rw
-	mkdir -p "$top/images" || die "cannot make images/"
-	inc=$top/images/.incoming
-	restore_old || die "cannot put back an image a stopped receive moved aside"
-	drop_incoming || die "cannot clear images/.incoming"
+	store=$top/$bucket
+	mkdir -p "$store" || die "cannot make $bucket/"
+	inc=$store/.incoming
+	restore_old "$store" || die "cannot put back an image a stopped receive moved aside"
+	drop_incoming "$store" || die "cannot clear $bucket/.incoming"
 	free=$(df -Pk "$top" | awk 'NR == 2 { print $4 }')
 	need=$((size * (100 + MARGIN_PERCENT) / 100 / 1024 + 1))
 	[ "${free:-0}" -ge "$need" ] || die "only $((${free:-0} / 1024)) MiB free; the stream needs $((need / 1024)) MiB"
-	mkdir "$inc" || die "cannot make images/.incoming"
+	mkdir "$inc" || die "cannot make $bucket/.incoming"
 	make_tmp
 	mkfifo "$tmp/sum" "$tmp/count" || die "cannot make pipes in $tmp"
 	sha256sum <"$tmp/sum" >"$tmp/sum.out" &
 	pids="$pids $!"
 	wc -c <"$tmp/count" >"$tmp/count.out" &
 	pids="$pids $!"
-	echo "receiving into images/.incoming"
+	echo "receiving into $bucket/.incoming"
 	# --chroot: 흐름의 경로가 .incoming 밖을 가리키지 못하게 한다. 해시는 다 받은 뒤에 맞대므로 그 전까지 받은 것은 이 안에만 있다.
 	# head: 말한 크기보다 한 바이트까지만 읽어, 크기가 틀린 흐름이 디스크를 채우지 못하게 한다(크기 검사가 그것을 거절한다)
 	head -c "$((size + 1))" | tee "$tmp/sum" "$tmp/count" | btrfs receive --chroot "$inc"
@@ -305,15 +318,15 @@ do_receive() {
 	got=$(cut -d' ' -f1 <"$tmp/sum.out")
 	bytes=$(tr -d ' ' <"$tmp/count.out")
 	if [ "$rc" != 0 ]; then
-		drop_incoming
+		drop_incoming "$store"
 		die "btrfs receive failed ($rc); nothing kept"
 	fi
 	if [ "$bytes" != "$size" ]; then
-		drop_incoming
+		drop_incoming "$store"
 		die "got $bytes bytes, not $size; nothing kept"
 	fi
 	if [ "$got" != "$want" ]; then
-		drop_incoming
+		drop_incoming "$store"
 		die "sha256 $got does not match; nothing kept"
 	fi
 	n=0 name=''
@@ -323,38 +336,50 @@ do_receive() {
 		name=${i##*/}
 	done
 	if [ "$n" != 1 ]; then
-		drop_incoming
+		drop_incoming "$store"
 		die "the stream held $n subvolumes, not one; nothing kept"
 	fi
 	if ! image_ok "$inc/$name" "$name"; then
-		drop_incoming
-		die "images/$name: $why; nothing kept"
+		drop_incoming "$store"
+		die "$bucket/$name: $why; nothing kept"
+	fi
+	case "$bucket/$name" in
+	trials/.*)
+		drop_incoming "$store"
+		die "a trial image name must be visible"
+		;;
+	esac
+	if [ "$bucket" = trials ] && { [ -e "$store/$name" ] || [ -L "$store/$name" ]; }; then
+		drop_incoming "$store"
+		die "trials/$name already exists; the staged version is unchanged"
 	fi
 	# 받은 읽기 전용 서브볼륨은 다른 디렉터리로 옮길 수 없다(그 안의 ..를 고쳐야 한다). 같은 디렉터리 안의 이름 바꾸기는 된다.
 	# 그래서 images/에 읽기 전용 스냅숏을 뜨고(블록을 함께 써 바로 끝난다) 이름을 바꾼다
-	if ! btrfs subvolume snapshot -r "$inc/$name" "$top/images/.$name.new" >/dev/null; then
-		drop_incoming
-		die "cannot snapshot images/.incoming/$name into images/; nothing kept"
+	if ! btrfs subvolume snapshot -r "$inc/$name" "$store/.$name.new" >/dev/null; then
+		drop_incoming "$store"
+		die "cannot snapshot $bucket/.incoming/$name into $bucket/; nothing kept"
 	fi
-	if [ -e "$top/images/$name" ] && ! mv "$top/images/$name" "$top/images/.$name.old"; then
-		drop_incoming
-		die "cannot move the old images/$name aside; nothing changed"
+	if [ -e "$store/$name" ] && ! mv "$store/$name" "$store/.$name.old"; then
+		drop_incoming "$store"
+		die "cannot move the old $bucket/$name aside; nothing changed"
 	fi
-	if ! mv "$top/images/.$name.new" "$top/images/$name"; then
-		[ ! -e "$top/images/.$name.old" ] || mv "$top/images/.$name.old" "$top/images/$name"
-		drop_incoming
-		die "cannot name images/$name; nothing changed"
+	if ! mv "$store/.$name.new" "$store/$name"; then
+		[ ! -e "$store/.$name.old" ] || mv "$store/.$name.old" "$store/$name"
+		drop_incoming "$store"
+		die "cannot name $bucket/$name; nothing changed"
 	fi
 	sync
-	drop_incoming || echo "buntos-factory: images/.incoming is left; the next receive deletes it" >&2
-	for i in "$top"/images/*; do
-		[ -e "$i" ] || continue
-		old=${i##*/}
-		[ "$old" = "$name" ] && continue
-		if remove "$i"; then echo "deleted the older images/$old"; else echo "buntos-factory: could not delete images/$old" >&2; fi
-	done
+	drop_incoming "$store" || echo "buntos-factory: $bucket/.incoming is left; the next receive deletes it" >&2
+	if [ "$bucket" = images ]; then
+		for i in "$store"/*; do
+			[ -e "$i" ] || continue
+			old=${i##*/}
+			[ "$old" = "$name" ] && continue
+			if remove "$i"; then echo "deleted the older $bucket/$old"; else echo "buntos-factory: could not delete $bucket/$old" >&2; fi
+		done
+	fi
 	sync
-	echo "images/$name: ready (kernel $kernel, sha256 $got)"
+	echo "$bucket/$name: ready (kernel $kernel, sha256 $got)"
 }
 
 do_firmware() {
@@ -411,21 +436,40 @@ do_firmware() {
 }
 
 do_try() {
-	local sub part out
+	local requested="${1:-}" usb_key="${2:-}" bucket=images sub part out
+	if [ -n "$usb_key" ]; then
+		[ -x "$USB_WORKSTATION" ] || die "install buntos-usb-workstation on the running root first"
+		usb_key=$(realpath -e -- "$usb_key") || die "cannot resolve the supplied USB public key"
+	fi
 	cd / || die "cannot cd /"
 	lock
 	open_top rw
 	bootconf_read "$top/boot.conf" || die "no boot.conf; run 'buntos-bootconf init' first"
 	command -v bootconf_set_trial >/dev/null 2>&1 || die "$BOOTCONF_LIB cannot boot a root once (too old)"
 	bootconf_name_ok "$bc_default" || die "boot.conf has no usable default"
-	pick_image || die "no usable image in images/ (buntos-factory receive)"
+	if [ -n "$requested" ]; then
+		[ "$cur" = "$bc_default" ] && bootconf_is_subvol "$top" "$bc_default" ||
+			die "start the staging from a usable default root"
+		bucket=trials
+		img=$requested
+		image_ok "$top/$bucket/$img" "$img" || die "$bucket/$img: $why"
+		if [ -e "$top/factory.pending" ] || [ -e "$top/factory.kernel" ]; then
+			die "factory recovery is pending"
+		fi
+		if bootconf_is_subvol "$top" @home; then
+			die "this system shares @home between roots; use a disposable installation to trial the clean image"
+		fi
+	else
+		pick_image || die "no usable image in images/ (buntos-factory receive)"
+	fi
 	[ "$kernel" = "$RELEASE" ] ||
-		die "images/$img has kernel $kernel but this boot runs $RELEASE; try keeps the boot image, so install kernel $kernel first"
+		die "$bucket/$img has kernel $kernel but this boot runs $RELEASE; try keeps the boot image, so install kernel $kernel first"
 	# 켜 볼 루트의 boot-ok가 trial을 몰라 default로 올리면 그다음 켜기도 그 루트가 된다
-	grep -q '^bootconf_set_trial()' "$top/images/$img/usr/lib/buntos/bootconf.sh" 2>/dev/null ||
-		die "images/$img's boot-ok would make the try the default; it needs a newer image"
+	grep -q '^bootconf_set_trial()' "$top/$bucket/$img/usr/lib/buntos/bootconf.sh" 2>/dev/null ||
+		die "$bucket/$img's boot-ok would make the try the default; it needs a newer image"
 	firmware_check || die "firmware/: $why"
 	sub=roots/$img-try
+	[ "$bucket" = images ] || sub=roots/trial-$img
 	part=$top/$sub.part
 	[ "$cur" != "$sub" ] || die "/ is $sub now; boot $bc_default first"
 	[ "$bc_default" != "$sub" ] || die "boot.conf's default is $sub; make another root the default first"
@@ -433,10 +477,14 @@ do_try() {
 	mkdir -p "$top/roots" || die "cannot make roots/"
 	remove "$part" || die "cannot delete $sub.part"
 	remove "$top/$sub" || die "cannot delete the older $sub"
-	btrfs subvolume snapshot "$top/images/$img" "$part" >/dev/null || die "cannot snapshot images/$img"
+	btrfs subvolume snapshot "$top/$bucket/$img" "$part" >/dev/null || die "cannot snapshot $bucket/$img"
 	if ! out=$(fill_root "$part"); then
 		remove "$part"
 		die "$out"
+	fi
+	if [ -n "$usb_key" ] && ! "$USB_WORKSTATION" --root "$part" "$usb_key"; then
+		remove "$part"
+		die "could not provision USB workstation SSH in the trial"
 	fi
 	sync
 	mv "$part" "$top/$sub" || {
@@ -452,8 +500,28 @@ do_try() {
 
 case ${1:-} in
 status) [ $# = 1 ] || usage; do_status ;;
-receive) [ $# = 3 ] || usage; do_receive "$2" "$3" ;;
+receive)
+	if [ "${2:-}" = --trial ]; then
+		[ $# = 4 ] || usage
+		do_receive "$3" "$4" trials
+	else
+		[ $# = 3 ] || usage
+		do_receive "$2" "$3" images
+	fi
+	;;
 firmware) [ $# = 1 ] || usage; do_firmware ;;
-try) [ $# = 1 ] || usage; do_try ;;
+try)
+	if [ $# = 1 ]; then
+		do_try
+	else
+		[ "${2:-}" = --trial ] && factory_name_ok "${3:-}" || usage
+		case $3 in .*) usage ;; esac
+		case $# in
+		3) do_try "$3" ;;
+		5) [ "$4" = --usb-key ] && [ -n "$5" ] || usage; do_try "$3" "$5" ;;
+		*) usage ;;
+		esac
+	fi
+	;;
 *) usage ;;
 esac

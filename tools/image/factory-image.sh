@@ -13,7 +13,7 @@
 #   4단계 (다)의 메타 꾸러미가 생기면 mkosi가 바로 깔게 되고 이 단계는 빠진다
 # - /usr/lib/buntos/image.info(version=<판>, commit=, kernel=<커널 판>, built=)를 적고 읽기 전용으로 바꿔 btrfs send로 낸다
 # - 흐름은 zstd로 줄여 두고, SHA256SUMS와 크기는 압축을 푼 흐름의 것이다. 줄인 파일을 다시 풀어 세므로 그 파일이 온전한지도
-#   함께 본다. receive.txt에 기기에 넣는 명령을 적는다
+#   함께 본다. receive.txt에 공장 이미지 등록, trial.txt에 일회 시험 명령을 적는다
 # <판>은 날짜(UTC)와 커밋 일곱 자리다(예: 20261213-4f7f90f). 같은 <판>의 출력이 이미 있으면 멈춘다.
 # 이미지의 bootconf.sh가 한 번 켜 보기(trial)를 모르면 멈춘다: 기기의 buntos-factory try가 그 이미지를 받지 않는다.
 # 사용법: sudo tools/image/factory-image.sh --kernel <커널 .deb> [--root <루트 파티션>] [--commit <커밋>] [--out <디렉터리>]
@@ -157,6 +157,14 @@ cp "$snap/usr/lib/buntos/image.info" "$dest/image.info"
 cat >"$dest/receive.txt" <<EOF
 # 공장 초기화 이미지 $version (커널 $krel, 커밋 $commit). 맥에서 USB SSH로 기기에 넣는다:
 zstd -dc $name.zst | ssh root@172.16.42.1 buntos-factory receive $sha $size
+EOF
+cat >"$dest/trial.txt" <<EOF
+# One startup of $version with the current boot image. Requires kernel $krel and the --trial capable buntos-factory.
+# From the directory containing this artifact, using the developer USB connection:
+zstd -dc $name.zst | ssh root@172.16.42.1 buntos-factory receive --trial $sha $size
+ssh root@172.16.42.1 buntos-factory try --trial $version
+# For release USB SSH, append --usb-key /path/to/workstation.pub to the try command. The public key must be on the tablet.
+# Reboot to enter the trial. After the following reboot, check that the original root is running.
 EOF
 # sudo로 돌렸으면 출력을 부른 사용자에게 돌린다(맥에서 옮기고 지울 수 있게)
 if [[ -n ${SUDO_UID:-} ]]; then

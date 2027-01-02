@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 [[ $(id -u) == 0 ]] || { echo "루트 권한이 필요하다(루프 장치와 mount)" >&2; exit 1; }
-for t in "$sh_under_test" mkfs.btrfs btrfs losetup findmnt flock sha256sum; do
+for t in "$sh_under_test" mkfs.btrfs btrfs losetup findmnt flock sha256sum ssh-keygen; do
 	command -v "$t" >/dev/null || { echo "$t이 없다" >&2; exit 1; }
 done
 real_cp=$(command -v cp)
@@ -120,7 +120,8 @@ release=7.2.12-tb375fc-389
 fb() {
 	env PATH="$w/bin:$PATH" BUNTOS_FACTORY_ROOT="$r" BUNTOS_FACTORY_RUN="$w/run" \
 		BUNTOS_FACTORY_BOOTCONF="${lib_under_test:-$bootconf}" BUNTOS_FACTORY_CMDLINE="$w/cmdline" \
-		BUNTOS_FACTORY_RELEASE="$release" "$sh_under_test" "$tool" "$@"
+		BUNTOS_FACTORY_RELEASE="$release" BUNTOS_FACTORY_USB_WORKSTATION="${tool%/*}/buntos-usb-workstation" \
+		"$sh_under_test" "$tool" "$@"
 }
 run() { out=$(fb "$@" 2>&1) && rc=0 || rc=$?; }
 # 흐름 파일을 받는다. $1 흐름, $2 해시(기본 진짜), $3 크기(기본 진짜)
@@ -391,7 +392,57 @@ run try
 check "try: 이미지의 boot-ok가 trial을 모르면 거절한다(그 루트가 default가 된다)" '[ $rc = 1 ] && says "needs a newer image" && conf_same'
 recv "$w/$B.stream"
 check "try 시험 뒤 이미지를 되돌린다" '[ $rc = 0 ] && [ "$(images)" = "$B " ]'
-for a in "" bogus "status x" "firmware x" "try x"; do
+echo "== staged trial"
+h=$(sha256sum <"$w/$A.stream" | cut -d' ' -f1)
+s=$(stat -c %s "$w/$A.stream")
+out=$(fb receive --trial "$h" "$s" <"$w/$A.stream" 2>&1) && rc=0 || rc=$?
+check "receive --trial: preserve the factory image and stage a different candidate" \
+	'[ "$rc" = 0 ] && [ "$(images)" = "$B " ] && [ "$(ro_of "$top/trials/$A")" = ro=true ] && conf_same'
+h=$(sha256sum <"$w/$B.stream" | cut -d' ' -f1)
+s=$(stat -c %s "$w/$B.stream")
+out=$(fb receive --trial "$h" "$s" <"$w/$B.stream" 2>&1) && rc=0 || rc=$?
+check "receive --trial: stage a second candidate in its own namespace" \
+	'[ "$rc" = 0 ] && [ "$(images)" = "$B " ] && [ "$(ro_of "$top/trials/$A")" = ro=true ] && [ "$(ro_of "$top/trials/$B")" = ro=true ]'
+out=$(fb receive --trial "$h" "$s" <"$w/$B.stream" 2>&1) && rc=0 || rc=$?
+check "receive --trial: a duplicate cannot replace an existing version" \
+	'[ "$rc" = 1 ] && says "already exists" && [ ! -e "$top/trials/.incoming" ] && conf_same'
+run status
+check "status: factory and staged images have distinct entries" \
+	'says "images/$B: kernel $K2" && says "trials/$B: kernel $K2"'
+run try --trial "$A"
+check "try --trial: honor the selected version and reject a kernel mismatch" \
+	'[ "$rc" = 1 ] && says "trials/$A has kernel $K1" && conf_same'
+run try --trial ../"$B"
+check "try --trial: refuse a path outside the staged namespace" '[ "$rc" = 2 ] && conf_same'
+btrfs -q subvolume create "$top/@home"
+echo user-settings >"$top/@home/keep"
+run try --trial "$B"
+check "try --trial: leave the real home untouched when shared home is configured" \
+	'[ "$rc" = 1 ] && says "shares @home" && grep -qx user-settings "$top/@home/keep" && conf_same'
+btrfs -q subvolume delete "$top/@home"
+run try --trial "$B"
+S=roots/trial-$B
+pending=$(sed -n 's/^pending=//p' "$w/conf.before")
+check "try --trial: schedule the exact candidate once under a separate root" \
+	'[ "$rc" = 0 ] && grep -qx "$B" "$top/$S/marker" && [ "$(conf)" = "default=buntos-full try=$S tries=1 trial=1 pending=$pending " ]'
+first=$(boot_once good)
+second=$(boot_once good)
+check "try --trial: success returns to the original root and keeps the factory image" \
+	'[ "$first" = "try $S" ] && [ "$second" = "default buntos-full" ] && [ "$(images)" = "$B " ]'
+echo "== staged trial workstation USB"
+cp "$top/boot.conf" "$w/conf.before"
+ssh-keygen -q -N '' -t ed25519 -C disposable-fixture -f "$w/key"
+run try --trial "$B" --usb-key "$w/key"
+check "try --trial: reject a private key without changing the boot default" \
+	'[ "$rc" = 1 ] && says "could not provision USB" && conf_same && [ ! -e "$top/$S.part" ]'
+run try --trial "$B" --usb-key "$w/key.pub"
+check "try --trial: the explicit public key enables release USB SSH and gadget only" \
+	'[ "$rc" = 0 ] && cmp -s <(cut -d" " -f1-2 "$w/key.pub") "$top/$S/etc/buntos/usb-ssh.authorized_keys" && [ "$(stat -c %a "$top/$S/etc/buntos/usb-ssh.authorized_keys")" = 600 ] && [ ! -e "$top/$S/root/.ssh/authorized_keys" ] && [ -f "$top/$S/etc/systemd/system/buntos-usb-sshd.service.d/90-buntos-usb-workstation.conf" ] && [ -f "$top/$S/etc/systemd/system/buntos-usb-gadget.service.d/90-buntos-usb-workstation.conf" ] && [ ! -d "$top/$S/etc/systemd/system/buntos-usb-shell.service.d" ]'
+first=$(boot_once bad)
+second=$(boot_once good)
+check "try --trial: a failed workstation boot returns to the original root" \
+	'[ "$first" = "try $S" ] && [ "$second" = "default buntos-full" ] && [ ! -e "$r/etc/buntos/usb-ssh.authorized_keys" ]'
+for a in "" bogus "status x" "firmware x" "try x" "try --trial" "receive --trial"; do
 	# shellcheck disable=SC2086 # 인자를 낱말로 나눈다
 	out=$(fb $a 2>&1) && rc=0 || rc=$?
 	[[ $rc == 2 ]] || bad "'$a': rc $rc"

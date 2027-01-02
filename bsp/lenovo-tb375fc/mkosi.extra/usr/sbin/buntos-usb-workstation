@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+umask 077
+
+die() {
+	echo "buntos-usb-workstation: $*" >&2
+	exit 1
+}
+
+root=/
+if [ "${1:-}" = --root ]; then
+	[ "$#" = 3 ] && [ -n "$2" ] || die "usage: buntos-usb-workstation [--root <staged-root>] <Ed25519 public key>"
+	root=$(realpath -e -- "$2") || die "cannot resolve the staged root"
+	shift 2
+fi
+[ "$#" = 1 ] || die "usage: buntos-usb-workstation [--root <staged-root>] <Ed25519 public key>"
+[ "$(id -u)" = 0 ] || die "run this as root"
+[ -f "$1" ] && [ "$(stat -c %s -- "$1")" -le 4096 ] || die "provide one Ed25519 public key file"
+[ -d "$root/etc" ] || die "missing etc in the staged root"
+
+prefix=${root%/}
+key_dir=$prefix/etc/buntos
+system_dir=$prefix/etc/systemd/system
+# Resolve existing path components before writing into a staged root.
+for dir in "$key_dir" "$system_dir/buntos-usb-gadget.service.d" "$system_dir/buntos-usb-sshd.service.d"; do
+	case $(realpath -m -- "$dir") in "$prefix"/*) ;; *) die "configuration path escapes the staged root" ;; esac
+done
+mkdir -p -m 0755 "$key_dir"
+staged=$(mktemp "$key_dir/.usb-ssh.XXXXXX")
+trap 'rm -f "$staged"' EXIT
+trap 'exit 1' HUP INT TERM
+
+awk 'NR == 1 && $1 == "ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ { print $1, $2; valid = 1 }
+	END { exit !(valid && NR == 1) }' "$1" >"$staged" &&
+	ssh-keygen -lf "$staged" >/dev/null 2>&1 ||
+	die "provide one valid Ed25519 public key"
+
+key=$key_dir/usb-ssh.authorized_keys
+if ! ln "$staged" "$key" 2>/dev/null; then
+	[ ! -L "$key" ] && cmp -s "$staged" "$key" || die "the workstation public key already exists or cannot be installed"
+fi
+for service in buntos-usb-gadget buntos-usb-sshd; do
+	dir=$system_dir/$service.service.d
+	mkdir -p -m 0755 "$dir"
+	dropin=$(mktemp "$dir/.usb-workstation.XXXXXX")
+	printf '[Unit]\nConditionKernelCommandLine=\nConditionPathExists=/etc/buntos/usb-ssh.authorized_keys\n' >"$dropin"
+	chmod 0644 "$dropin"
+	mv -fT "$dropin" "$dir/90-buntos-usb-workstation.conf"
+done
+echo "USB workstation public key and service configuration installed"

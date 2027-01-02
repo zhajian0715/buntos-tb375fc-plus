@@ -165,6 +165,14 @@ check "받은 판에 원래 루트의 파일이 있다" 'grep -qx "fake root" "$
 out=$(fb status 2>&1) || true
 check "status가 그 판을 쓸 수 있다고 본다" 'says "images/$version: kernel $rel"'
 
+trial_sha=$(sed -n 's/.*buntos-factory receive --trial \([0-9a-f]*\) .*/\1/p' "$dest/trial.txt")
+trial_size=$(sed -n 's/.*buntos-factory receive --trial [0-9a-f]* \([0-9]*\)$/\1/p' "$dest/trial.txt")
+check "trial.txt uses the same verified flow and exact version" \
+	'[[ "$trial_sha" == "$sha" && "$trial_size" == "$size" ]] && grep -q "buntos-factory try --trial $version$" "$dest/trial.txt"'
+out=$(zstd -dc "$dest/root-$version.btrfs.zst" | fb receive --trial "$trial_sha" "$trial_size" 2>&1) && rc=0 || rc=$?
+check "the generated artifact can stage without replacing the factory image" \
+	'[[ $rc == 0 ]] && says "trials/$version: ready" && [[ $(btrfs property get -ts "$top/trials/$version" ro) == ro=true ]] && [[ -d $i ]]'
+
 echo "== 거절"
 fi_run
 check "같은 판이 이미 있으면 멈춘다" '[[ $rc == 1 ]] && says "이미 있다" && clean_work'

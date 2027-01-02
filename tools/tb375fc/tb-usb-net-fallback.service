@@ -1,9 +1,16 @@
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 [Unit]
 Description=TB375FC Automatic USB-NCM Internet Fallback via host Mac (when Wi-Fi is disconnected)
-After=network.target
+After=network.target buntos-usb-gadget.service
+Requires=buntos-usb-gadget.service
+ConditionPathExists=/sys/class/net/usb0
+ConditionFileIsExecutable=/usr/bin/verge-mihomo
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/buntos/usb-net-fallback.conf
 ExecStart=/usr/local/sbin/tb-usb-net-fallback
 Restart=always
 RestartSec=3

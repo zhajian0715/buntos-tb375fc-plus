@@ -69,6 +69,7 @@ new_case() {
 	FAKE=$w/case$((pass + fail))-$RANDOM
 	mkdir -p "$FAKE/sys/module"
 	: >"$FAKE/calls"
+	echo '0.00 0.00' >"$FAKE/uptime"
 }
 run() {
 	rc=0
@@ -78,6 +79,7 @@ run() {
 		BUNTOS_WIFI_KICK_MODPROBE=$w/bin/modprobe \
 		BUNTOS_WIFI_KICK_SYSTEMCTL=$w/bin/systemctl \
 		BUNTOS_WIFI_KICK_SLEEP=$w/bin/sleep \
+		BUNTOS_WIFI_KICK_UPTIME=$FAKE/uptime \
 		"$tool" >"$FAKE/out" 2>"$FAKE/err" || rc=$?
 	calls=$(cat "$FAKE/calls")
 	err=$(cat "$FAKE/err")
@@ -193,6 +195,24 @@ echo '3: inet-wlan0: <BROADCAST> mtu 1500' >"$FAKE/ip"
 echo active >"$FAKE/bt-state"
 run
 check "줄 머리가 아닌 inet: 주소로 보지 않음" 'grep -qx "modprobe mt7921soc" "$FAKE/calls"'
+
+new_case
+echo '12.39 0.00' >"$FAKE/uptime"
+echo "$ADDR" >"$FAKE/ip"
+run
+check "Wait only until boot reaches 75 seconds" '[ "$rc" = 0 ] && [ "$calls" = "${LOOK/sleep 75/sleep 63}" ]'
+
+new_case
+echo '96.20 0.00' >"$FAKE/uptime"
+echo "$ADDR" >"$FAKE/ip"
+run
+check "A late start checks immediately" '[ "$rc" = 0 ] && [ "$calls" = "busybox ip -4 addr show wlan0" ]'
+
+new_case
+echo 'unexpected' >"$FAKE/uptime"
+echo "$ADDR" >"$FAKE/ip"
+run
+check "Unknown boot age falls back to the full wait" '[ "$rc" = 0 ] && [ "$calls" = "$LOOK" ]'
 
 echo "wifi-boot-kick: 통과 $pass, 실패 $fail"
 [ "$fail" = 0 ]

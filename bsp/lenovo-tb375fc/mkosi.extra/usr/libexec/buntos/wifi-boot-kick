@@ -10,7 +10,7 @@
 # 올렸다. 이 칩은 주소를 시스템에서 받아야 해서, 그러면 어댑터가 주소 없이 설정 전(unconfigured)으로 남아 재부팅
 # 전까지 Bluetooth를 쓸 수 없다. 주소는 bluetooth-up만 넣으므로 buntos-bluetooth.service를 다시 시작한다.
 #
-# 시험용으로 BUNTOS_WIFI_KICK_SYS·BUSYBOX·MODPROBE·SYSTEMCTL·SLEEP로 경로와 명령을 바꿀 수 있다(bsp/lenovo-tb375fc/wifi/test.sh).
+# The test can override SYS, BUSYBOX, MODPROBE, SYSTEMCTL, SLEEP and UPTIME.
 set -u
 
 SYS=${BUNTOS_WIFI_KICK_SYS:-/sys}
@@ -18,6 +18,7 @@ BUSYBOX=${BUNTOS_WIFI_KICK_BUSYBOX:-busybox}
 MODPROBE=${BUNTOS_WIFI_KICK_MODPROBE:-modprobe}
 SYSTEMCTL=${BUNTOS_WIFI_KICK_SYSTEMCTL:-systemctl}
 SLEEP=${BUNTOS_WIFI_KICK_SLEEP:-sleep}
+UPTIME=${BUNTOS_WIFI_KICK_UPTIME:-/proc/uptime}
 
 WAIT=75
 BT_UNIT=buntos-bluetooth.service
@@ -28,7 +29,17 @@ has_address() {
 	"$BUSYBOX" ip -4 addr show wlan0 2>/dev/null | grep -q '^ *inet '
 }
 
-"$SLEEP" "$WAIT"
+# A delayed service start should not postpone recovery by another full wait.
+remaining=$WAIT
+if [[ -r "$UPTIME" ]] && read -r uptime _ <"$UPTIME"; then
+	seconds=${uptime%%.*}
+	if [[ "$seconds" =~ ^[0-9]{1,10}$ ]]; then
+		remaining=$((WAIT - 10#$seconds))
+	fi
+fi
+if (( remaining > 0 )); then
+	"$SLEEP" "$remaining" || exit 1
+fi
 has_address && exit 0
 
 echo "wifi-boot-kick: no IPv4 address on wlan0 $WAIT s after boot, reloading mt7921soc and btmtkbeif" >&2

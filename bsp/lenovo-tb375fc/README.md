@@ -154,7 +154,7 @@ limactl shell --workdir "$PWD" buntos-dev -- bash -lc 'x=$(mktemp -d) && dpkg-de
 | `rootfstype=btrfs`, `rw` | 없으면 mount가 형식을 찾고 읽기 전용으로 붙인다. LK가 `ro`를 덧붙여도 `rw`가 이긴다 |
 | `systemd.firstboot=no` | 공통 레시피가 UKI에 넣는 값과 같다. 없으면 처음 켤 때 `systemd-firstboot`가 화면에서 입력을 기다린다 |
 | `buntos.usbdebug=1` | 진짜 루트의 개발용 USB 길을 켠다. 출시 부트 이미지에는 넣지 않는다 |
-| `buntos.usbshell=1` | initramfs에 머물 때 USB 직렬(ttyGS0)에 암호 없는 셸을 연다. 없으면 복구 메뉴의 "터미널"을 화면에서 골라야 열린다. 출시 부트 이미지에는 넣지 않는다 |
+| `buntos.usbshell=1` | initramfs와 진짜 루트의 USB 직렬(ttyGS0) 셸을 연다. 진짜 루트에서는 buntos.usbdebug=1도 필요하다. 출시 부트 이미지에는 넣지 않는다 |
 | `systemd.set_credential_binary=ssh.authorized_keys.root:…` | root의 SSH 공개 키. 한 번 들어가면 루트에 남는다. ed25519를 쓴다. RSA 4096은 명령줄 한도(boot v4 1536바이트)에 빠듯하다 |
 
 LK가 자기 `root=`를 덧붙여도(순정 트리의 `/chosen`은 `root=/dev/ram`이다) 우리 값으로 넘어간다. `PARTLABEL=`, `PARTUUID=`, `UUID=`가 `/dev/` 경로보다 먼저이고, `/dev/ram*`, `/dev/dm-*`, `/dev/root`, `/dev/nfs`는 버린다. `init=/init`도 버린다.
@@ -167,7 +167,7 @@ LK가 자기 `root=`를 덧붙여도(순정 트리의 `/chosen`은 `root=/dev/ra
 ssh root@172.16.42.1
 ```
 
-공개 키가 아직 없거나 네트워크가 안 되면 직렬 포트의 암호 없는 root 셸을 쓴다. 호스트의 장치 이름은 macOS `/dev/cu.usbmodem*`, Linux `/dev/ttyACM0`이다.
+USB SSH requires a valid root public key and listens only on 172.16.42.1. For development with `buntos.usbshell=1`, the serial shell is also available. 호스트의 장치 이름은 macOS `/dev/cu.usbmodem*`, Linux `/dev/ttyACM0`이다.
 
 ```bash
 screen /dev/ttyACM0 115200
@@ -326,6 +326,11 @@ sudo bsp/lenovo-tb375fc/initramfs/recovery-action-test.sh
 ```bash
 bsp/lenovo-tb375fc/initramfs/bootimg-test.sh
 ```
+
+## Clean image and one-time trial
+
+Use [the TB375FC image delivery guide](../../docs/tb375fc/image-delivery.md) to configure optional
+workplace and network tools, build a clean root, or stage a one-time trial alongside an existing installation.
 
 ## 기기에서 띄우기 전에
 

@@ -7,15 +7,19 @@
 # 2026-12-06 DP 시험 때 기기에 손으로 넣은 dp-test-wifi-kick.service를 2026-12-10에 이미지로 옮겼다. 하는 일과 때는 같다.
 # Wi-Fi를 쓰지 않는 부팅(저장된 망이 없거나 꺼 둠)에서도 한 번 다시 올린다.
 #
-# Keep the recovery enabled for Wi-Fi-only remote access. Run the delayed check after
-# multi-user.target so the 75-second wait does not block the desktop. On a normal boot
+# Keep the recovery enabled for Wi-Fi-only remote access. Suppress the target's
+# implicit ordering while retaining normal early-boot and shutdown dependencies. On a normal boot
 # buntos-slot-keep.service still waits for this check before restoring boot retries.
 #
 # 바뀐 곳(2026-12-10): ExecStart의 셸 한 줄을 wifi-boot-kick으로 옮겼다. 손으로 넣었던 것은 btmtkbeif만 다시 올려
 # Bluetooth 어댑터가 주소 없이 남았다. 이제 buntos-bluetooth.service를 다시 시작해 주소까지 넣는다
 [Unit]
 Description=Reload the Wi-Fi driver if Wi-Fi has no address 75 s after boot
-After=network.target multi-user.target
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target basic.target network.target
+Before=shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot

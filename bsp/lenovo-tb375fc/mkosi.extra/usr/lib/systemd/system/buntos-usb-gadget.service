@@ -9,6 +9,7 @@
 [Unit]
 Description=USB gadget for development (ACM + NCM)
 ConditionKernelCommandLine=buntos.usbdebug=1
+ConditionKernelCommandLine=!buntos.profile=release
 DefaultDependencies=no
 IgnoreOnIsolate=yes
 Wants=sys-kernel-config.mount

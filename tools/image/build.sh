@@ -9,6 +9,7 @@
 # 산출물은 저장소 밖 $BUNTOS_BUILD_DIR/<보드>에 둔다 (기본 ~/buntos-build).
 # BUNTOS_IMAGE_DIR을 주면 이미지만 그 디렉터리에 만든다 (다른 사람이 띄운 VM이 기본 이미지를
 # 쓰는 동안 따로 빌드해 시험할 때). tools/image/vmctl.sh와 tests/e2e도 같은 변수를 읽는다.
+# BUNTOS_IMAGE_WORKSPACE can place mkosi's temporary root filesystem on a separate build volume.
 # 자체 컴포넌트의 cargo 대상 디렉터리는 CARGO_TARGET_DIR이고, 없으면 $BUNTOS_BUILD_DIR/cargo-target이다.
 # 다른 소스 트리(git worktree)에서 빌드할 때는 따로 준다. cargo는 작업 공간 안의 경로를 상대 경로로
 # 기억하므로, 두 소스 트리가 한 디렉터리를 쓰면 서로의 산출물을 다시 빌드하거나 소스가 더 오래된 쪽이
@@ -43,6 +44,9 @@ fi
 # 도구 트리 (머리말 참고). 빌드와 vm(e2e) 모두 같은 트리의 도구를 쓴다
 if [[ -n "${BUNTOS_TOOLS_TREE:-}" ]]; then
 	extra+=(--tools-tree="$BUNTOS_TOOLS_TREE")
+fi
+if [[ -n "${BUNTOS_IMAGE_WORKSPACE:-}" ]]; then
+	extra+=(--workspace-directory="$BUNTOS_IMAGE_WORKSPACE")
 fi
 
 # 자체 컴포넌트(bunt-comp, bunt-shell, bunt-settings, bunt-packages, buntd-agent와 bunt, bunt-greeter와 bunt-lock, 얼굴

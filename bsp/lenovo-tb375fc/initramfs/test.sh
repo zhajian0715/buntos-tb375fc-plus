@@ -1199,6 +1199,7 @@ if [[ -n $rootraw ]]; then
 			chmod 600 $T/key
 			ip netns exec host timeout 30 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -i $T/key root@172.16.42.1 \
 				'echo "SSH-OK $(id -un) $(cat /proc/1/comm) $(hostname)"' 2>&1 | grep -v '^Warning' | sed 's/^/HOST: /'
+			systemctl is-active --quiet buntos-usb-shell.service || exit 0
 			# 직렬 포트의 셸. cdc-acm은 포트를 닫으면 termios를 되돌리므로 열어 둔 채로 raw로 둔다. 그러지 않으면 호스트 쪽 줄 규율이
 			# 셸의 글을 되돌려 보내 입력이 깨진다 (screen과 minicom은 스스로 raw로 둔다)
 			exec 9<>/dev/ttyACM0
@@ -1239,6 +1240,7 @@ if [[ -n $rootraw ]]; then
 	# debug shell이 /dev/console을 쥐면 그것을 기다리는 systemd-firstboot가 끝나지 않는다
 	debug_args="loglevel=3 systemd.show_status=0 systemd.debug_shell=ttyAMA0 systemd.mask=serial-getty@ttyAMA0.service"
 	test_args="console=hvc0 $debug_args"
+	usb_args="buntos.usbdebug=1 buntos.usbshell=1"
 	real_args="root=PARTLABEL=buntos rootfstype=btrfs rw systemd.firstboot=no buntos.wait=10"
 
 	# 띄우고 기기 안의 run.sh를 돌려 답을 OUT: 줄로 받는다. $3은 run.sh의 STATE_WAIT
@@ -1281,9 +1283,29 @@ if [[ -n $rootraw ]]; then
 		has "서비스를 다시 시작해도 된다" 'OUT: RESTART: active active active UDC=dummy_udc.0 DHCPD=1'
 	}
 
+	if want systemd-nokey; then
+		echo "case systemd-nokey: USB networking without a key or serial-shell request"
+		boot_guest systemd-nokey "$real_args buntos.usbdebug=1 $test_args"
+		has "USB gadget is active" 'OUT: ACTIVE buntos-usb-gadget.service: active enabled'
+		has "serial root shell is inactive" 'OUT: ACTIVE buntos-usb-shell.service: inactive enabled'
+		has "USB SSH is inactive" 'OUT: ACTIVE buntos-usb-sshd.service: inactive enabled'
+		hasnt "no SSH listener without a key" 'OUT: LISTEN: .*:22 '
+		poweroff_guest
+	fi
+
+	if want systemd-release; then
+		echo "case systemd-release: explicit release wins over development USB requests"
+		boot_guest systemd-release "$real_args buntos.profile=release $usb_args $test_args"
+		has "USB gadget is inactive" 'OUT: ACTIVE buntos-usb-gadget.service: inactive enabled'
+		has "serial root shell is inactive" 'OUT: ACTIVE buntos-usb-shell.service: inactive enabled'
+		has "USB SSH is inactive" 'OUT: ACTIVE buntos-usb-sshd.service: inactive enabled'
+		hasnt "no SSH listener in the release profile" 'OUT: LISTEN: .*:22 '
+		poweroff_guest
+	fi
+
 	if want systemd; then
 		echo "경우 systemd: 처음 켜기, 가젯, SSH"
-		boot_guest systemd "$real_args buntos.usbdebug=1 systemd.set_credential_binary=ssh.authorized_keys.root:$cred $test_args"
+		boot_guest systemd "$real_args $usb_args systemd.set_credential_binary=ssh.authorized_keys.root:$cred $test_args"
 		has "PID 1이 systemd다" 'OUT: PID1: systemd systemd '
 		has "부팅이 끝났다" 'OUT: STATE: running'
 		hasnt "실패한 유닛이 없다" 'OUT: FAILED: '
@@ -1330,6 +1352,7 @@ if [[ -n $rootraw ]]; then
 		has "부팅이 끝났다" 'OUT: STATE: running'
 		hasnt "실패한 유닛이 없다" 'OUT: FAILED: '
 		has "명령줄 없이도 넣어 둔 키로 들어간다" 'OUT: HOST: SSH-OK root systemd '
+		has "SSH stays available with the serial shell disabled" 'OUT: ACTIVE buntos-usb-shell.service: inactive enabled'
 		poweroff_guest
 	fi
 
@@ -1347,7 +1370,7 @@ if [[ -n $rootraw ]]; then
 
 	if want systemd-ro; then
 		echo "경우 systemd-ro: 읽기 전용 루트 (호스트 키는 앞 경우에서 만들었다)"
-		boot_guest systemd-ro "root=PARTLABEL=buntos rootfstype=btrfs ro systemd.firstboot=no buntos.wait=10 buntos.usbdebug=1 $test_args" 60
+		boot_guest systemd-ro "root=PARTLABEL=buntos rootfstype=btrfs ro systemd.firstboot=no buntos.wait=10 $usb_args $test_args" 60
 		has "루트가 읽기 전용이다" 'OUT: MNT: / /dev/vda5 btrfs ro'
 		usb_reachable
 		poweroff_guest
@@ -1357,7 +1380,7 @@ if [[ -n $rootraw ]]; then
 		echo "경우 systemd-stuck: sysinit이 멈춰도 USB로 들어간다"
 		# systemd.extra-unit 자격 증명으로 끝나지 않는 유닛을 sysinit 앞에 넣는다 (systemd-debug-generator)
 		stuck=$(printf '[Unit]\nDefaultDependencies=no\nBefore=sysinit.target\n[Service]\nType=oneshot\nExecStart=/usr/bin/sleep infinity\nTimeoutStartSec=infinity\n' | base64 -w0)
-		boot_guest systemd-stuck "$real_args buntos.usbdebug=1 systemd.set_credential_binary=systemd.extra-unit.buntos-stuck.service:$stuck systemd.wants=buntos-stuck.service systemd.set_credential_binary=ssh.authorized_keys.root:$cred $test_args" 10
+		boot_guest systemd-stuck "$real_args $usb_args systemd.set_credential_binary=systemd.extra-unit.buntos-stuck.service:$stuck systemd.wants=buntos-stuck.service systemd.set_credential_binary=ssh.authorized_keys.root:$cred $test_args" 10
 		has "시험 유닛이 멈춰 있다" 'OUT: JOB: .*buntos-stuck.service +start running'
 		has "sysinit이 끝나지 않았다" 'OUT: JOB: .*sysinit.target +start waiting'
 		usb_reachable
@@ -1367,7 +1390,7 @@ if [[ -n $rootraw ]]; then
 	if want systemd-emergency; then
 		# sysinit이 돌지 않아 자격 증명의 키가 들어가지 않는다. 앞의 systemd 경우가 넣어 둔 키를 쓴다
 		echo "경우 systemd-emergency: emergency.target에서도 USB로 들어간다"
-		boot_guest systemd-emergency "$real_args buntos.usbdebug=1 systemd.unit=emergency.target $test_args" 3
+		boot_guest systemd-emergency "$real_args $usb_args systemd.unit=emergency.target $test_args" 3
 		has "emergency.target이다" 'OUT: STATE: maintenance'
 		usb_reachable
 		force_off_guest

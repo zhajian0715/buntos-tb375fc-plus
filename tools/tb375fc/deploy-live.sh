@@ -4,7 +4,7 @@
 #
 # Idempotent, transactional live deployment script for Lenovo Xiaoxin Pad Pro 12.7 2025 (TB375FC) buntOS.
 # Stages stripped release binaries (bunt-comp, bunt-shell, bunt-settings, buntd-agent), auto-brightness daemon,
-# systemd user drop-in, input rules and session configuration with per-generation backup and automatic rollback.
+# boot units, charge guard, input rules and session configuration with per-generation backup and automatic rollback.
 # The stock shell and settings executables remain available through their existing launcher guards.
 
 set -euo pipefail
@@ -20,6 +20,8 @@ RELOAD_SHELL=1
 RELOAD_COMP=0
 DRY_RUN=0
 SEED_USER_DEFAULTS=0
+INSTALL_USB_FALLBACK=0
+ROLLBACK_LATEST=0
 ALLOW_DIRTY=0
 
 usage() {
@@ -34,9 +36,18 @@ Options:
   --no-reload-shell        Stage bunt-shell without triggering 500ms hot-respawn
   --reload-comp            Also terminate bunt-comp to reload the full Wayland session (CLOSES APPS!)
   --seed-user-defaults     Explicitly overwrite user foot.ini/.tmux.conf and apply tablet GSettings defaults
+  --usb-net-fallback       Stage the supervisor script for an existing USB fallback service
+  --rollback-latest        Restore the latest committed generation's system files and reload unit definitions
   --allow-dirty            Allow deploying from a dirty git working tree (not recommended for production)
   --dry-run                Validate inputs, strip staging bundle, and run remote preflight without mutating
   -h, --help               Show this help
+
+The Wi-Fi recovery and slot units take effect on the next boot. This deploy
+leaves the charge guard and USB fallback service running. Package selection
+and removal are handled by the full-image profile.
+
+Committed rollback preserves user preferences and running processes.
+Save open work before rebooting to load the restored system and compositor.
 EOF
 }
 
@@ -60,6 +71,10 @@ while [ "$#" -gt 0 ]; do
       RELOAD_COMP=1; shift ;;
     --seed-user-defaults)
       SEED_USER_DEFAULTS=1; shift ;;
+    --usb-net-fallback)
+      INSTALL_USB_FALLBACK=1; shift ;;
+    --rollback-latest)
+      ROLLBACK_LATEST=1; shift ;;
     --allow-dirty)
       ALLOW_DIRTY=1; shift ;;
     --dry-run)
@@ -78,6 +93,16 @@ if [[ ! "$TARGET_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
   exit 2
 fi
 
+if [ "$ROLLBACK_LATEST" -eq 1 ] && { [ "$DRY_RUN" -eq 1 ] || [ "$RELOAD_COMP" -eq 1 ] ||
+    [ "$SEED_USER_DEFAULTS" -eq 1 ] || [ "$INSTALL_USB_FALLBACK" -eq 1 ]; }; then
+  echo 'deploy-live.sh: --rollback-latest cannot be combined with deployment actions' >&2
+  exit 2
+fi
+
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
+
+if [ "$ROLLBACK_LATEST" -eq 0 ]; then
+
 DEPLOY_GIT_REV="unknown"
 DEPLOY_GIT_BRANCH="unknown"
 if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -95,6 +120,8 @@ fi
 
 IMAGE_OVERLAY="${REPO_ROOT}/image/mkosi.extra"
 TB_OVERLAY="${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra"
+TB_SYSTEMD="${TB_OVERLAY}/usr/lib/systemd/system"
+TB_LIBEXEC="${TB_OVERLAY}/usr/libexec/buntos"
 STYLUS_RULE="/usr/lib/udev/rules.d/70-buntos-tb375fc-internal-input.rules"
 PACKAGEKIT_RULE="/usr/share/polkit-1/rules.d/49-buntos-packagekit.rules"
 
@@ -111,6 +138,12 @@ REQUIRED_FILES=(
   "${IMAGE_OVERLAY}/usr/lib/environment.d/90-buntos-wayland.conf"
   "${IMAGE_OVERLAY}/etc/firefox-esr/buntos-touch.js"
   "${TB_OVERLAY}${STYLUS_RULE}"
+  "${TB_SYSTEMD}/buntos-wifi-boot-kick.service"
+  "${TB_SYSTEMD}/buntos-slot-keep.service"
+  "${TB_LIBEXEC}/wifi-boot-kick"
+  "${TB_LIBEXEC}/charge-guard"
+  "${TB_OVERLAY}/usr/sbin/buntos-factory"
+  "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation"
   "${REPO_ROOT}/tools/tb375fc/tb-app-launch"
   "${REPO_ROOT}/tools/tb375fc/tb-ux-ctl"
   "${REPO_ROOT}/tools/tb375fc/WeChatAppEx-wrapper"
@@ -126,6 +159,9 @@ REQUIRED_FILES=(
   "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/etc/systemd/user/filter-chain.service.d/no-root.conf"
   "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/etc/sysctl.d/90-tb375fc-quiet.conf"
 )
+if [ "$INSTALL_USB_FALLBACK" -eq 1 ]; then
+  REQUIRED_FILES+=("${REPO_ROOT}/tools/tb375fc/tb-usb-net-fallback")
+fi
 
 for f in "${REQUIRED_FILES[@]}"; do
   if [ ! -f "$f" ]; then
@@ -145,6 +181,7 @@ mkdir -p "${STAGE_DIR}/payload/bin" \
          "${STAGE_DIR}/payload/tools" \
          "${STAGE_DIR}/payload/theme" \
          "${STAGE_DIR}/payload/systemd" \
+         "${STAGE_DIR}/payload/sbin" \
          "${STAGE_DIR}/payload/modprobe" \
          "${STAGE_DIR}/payload/sysctl"
 
@@ -254,6 +291,18 @@ cp -f "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/usr/lib/modprobe.d/tb375fc-sc
       "${STAGE_DIR}/payload/modprobe/tb375fc-scp.conf"
 cp -f "${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra/etc/sysctl.d/90-tb375fc-quiet.conf" \
       "${STAGE_DIR}/payload/sysctl/90-tb375fc-quiet.conf"
+cp -f "${TB_SYSTEMD}/buntos-wifi-boot-kick.service" "${TB_SYSTEMD}/buntos-slot-keep.service" \
+      "${STAGE_DIR}/payload/systemd/"
+bash -n "${TB_LIBEXEC}/charge-guard"
+bash -n "${TB_LIBEXEC}/wifi-boot-kick"
+cp -f "${TB_LIBEXEC}/charge-guard" "${TB_LIBEXEC}/wifi-boot-kick" "${STAGE_DIR}/payload/libexec/"
+sh -n "${TB_OVERLAY}/usr/sbin/buntos-factory"
+sh -n "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation"
+cp -f "${TB_OVERLAY}/usr/sbin/buntos-factory" "${TB_OVERLAY}/usr/sbin/buntos-usb-workstation" "${STAGE_DIR}/payload/sbin/"
+if [ "$INSTALL_USB_FALLBACK" -eq 1 ]; then
+  bash -n "${REPO_ROOT}/tools/tb375fc/tb-usb-net-fallback"
+  cp -f "${REPO_ROOT}/tools/tb375fc/tb-usb-net-fallback" "${STAGE_DIR}/payload/tools/tb-usb-net-fallback"
+fi
 
 cat > "${STAGE_DIR}/payload/systemd/buntos-auto-brightness-override.conf" <<'EOF'
 # SPDX-FileCopyrightText: 2026 buntOS contributors
@@ -278,8 +327,6 @@ ExecStart=/usr/local/libexec/tb375fc/greeter-brightness
 [Install]
 WantedBy=multi-user.target
 EOF
-
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 echo "[2/5] Running remote preflight checks on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" "TARGET_USER='${TARGET_USER}' bash -s" <<'PREFLIGHT'
@@ -427,8 +474,12 @@ COPYFILE_DISABLE=1 tar "${TAR_XATTR_OPTS[@]}" -C "${STAGE_DIR}/payload" -czf - .
   ssh "${SSH_OPTS[@]}" "$HOST" "tar -C '${REMOTE_STAGE}' -xzf -"
 
 echo "[4/5] Applying transactional installs, live activations & in-transaction verification on ${HOST}..."
+else
+  echo "Restoring the latest committed system files on ${HOST}..."
+fi
+
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AGENT_SHA='${EXPECTED_AGENT_SHA}' EXPECTED_GREETER_SHA='${EXPECTED_GREETER_SHA}' EXPECTED_LOCK_SHA='${EXPECTED_LOCK_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA}' bash -s" <<'APPLY'
+  "REMOTE_STAGE='${REMOTE_STAGE:-}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' INSTALL_USB_FALLBACK='${INSTALL_USB_FALLBACK}' ROLLBACK_LATEST='${ROLLBACK_LATEST}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA:-}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA:-}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA:-}' EXPECTED_AGENT_SHA='${EXPECTED_AGENT_SHA:-}' EXPECTED_GREETER_SHA='${EXPECTED_GREETER_SHA:-}' EXPECTED_LOCK_SHA='${EXPECTED_LOCK_SHA:-}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA:-}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA:-}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA:-}' bash -s" <<'APPLY'
 set -euo pipefail
 
 # M3: Hold an exclusive lock across backup, install, activation, verification, commit, and pruning.
@@ -439,28 +490,40 @@ if ! flock -n 9; then
   exit 1
 fi
 
-TARGET_UID="$(id -u "$TARGET_USER")"
-TARGET_GID="$(id -g "$TARGET_USER")"
-TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
-
-if [ -z "$TARGET_HOME" ] || [ ! -d "$TARGET_HOME" ]; then
-  echo "Invalid home directory for ${TARGET_USER}: ${TARGET_HOME}" >&2
-  exit 1
-fi
-
 BACKUP_ROOT="/var/backups/tb375fc-deploy"
 install -d -m 0700 "$BACKUP_ROOT"
-GEN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+CURRENT_GENERATION="${BACKUP_ROOT}/current"
+ACTIVE_GENERATION=""
+if [ -f "$CURRENT_GENERATION" ]; then
+  read -r ACTIVE_GENERATION < "$CURRENT_GENERATION"
+  if [[ ! "$ACTIVE_GENERATION" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]]; then
+    echo "ERROR: invalid committed generation ID '${ACTIVE_GENERATION}'" >&2
+    exit 1
+  fi
+fi
+if [ "$ROLLBACK_LATEST" -eq 1 ]; then
+  if [ -z "$ACTIVE_GENERATION" ]; then
+    echo 'ERROR: no committed generation is available for rollback' >&2
+    exit 1
+  fi
+  GEN_ID="$ACTIVE_GENERATION"
+else
+  if [ -n "$ACTIVE_GENERATION" ] && [ -e "${BACKUP_ROOT}/gen-${ACTIVE_GENERATION}/rollback.in-progress" ]; then
+    echo 'ERROR: a system rollback is in progress. Finish it with --rollback-latest before deploying.' >&2
+    exit 1
+  fi
+  GEN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fi
 GEN_DIR="${BACKUP_ROOT}/gen-${GEN_ID}"
-mkdir -p "${GEN_DIR}/files"
 MANIFEST="${GEN_DIR}/manifest.tsv"
-: > "$MANIFEST"
+if [ "$ROLLBACK_LATEST" -eq 0 ]; then
+  mkdir -p "${GEN_DIR}/files"
+  : > "$MANIFEST"
+fi
 
-DEPLOY_COMMITTED=0
 AB_RESTARTED=0
 AGENT_INSTALLED=0
 AGENT_RESTARTED=0
-GREETER_ENABLED_BY_US=0
 ROOT_USER_MGR_TOUCHED=0
 ROOT_WP_STOPPED=0
 ROOT_FC_STOPPED=0
@@ -486,6 +549,7 @@ PREV_CC_LAYOUT=""
 ORIG_GREETD_CFG=""
 ORIG_GREETD_SHA=""
 TMP_GREETD_CFG=""
+CURRENT_GENERATION_TMP=""
 declare -A RECORDED_PATHS=()
 STYLUS_RULE="/usr/lib/udev/rules.d/70-buntos-tb375fc-internal-input.rules"
 PACKAGEKIT_RULE="/usr/share/polkit-1/rules.d/49-buntos-packagekit.rules"
@@ -496,6 +560,68 @@ refresh_stylus_rules() {
   if [ "${#STYLUS_PATHS[@]}" -ne 0 ]; then
     udevadm control --reload && udevadm trigger --action=change --settle "${STYLUS_PATHS[@]}"
   fi
+}
+
+# Record committed system paths so rollback can detect intervening local or package changes.
+generation_state() {
+  python3 - "$1" "$MANIFEST" "$GEN_DIR" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+
+action, manifest, generation = sys.argv[1:]
+state_path = pathlib.Path(generation) / "installed.json"
+retry = (pathlib.Path(generation) / "rollback.in-progress").exists()
+
+def state(path):
+    try:
+        attrs = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    metadata = [stat.S_IMODE(attrs.st_mode), attrs.st_uid, attrs.st_gid]
+    if stat.S_ISLNK(attrs.st_mode):
+        return ["symlink", metadata, os.readlink(path)]
+    if stat.S_ISREG(attrs.st_mode):
+        with open(path, "rb") as file:
+            return ["file", metadata, hashlib.file_digest(file, "sha256").hexdigest()]
+    return ["other", metadata]
+
+def snapshots():
+    for record in pathlib.Path(manifest).read_text().splitlines():
+        kind, path = record.split("\t")
+        if kind in ("EX", "NEW"):
+            if not path.startswith("/") or ".." in pathlib.PurePosixPath(path).parts:
+                raise SystemExit(f"ERROR: invalid system path in rollback manifest: {path!r}")
+            previous = state(f"{generation}/files{path}") if kind == "EX" else None
+            if kind == "EX" and (previous is None or previous[0] == "other"):
+                raise SystemExit(f"ERROR: rollback backup missing or invalid for {path}")
+            yield path, previous
+
+if action == "record":
+    installed = {path: [state(path), previous] for path, previous in snapshots()}
+    with state_path.open("w") as file:
+        json.dump(installed, file)
+        file.flush()
+        os.fsync(file.fileno())
+else:
+    installed = json.loads(state_path.read_text())
+    previous_states = dict(snapshots())
+    if installed.keys() != previous_states.keys():
+        raise SystemExit("ERROR: committed path list no longer matches the rollback manifest")
+    errors = []
+    for path, previous in previous_states.items():
+        expected, saved = installed[path]
+        current = state(path)
+        if previous != saved:
+            errors.append(f"backup changed for {path}")
+        if current != expected and not (retry and current == previous):
+            errors.append(f"installed path changed since deployment: {path}")
+    if errors:
+        raise SystemExit("ERROR: rollback refused\n" + "\n".join(errors))
+PY
 }
 
 restore_greetd() {
@@ -561,18 +687,21 @@ rollback_generation() {
   local rc=$?
   local rollback_failures=0
   local greetd_restore_ok=1
+  trap - EXIT
+  set +e
+  if [ -n "$CURRENT_GENERATION_TMP" ]; then
+    rm -f "$CURRENT_GENERATION_TMP" || rollback_failures=$((rollback_failures + 1))
+  fi
   if ! restore_greetd; then
     greetd_restore_ok=0
     rollback_failures=$((rollback_failures + 1))
   fi
-  if [ "$DEPLOY_COMMITTED" -eq 1 ]; then
-    if [ "$rollback_failures" -ne 0 ]; then
-      exit 1
-    fi
-    return 0
+  if [ "$ROLLBACK_LATEST" -eq 0 ]; then
+    echo "ERROR: deploy failed (rc=${rc}); rolling back generation ${GEN_ID}..." >&2
+  else
+    echo "Restoring committed generation ${GEN_ID}..."
   fi
-  echo "ERROR: deploy failed (rc=${rc}); rolling back generation ${GEN_ID}..." >&2
-  if [ ! -f "$MANIFEST" ]; then
+  if [ ! -f "$MANIFEST" ] || { [ "$ROLLBACK_LATEST" -eq 1 ] && [ ! -s "$MANIFEST" ]; }; then
     echo "ERROR: rollback manifest ${MANIFEST} is missing!" >&2
     rollback_failures=$((rollback_failures + 1))
   else
@@ -581,7 +710,7 @@ rollback_generation() {
     parsed_manifest="$(mktemp "${GEN_DIR}/.parsed-manifest.XXXXXX" 2>/dev/null || true)"
     bad_count_file="$(mktemp "${GEN_DIR}/.bad-manifest.XXXXXX" 2>/dev/null || true)"
     if [ -z "$parsed_manifest" ] || [ -z "$bad_count_file" ] || ! python3 - "$MANIFEST" "$parsed_manifest" "$bad_count_file" <<'PY'
-import sys
+import pathlib, sys
 manifest_path, out_path, bad_path = sys.argv[1:4]
 raw = open(manifest_path, "r", encoding="utf-8", errors="surrogateescape").read()
 valid = []
@@ -590,7 +719,9 @@ for idx, line in enumerate(raw.splitlines(), 1):
     if line == "":
         continue
     parts = line.split("\t")
-    if len(parts) != 2 or parts[0] not in ("EX", "NEW", "UEX", "UNEW") or not parts[1]:
+    if (len(parts) != 2 or parts[0] not in ("EX", "NEW", "UEX", "UNEW")
+            or not pathlib.PurePosixPath(parts[1]).is_absolute()
+            or ".." in pathlib.PurePosixPath(parts[1]).parts):
         sys.stderr.write(f"ERROR: malformed rollback manifest record at line {idx}: {line!r}\n")
         bad += 1
         continue
@@ -627,10 +758,17 @@ PY
               rollback_failures=$((rollback_failures + 1))
               continue
             fi
-            if cp -a "$src" "$tmp" && { [ -L "$tmp" ] || sync "$tmp"; } && mv -f "$tmp" "$dst"; then
-              :
-            else
+            if ! { cp -a "$src" "$tmp" && { [ -L "$tmp" ] || sync "$tmp"; } && mv -fT "$tmp" "$dst"; }; then
               rm -f "$tmp" || true
+              echo "ERROR: could not replace ${dst} with its backup" >&2
+              rollback_failures=$((rollback_failures + 1))
+            elif [ -L "$src" ]; then
+              if [ ! -L "$dst" ] || [ "$(readlink "$src")" != "$(readlink "$dst")" ]; then
+                echo "ERROR: restored symlink does not match the backup for ${dst}" >&2
+                rollback_failures=$((rollback_failures + 1))
+              fi
+            elif ! cmp -s "$src" "$dst" || [ "$(stat -c '%a:%u:%g' "$src")" != "$(stat -c '%a:%u:%g' "$dst")" ]; then
+              echo "ERROR: restored file does not match the backup for ${dst}" >&2
               rollback_failures=$((rollback_failures + 1))
             fi
           else
@@ -643,6 +781,8 @@ PY
               rollback_failures=$((rollback_failures + 1))
             fi
           fi
+        elif [ "$ROLLBACK_LATEST" -eq 1 ]; then
+          continue
         elif [ "$kind" = "UEX" ]; then
           local src="${GEN_DIR}/files${dst}"
           if [ -f "$src" ]; then
@@ -677,6 +817,17 @@ PY
     fi
   fi
 
+  if [ "$ROLLBACK_LATEST" -eq 1 ]; then
+    systemctl daemon-reload || rollback_failures=$((rollback_failures + 1))
+    if [ "$rollback_failures" -eq 0 ] && rm -f "$CURRENT_GENERATION"; then
+      rm -f "${GEN_DIR}/rollback.in-progress" || true
+      echo "Restored system files from ${GEN_DIR}. Reboot to load them."
+      exit 0
+    fi
+    echo "INCOMPLETE ROLLBACK of generation ${GEN_ID} (backup preserved at ${GEN_DIR})." >&2
+    exit 1
+  fi
+
   if [ "$STYLUS_RULE_INSTALLED" -eq 1 ]; then
     refresh_stylus_rules || rollback_failures=$((rollback_failures + 1))
   fi
@@ -685,9 +836,6 @@ PY
     su - "$TARGET_USER" -c 'if [ -d "$1" ] && [ ! -L "$1" ]; then rmdir "$1" >/dev/null 2>&1 || true; fi' _ "$created_dir" || true
   done
 
-  if [ "$GREETER_ENABLED_BY_US" -eq 1 ]; then
-    systemctl disable buntos-greeter-brightness.service >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
-  fi
   systemctl daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
   if [ "$ROOT_USER_MGR_TOUCHED" -eq 1 ]; then
     systemctl --user -M root@ daemon-reload >/dev/null 2>&1 || rollback_failures=$((rollback_failures + 1))
@@ -932,11 +1080,30 @@ PY
     echo "Rollback of generation ${GEN_ID} succeeded cleanly (backup preserved at ${GEN_DIR})." >&2
   else
     echo "INCOMPLETE ROLLBACK of generation ${GEN_ID}: ${rollback_failures} step(s) failed (backup preserved at ${GEN_DIR})." >&2
+    exit 1
   fi
+  if [ "$rc" -eq 0 ]; then rc=1; fi
   exit "$rc"
 }
 
+if [ "$ROLLBACK_LATEST" -eq 1 ]; then
+  generation_state check
+  touch "${GEN_DIR}/rollback.in-progress"
+  rollback_generation
+fi
+
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_GID="$(id -g "$TARGET_USER")"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+if [ -z "$TARGET_HOME" ] || [ ! -d "$TARGET_HOME" ]; then
+  echo "Invalid home directory for ${TARGET_USER}: ${TARGET_HOME}" >&2
+  exit 1
+fi
+
 trap rollback_generation EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 record_backup() {
   local dst="$1"
@@ -944,6 +1111,10 @@ record_backup() {
     return 0
   fi
   RECORDED_PATHS["$dst"]=1
+  if [ -e "$dst" ] && [ ! -L "$dst" ] && [ ! -f "$dst" ]; then
+    echo "ERROR: expected a regular file or symlink at ${dst}" >&2
+    return 1
+  fi
   if [ -e "$dst" ] || [ -L "$dst" ]; then
     local rel_dir
     rel_dir="$(dirname "${GEN_DIR}/files${dst}")"
@@ -975,10 +1146,65 @@ atomic_install() {
   base="$(basename "$dst")"
   install -d -m 0755 "$dir"
   tmp="$(mktemp "${dir}/.${base}.tmp.XXXXXX")"
-  if ! { cp -f "$src" "$tmp" && chown "${owner}:${group}" "$tmp" && chmod "$mode" "$tmp" && sync "$tmp" && mv -f "$tmp" "$dst"; }; then
+  if ! { cp -f "$src" "$tmp" && chown "${owner}:${group}" "$tmp" && chmod "$mode" "$tmp" && sync "$tmp" && mv -fT "$tmp" "$dst"; }; then
     rm -f "$tmp"
     return 1
   fi
+}
+
+verify_boot_artifacts() {
+  local artifact source_path destination mode metadata
+  for artifact in "${BOOT_ARTIFACTS[@]}"; do
+    IFS='|' read -r source_path destination mode <<< "$artifact"
+    metadata="$(stat -c '%a:%u:%g' "$destination")"
+    if [ "$metadata" != "${mode#0}:0:0" ] || ! cmp -s "${REMOTE_STAGE}/${source_path}" "$destination"; then
+      echo "ERROR: installed boot artifact ${destination} differs from the staging payload or its expected mode" >&2
+      return 1
+    fi
+  done
+}
+
+verify_unit_exec() {
+  local unit="$1" path="$2" command
+  command="$(systemctl show --property=ExecStart --value "$unit")"
+  if [[ "$command" != "{ path=${path} ;"* || "${command#*\}}" == *'{ path='* ]]; then
+    echo "ERROR: effective ExecStart for ${unit} is not ${path}" >&2
+    return 1
+  fi
+}
+
+verify_board_boot() {
+  local wifi=buntos-wifi-boot-kick.service slot=buntos-slot-keep.service
+  local unit fragment normal_wants normal_after slot_after charging_units
+  for unit in "$wifi" "$slot"; do
+    fragment="$(systemctl show --property=FragmentPath --value "$unit")"
+    if [ "$fragment" != "/etc/systemd/system/${unit}" ]; then
+      echo "ERROR: systemd loaded ${unit} from '${fragment}'" >&2
+      return 1
+    fi
+  done
+  normal_wants="$(systemctl show --property=Wants --value multi-user.target)"
+  normal_after="$(systemctl show --property=After --value multi-user.target)"
+  slot_after="$(systemctl show --property=After --value "$slot")"
+  if [[ " $normal_wants " != *" $wifi "* || " $normal_wants " != *" $slot "* ||
+        " $normal_after " == *" $wifi "* || " $normal_after " == *" $slot "* ||
+        " $slot_after " != *" $wifi "* || " $slot_after " != *' multi-user.target '* ]]; then
+    echo 'ERROR: normal boot must launch Wi-Fi recovery independently and restore slot retries after multi-user and recovery' >&2
+    return 1
+  fi
+  charging_units="$(systemctl --plain --full --no-pager list-dependencies --all buntos-charging.target)"
+  if ! grep -Eq "^[[:space:]]+${slot//./\\.}$" <<< "$charging_units" ||
+     grep -Eq '^[[:space:]]+(buntos-wifi(-boot-kick)?\.service|multi-user\.target)$' <<< "$charging_units"; then
+    echo 'ERROR: charge-only boot must restore slot retries without launching Wi-Fi or multi-user.target' >&2
+    return 1
+  fi
+  verify_unit_exec "$wifi" /usr/libexec/buntos/wifi-boot-kick
+  verify_unit_exec "$slot" /usr/libexec/buntos/slot-keep
+  verify_unit_exec buntos-charge.service /usr/libexec/buntos/charge-guard
+  if [ "$INSTALL_USB_FALLBACK" -eq 1 ]; then
+    verify_unit_exec tb-usb-net-fallback.service /usr/local/sbin/tb-usb-net-fallback
+  fi
+  echo '  verified normal and charge-only systemd boot ordering'
 }
 
 # Record backup of a user-home file strictly under TARGET_USER privileges (never follow user-controlled symlinks as root).
@@ -1155,6 +1381,23 @@ fi
 atomic_install "${REMOTE_STAGE}/theme/gtk4-apps.css" /usr/share/buntos/gtk-4.0/buntos.css 0644 root root
 atomic_install "${REMOTE_STAGE}/theme/gtk3-apps.css" /usr/share/buntos/gtk-3.0/buntos.css 0644 root root
 
+# Board units shadow the packaged units while preserving existing enablement links.
+BOOT_ARTIFACTS=(
+  'systemd/buntos-wifi-boot-kick.service|/etc/systemd/system/buntos-wifi-boot-kick.service|0644'
+  'systemd/buntos-slot-keep.service|/etc/systemd/system/buntos-slot-keep.service|0644'
+  'libexec/wifi-boot-kick|/usr/libexec/buntos/wifi-boot-kick|0755'
+  'libexec/charge-guard|/usr/libexec/buntos/charge-guard|0755'
+  'sbin/buntos-factory|/usr/sbin/buntos-factory|0755'
+  'sbin/buntos-usb-workstation|/usr/sbin/buntos-usb-workstation|0755'
+)
+if [ "$INSTALL_USB_FALLBACK" -eq 1 ]; then
+  BOOT_ARTIFACTS+=('tools/tb-usb-net-fallback|/usr/local/sbin/tb-usb-net-fallback|0755')
+fi
+for artifact in "${BOOT_ARTIFACTS[@]}"; do
+  IFS='|' read -r source_path destination mode <<< "$artifact"
+  atomic_install "${REMOTE_STAGE}/${source_path}" "$destination" "$mode" root root
+done
+
 # 4. Systemd user drop-ins (ConditionUser=!root & auto-brightness override), modprobe.d override & sysctl.
 atomic_install "${REMOTE_STAGE}/systemd/wireplumber-no-root.conf" \
   /etc/systemd/user/wireplumber.service.d/no-root.conf 0644 root root
@@ -1174,9 +1417,10 @@ if [ -w /sys/module/tb375fc_scp/parameters/poll_ms ]; then
 fi
 
 systemctl daemon-reload
+verify_board_boot
 if ! systemctl is-enabled --quiet buntos-greeter-brightness.service 2>/dev/null; then
+  record_backup /etc/systemd/system/multi-user.target.wants/buntos-greeter-brightness.service
   systemctl enable buntos-greeter-brightness.service >/dev/null
-  GREETER_ENABLED_BY_US=1
 fi
 if systemctl --user -M root@ daemon-reload >/dev/null 2>&1; then
   ROOT_USER_MGR_TOUCHED=1
@@ -1485,6 +1729,7 @@ fi
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
 verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
 verify_sha /usr/local/bin/tb-ux-ctl "$EXPECTED_UX_CTL_SHA"
+verify_boot_artifacts
 runuser -u polkitd -- test -r "$PACKAGEKIT_RULE"
 for event in "${STYLUS_PATHS[@]}"; do
   udevadm info --query=property --path="$event" | grep -Fx 'BUNTOS_INPUT_INTERNAL=1' >/dev/null
@@ -1617,13 +1862,16 @@ else
     exit 1
   fi
   comp_exe="$(readlink -f "/proc/${now_comp_pid}/exe" || true)"
-  echo "  bunt-comp PID ${now_comp_pid} exe=${comp_exe}"
+  comp_sha="$(sha256sum "/proc/${now_comp_pid}/exe" | awk '{print $1}')"
+  echo "  bunt-comp PID ${now_comp_pid} exe=${comp_exe} sha256=${comp_sha}"
   if [ "$RELOAD_COMP" -eq 1 ] && [ "$comp_exe" != "/usr/bin/bunt-comp" ]; then
     echo "ERROR: bunt-comp PID ${now_comp_pid} exe=${comp_exe} (expected /usr/bin/bunt-comp)" >&2
     exit 1
   fi
   if [ "$RELOAD_COMP" -eq 1 ]; then
     verify_sha "/proc/${now_comp_pid}/exe" "$EXPECTED_COMP_SHA"
+  elif [ "$comp_sha" != "$EXPECTED_COMP_SHA" ]; then
+    echo '  the staged compositor will load when the desktop session next starts'
   fi
   exit_with_shell=0
   if comp_exit_with_shell_enabled; then
@@ -1648,31 +1896,19 @@ else
   fi
 fi
 
-# Commit transaction ONLY after all verifications succeed, then retain the 5 most recent backup generations.
-DEPLOY_COMMITTED=1
-find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort | head -n -5 | xargs -r rm -rf --
+# Publish the rollback pointer only after all installations and live checks succeed.
+generation_state record
+CURRENT_GENERATION_TMP="$(mktemp "${BACKUP_ROOT}/.current.XXXXXX")"
+printf '%s\n' "$GEN_ID" > "$CURRENT_GENERATION_TMP"
+sync "$CURRENT_GENERATION_TMP"
+mv -fT "$CURRENT_GENERATION_TMP" "$CURRENT_GENERATION"
+trap - EXIT HUP INT TERM
 echo "  generation ${GEN_ID} committed (backup retained at ${GEN_DIR})"
-
-ls -lh /usr/bin/bunt-comp \
-       /usr/bin/buntd-agent \
-       /usr/local/libexec/tb375fc/bunt-shell \
-       /usr/local/libexec/tb375fc/bunt-settings \
-       /usr/local/libexec/tb375fc/auto-brightness \
-       /usr/local/bin/tb-app-launch \
-       /usr/local/bin/tb-ux-ctl \
-       /etc/modprobe.d/tb375fc-scp.conf \
-       /etc/systemd/user/buntos-auto-brightness.service.d/override.conf
-if [ -d /opt/wechat/RadiumWMPF/runtime ]; then
-  ls -lh /opt/wechat/RadiumWMPF/runtime/WeChatAppEx /opt/wechat/RadiumWMPF/runtime/WeChatAppEx.real
-fi
-if [ -S "/run/user/${TARGET_UID}/bus" ]; then
-  su - "$TARGET_USER" -c "
-    export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
-    export DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus'
-    echo \"dock-autohide=\$(gsettings get org.buntos.shell dock-autohide)\"
-    echo \"control-center-layout=\$(gsettings get org.buntos.shell control-center-layout)\"
-  "
+if ! find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort | head -n -5 | xargs -r rm -rf --; then
+  echo 'WARNING: deployment committed, but older backup generations could not be pruned' >&2
 fi
 APPLY
 
-echo "Deployment complete."
+if [ "$ROLLBACK_LATEST" -eq 0 ]; then
+  echo 'Deployment complete.'
+fi
