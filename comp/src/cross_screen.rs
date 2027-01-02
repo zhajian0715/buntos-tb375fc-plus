@@ -47,7 +47,9 @@ use smithay::{
         generic::Generic,
         timer::{TimeoutAction, Timer},
     },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
+    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
 use crate::{
@@ -340,7 +342,7 @@ pub struct CrossScreenState {
     active: bool,
     remote_held_xkb_keys: BTreeSet<u32>,
     remote_held_buttons: BTreeSet<u32>,
-    remote_scroll_active: bool,
+    remote_scroll_target: Option<WlSurface>,
     remote_screenshot_drag: bool,
     lease_deadline: Option<Instant>,
     lease_timer_wakeup: Option<Instant>,
@@ -373,7 +375,7 @@ impl CrossScreenState {
     pub(crate) fn has_remote_holds(&self) -> bool {
         !self.remote_held_xkb_keys.is_empty()
             || !self.remote_held_buttons.is_empty()
-            || self.remote_scroll_active
+            || self.remote_scroll_target.is_some()
             || self.remote_screenshot_drag
     }
 
@@ -1324,6 +1326,7 @@ impl BuntState {
         let buttons: Vec<u32> = std::mem::take(&mut self.cross_screen.remote_held_buttons)
             .into_iter()
             .collect();
+        let scroll_target = self.cross_screen.remote_scroll_target.take();
         if let Some(pointer) = self.seat.get_pointer() {
             for btn in buttons {
                 if !self.agent_guard.human.has_button(btn) {
@@ -1339,8 +1342,7 @@ impl BuntState {
                     );
                 }
             }
-            if self.cross_screen.remote_scroll_active {
-                self.cross_screen.remote_scroll_active = false;
+            if scroll_target.is_some() && scroll_target == pointer.current_focus() {
                 let frame = AxisFrame::new(time)
                     .source(AxisSource::Finger)
                     .stop(Axis::Horizontal)
@@ -1775,7 +1777,31 @@ impl BuntState {
                         revoked_reason: None,
                     };
                 };
-                let speed = self.pointer_prefs().scroll_speed;
+                let target = pointer.current_focus();
+                // A delayed stop belongs to the old surface. Do not fling the
+                // window the pointer entered after the last scroll sample.
+                if is_stop
+                    && dx == 0.0
+                    && dy == 0.0
+                    && self.cross_screen.remote_scroll_target.take() != target
+                {
+                    return CompositorIpcResponse::Applied {
+                        applied: true,
+                        revoked_reason: None,
+                    };
+                }
+                let speed = self.pointer_prefs().scroll_speed
+                    * target.as_ref().map_or(1.0, |surface| {
+                        let root = self.root_surface(surface);
+                        with_states(&root, |states| {
+                            let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else {
+                                return 1.0;
+                            };
+                            self.config
+                                .input
+                                .cross_screen_scroll_factor(data.lock().unwrap().app_id.as_deref())
+                        })
+                    });
                 let mut frame = AxisFrame::new(time).source(AxisSource::Finger);
                 if dx != 0.0 {
                     frame = frame.value(Axis::Horizontal, dx * speed);
@@ -1785,10 +1811,10 @@ impl BuntState {
                 }
                 if is_stop {
                     frame = frame.stop(Axis::Horizontal).stop(Axis::Vertical);
-                    self.cross_screen.remote_scroll_active = false;
+                    self.cross_screen.remote_scroll_target = None;
                 } else if dx != 0.0 || dy != 0.0 {
                     self.shift_tap.cancel();
-                    self.cross_screen.remote_scroll_active = true;
+                    self.cross_screen.remote_scroll_target = target;
                 }
                 pointer.axis(self, frame);
                 pointer.frame(self);

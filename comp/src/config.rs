@@ -94,6 +94,19 @@ pub struct Input {
     /// 모르는 값은 알리고 auto로 읽는다
     #[serde(default)]
     pub mode: ModeSetting,
+    #[serde(default, rename = "cross-screen-scroll-factors")]
+    pub cross_screen_scroll_factors: std::collections::BTreeMap<String, f64>,
+}
+
+impl Input {
+    pub fn cross_screen_scroll_factor(&self, app_id: Option<&str>) -> f64 {
+        app_id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.cross_screen_scroll_factors.get(id))
+            .copied()
+            .filter(|n| (0.05..=4.0).contains(n))
+            .unwrap_or(1.0)
+    }
 }
 
 /// 화면 효과
@@ -194,6 +207,28 @@ pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_screen_scroll_factors_are_exact_and_fall_back_safely() {
+        let config: Config = toml::from_str(DEFAULT).unwrap();
+        let factor = |app| config.input.cross_screen_scroll_factor(app);
+        assert_eq!(factor(Some("antigravity-app")) * 12.0, 4.0);
+        assert_eq!(factor(Some("firefox-esr")), 1.0);
+        assert_eq!(factor(Some("antigravity-app-preview")), 1.0);
+        assert_eq!(factor(None), 1.0);
+        let input: Input = toml::from_str("mode = 'auto'").unwrap();
+        assert_eq!(
+            input.cross_screen_scroll_factor(Some("antigravity-app")),
+            1.0
+        );
+        let custom: Input = toml::from_str(
+            "[cross-screen-scroll-factors]\nother = 0.8\ninvalid = nan\nnegative = -2.0",
+        )
+        .unwrap();
+        assert_eq!(custom.cross_screen_scroll_factor(Some("other")), 0.8);
+        assert_eq!(custom.cross_screen_scroll_factor(Some("negative")), 1.0);
+        assert_eq!(custom.cross_screen_scroll_factor(Some("invalid")), 1.0);
+    }
 
     #[test]
     fn built_in_config_parses() {

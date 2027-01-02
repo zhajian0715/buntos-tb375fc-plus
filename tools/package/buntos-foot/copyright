@@ -6,6 +6,7 @@ Comment: /usr/bin/foot is Debian's foot (source package foot, the version
  patch image/foot/0001-*.patch. foot itself is MIT and the patch is
  GPL-3.0-or-later, so the combined program is distributed under
  GPL-3.0-or-later.
+ The additional image/foot/0002-*.patch implements finger-step.
 
 Files: *
 Copyright: Daniel Eklöf and foot contributors

@@ -28,6 +28,11 @@ size = 24
 # 설정은 시스템 설정에 없다)
 mode = "auto"
 
+# CrossScreen only. Antigravity 2.43.1 maps a finger axis unit to 12 px,
+# compared with 4 px in Firefox. Use the Wayland app ID under the pointer.
+[input.cross-screen-scroll-factors]
+"antigravity-app" = 0.3333333333333333
+
 [gpu]
 # 프레임 바닥(frame_floor.rs): 사람이 화면을 움직이는 동안 초당 프레임이 이 값 아래로 떨어지면 GPU의 최소 클럭을
 # 올리고, 지켜지면 다시 내린다. 화면의 주사율이 이 값보다 낮으면(60 Hz 모니터 등) 그 주사율이 바닥이 된다.
