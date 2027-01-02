@@ -2064,14 +2064,9 @@ impl TabletUx {
                             .osk
                             .as_ref()
                             .is_some_and(|osk| osk.has_pending_save());
-                        let merged_cfg = {
-                            let live = self.0.cfg.borrow();
-                            reconcile_disk_reload(
-                                &live,
-                                disk_cfg,
-                                preserve_keyboard,
-                            )
-                        };
+                        let merged_cfg = reconcile_disk_reload(
+                            &self.0.cfg.borrow(), disk_cfg, preserve_keyboard,
+                        );
                         let changed = *self.0.cfg.borrow() != merged_cfg;
                         self.0.cfg.replace(merged_cfg.clone());
                         self.0.last_toml_error.replace(None);
@@ -2081,6 +2076,9 @@ impl TabletUx {
                             }
                             self.rebuild_radial_items();
                             self.sync_layout();
+                        }
+                        if let Some(osk) = self.0.osk.as_ref() {
+                            osk.retry_after_valid_reload();
                         }
                     }
                     Err(err) => {

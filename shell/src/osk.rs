@@ -1535,6 +1535,14 @@ impl Osk {
         self.0.save_timer.replace(Some(timer));
     }
 
+    /// A failed write retains dirty fields with no timer. Retry only after a
+    /// valid file change, never in a loop while an editor has incomplete TOML.
+    pub(crate) fn retry_after_valid_reload(&self) {
+        if self.has_pending_save() && self.0.save_timer.borrow().is_none() {
+            self.flush_save();
+        }
+    }
+
     fn flush_save(&self) {
         cancel(&self.0.save_timer);
         let fields = self.0.dirty_fields.take();
