@@ -269,13 +269,13 @@ pub(crate) fn compute_radial_fan_geometry(
 ) -> RadialFanGeometry {
     let (sw, sh) = (screen.0.max(320), screen.1.max(320));
     let w = FAN_W.min((sw - 2 * MARGIN_X).max(160));
-    let h = FAN_H.min((sh - MARGIN_TOP - MARGIN_BOTTOM - FAN_FOOTER_H - FAN_FOOTER_GAP).max(160));
+    let h = FAN_H.min(sh - MARGIN_TOP - MARGIN_BOTTOM - FAN_FOOTER_H - FAN_FOOTER_GAP);
     // Derive inner/outer radii from available bounds so short displays never clip sectors
     let scale_h = (f64::from(h) - 2.0 * FAN_PADDING) / (2.0 * (FAN_OUTER_R + 4.0));
     let scale_w = (f64::from(w) - 2.0 * FAN_PADDING) / (FAN_OUTER_R + 4.0 + FAN_INNER_R);
-    let scale = scale_h.min(scale_w).clamp(0.45, 1.0);
-    let outer_r = (FAN_OUTER_R * scale).clamp(56.0, FAN_OUTER_R);
-    let inner_r = (FAN_INNER_R * scale).clamp(22.0, FAN_INNER_R);
+    let scale = scale_h.min(scale_w).min(1.0);
+    let outer_r = FAN_OUTER_R * scale;
+    let inner_r = FAN_INNER_R * scale;
     let (origin_x, local_cx) = match anchor_side {
         HandAnchor::Left => (MARGIN_X, (inner_r + FAN_PADDING).min(f64::from(w) * 0.35)),
         HandAnchor::Right => {
