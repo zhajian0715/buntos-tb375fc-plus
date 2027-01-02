@@ -21,7 +21,7 @@ use std::{
 use smithay::{
     backend::{
         allocator::{
-            Format, Fourcc, Modifier,
+            Allocator as _, Format, Fourcc, Modifier,
             dmabuf::AsDmabuf,
             format::FormatSet,
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
@@ -35,7 +35,7 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            Color32F, ImportDma, ImportMemWl,
+            Bind, Color32F, ImportDma, ImportMemWl,
             element::{
                 Element, Id, Kind, RenderElementStates, default_primary_scanout_output_compare,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
@@ -505,7 +505,18 @@ fn create_renderer(
             // EGLDisplay owns this GBM device and keeps the GPU fd alive.
             let display = unsafe { EGLDisplay::new(gbm)? };
             let context = EGLContext::new_with_priority(&display, ContextPriority::High)?;
-            let renderer = unsafe { GlesRenderer::new(context)? };
+            let mut renderer = unsafe { GlesRenderer::new(context)? };
+            // Verify PRIME import into the render target before selecting the split path.
+            // EGL creation alone does not exercise a KMS-allocated framebuffer.
+            let mut allocator = GbmAllocator::new(
+                scanout.clone(),
+                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            );
+            for format in COLOR_FORMATS {
+                let buffer = allocator.create_buffer(256, 256, format, &[Modifier::Linear])?;
+                let mut dmabuf = buffer.export()?;
+                renderer.bind(&mut dmabuf)?;
+            }
             Ok((display, renderer))
         };
         match open() {

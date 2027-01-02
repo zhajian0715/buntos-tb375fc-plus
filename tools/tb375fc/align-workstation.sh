@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Update optional tools found only on an installed workstation.
 set -euo pipefail
-account=${1:?usage: align-workstation.sh USER}
+account=${1:?usage: align-workstation.sh USER [--restore-startup]}
+mode=${2:-apply}
+[[ "$mode" == apply || "$mode" == --restore-startup ]]
 [[ "$account" =~ ^[a-z_][a-z0-9_-]*$ && $(id -u) = 0 ]]
 test "$(findmnt -n -o FSROOT /)" = /buntos-full
 systemctl is-active --quiet buntos-usb-sshd.service
 systemctl is-active --quiet tailscaled.service
-backup=$(mktemp -d /var/backups/tb375fc-workstation.XXXXXXXX)
-chmod 0700 "$backup"
-echo "Workstation backup: $backup"
 hub=/usr/local/bin/tb-agent-hub
-if [[ -f "$hub" && ! -L "$hub" && -x /usr/bin/firefox-esr ]]; then
+if [[ "$mode" == apply && -f "$hub" && ! -L "$hub" && -x /usr/bin/firefox-esr ]] && grep -Fq /usr/bin/chromium "$hub"; then
+  backup=$(mktemp -d /var/backups/tb375fc-workstation.XXXXXXXX)
+  chmod 0700 "$backup"
+  echo "Workstation backup: $backup"
   cp -a "$hub" "$backup/"
   python3 - "$hub" <<'PY'
 import os,sys,stat,tempfile
@@ -44,9 +46,20 @@ fi
 
 # A local unit may have its own environment and launch command. Only migrate
 # the desktop link and its lifecycle, and do it under the owning user.
-runuser -u "$account" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$account")" bash -se <<'USER'
+runuser -u "$account" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$account")" bash -se -- "$mode" <<'USER'
 set -euo pipefail
+mode=$1
+if [ "$mode" = apply ]; then
+    test -f /usr/lib/systemd/user/buntos-desktop-ready.target
+    if [ -e /etc/buntos/comp.toml ] && ! grep -Fq buntos-desktop-ready.target /etc/buntos/comp.toml; then
+        echo 'Custom compositor configuration has no desktop target' >&2
+        exit 1
+    fi
+fi
+[ -d "$HOME/.config/systemd/user" ] || exit 0
 cd "$HOME/.config/systemd/user"
+dropin_text=$'[Unit]\nPartOf=buntos-desktop-ready.target\n\n[Install]\nWantedBy=\nWantedBy=buntos-desktop-ready.target'
+
 for unit in tb-snip-pin.service bunt-cross-screen-hud.service; do
     test -f "$unit" || continue
     legacy="default.target.wants/$unit"
@@ -56,13 +69,30 @@ for unit in tb-snip-pin.service bunt-cross-screen-hud.service; do
         echo "$unit has a custom startup link; leaving it alone" >&2
         continue
     fi
+    dropin="$unit.d/90-buntos-session.conf"
+    if [[ -e "$dropin" || -L "$dropin" ]]; then
+        test ! -L "$dropin" && test -f "$dropin" && test "$(cat "$dropin")" = "$dropin_text" || {
+            echo "Refusing to replace custom $dropin" >&2
+            exit 1
+        }
+    fi
+    if [ "$mode" = --restore-startup ]; then
+        [[ -f "$dropin" && -L "$target" ]] || continue
+        test "$(realpath "$target")" = "$PWD/$unit"
+        mkdir -p default.target.wants
+        if [ ! -L "$legacy" ]; then ln -s "$PWD/$unit" "$legacy"; fi
+        rm -- "$target" "$dropin"
+        echo "$unit restored to default.target"
+        continue
+    fi
+    if [ ! -L "$legacy" ]; then continue; fi
     mkdir -p "$unit.d" buntos-desktop-ready.target.wants
     tmp=$(mktemp "$unit.d/.session.XXXXXX")
-    printf '[Unit]\nPartOf=buntos-desktop-ready.target\n\n[Install]\nWantedBy=\nWantedBy=buntos-desktop-ready.target\n' > "$tmp"
-    mv -fT "$tmp" "$unit.d/90-buntos-session.conf"
+    printf '%s\n' "$dropin_text" > "$tmp"
+    mv -fT "$tmp" "$dropin"
     if [ ! -e "$target" ]; then ln -s "../$unit" "$target"; fi
     test "$(realpath "$target")" = "$PWD/$unit"
-    if [ -L "$legacy" ]; then rm -- "$legacy"; fi
+    rm -- "$legacy"
     echo "$unit follows buntos-desktop-ready.target"
 done
 systemctl --user daemon-reload
