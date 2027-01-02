@@ -11,22 +11,20 @@ set -euo pipefail
 
 RUN_DIR="/run/tb-usb-net"
 CFG_FILE="${RUN_DIR}/config.yaml"
+TAILSCALED_PAUSED="${RUN_DIR}/tailscaled-paused"
 MAC_IP="${MAC_USB_IP:-172.16.42.2}"
 MAC_PORT="${MAC_USB_SOCKS_PORT:-10842}"
 MIHOMO_BIN="/usr/bin/verge-mihomo"
 
-if [ ! -x "$MIHOMO_BIN" ]; then
-  echo "tb-usb-net-fallback: ${MIHOMO_BIN} not found" >&2
-  exit 1
-fi
+child_pid=""
 
-mkdir -p "$RUN_DIR"
-for asset in Country.mmdb ASN.mmdb geoip.dat geosite.dat; do
-  if [ -f "/usr/lib/Clash Verge/resources/${asset}" ] && [ ! -e "${RUN_DIR}/${asset}" ]; then
-    ln -sf "/usr/lib/Clash Verge/resources/${asset}" "${RUN_DIR}/${asset}"
-  fi
-done
-cat > "$CFG_FILE" <<EOF
+write_config() {
+  for asset in Country.mmdb ASN.mmdb geoip.dat geosite.dat; do
+    if [ -f "/usr/lib/Clash Verge/resources/${asset}" ] && [ ! -e "${RUN_DIR}/${asset}" ]; then
+      ln -sf "/usr/lib/Clash Verge/resources/${asset}" "${RUN_DIR}/${asset}"
+    fi
+  done
+  cat > "$CFG_FILE" <<EOF
 mode: rule
 log-level: warning
 ipv6: false
@@ -72,24 +70,7 @@ rules:
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - MATCH,mac-usb
 EOF
-
-child_pid=""
-
-stop_tunnel() {
-  ip -4 route del 100.64.0.0/10 dev tb-usb-tun 2>/dev/null || true
-  ip -4 route del default dev tb-usb-tun metric 900 2>/dev/null || true
-  if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
-    echo "tb-usb-net-fallback: stopping tb-usb-tun (PID ${child_pid})"
-    kill -TERM "$child_pid" 2>/dev/null || true
-    wait "$child_pid" 2>/dev/null || true
-  fi
-  child_pid=""
-  if wifi_has_default_route; then
-    systemctl start tailscaled.service 2>/dev/null || true
-  fi
 }
-
-trap 'stop_tunnel; systemctl start tailscaled.service 2>/dev/null || true; exit 0' INT TERM EXIT
 
 wifi_has_default_route() {
   ip -4 route show default dev wlan0 2>/dev/null | grep -q .
@@ -113,40 +94,118 @@ raise SystemExit(0 if ok else 1)
 PY
 }
 
-while true; do
-  if wifi_has_default_route; then
-    if [ -n "$child_pid" ]; then
-      echo "tb-usb-net-fallback: wlan0 acquired native default route; yielding to Wi-Fi"
-      stop_tunnel
-    fi
+
+# The tunnel PID is not proof that we left tailscaled stopped. The marker
+# survives a supervisor restart within the same boot, and records ownership.
+restore_tailscaled() {
+  [ -f "$TAILSCALED_PAUSED" ] || return 0
+  if systemctl start tailscaled.service; then
+    rm -- "$TAILSCALED_PAUSED"
   else
-    if [ -n "$child_pid" ] && ! kill -0 "$child_pid" 2>/dev/null; then
-      child_pid=""
-    fi
-    if [ -z "$child_pid" ]; then
-      if mac_socks_reachable; then
-        if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
-          printf 'nameserver 223.5.5.5\n' >> /etc/resolv.conf || true
-        fi
-        echo "tb-usb-net-fallback: wlan0 offline & host Mac USB gateway reachable -> starting tb-usb-tun"
-        # Pause local tailscaled while wlan0 is offline so 100.64.0.0/10 routes cleanly via the host Mac's native Tailscale utun
-        systemctl stop tailscaled.service 2>/dev/null || true
-        "$MIHOMO_BIN" -d "$RUN_DIR" -f "$CFG_FILE" &
-        child_pid="$!"
-        for _ in $(seq 1 25); do
-          if ip link show dev tb-usb-tun >/dev/null 2>&1; then
-            ip link set dev tb-usb-tun up 2>/dev/null || true
-            ip -4 route replace default dev tb-usb-tun metric 900
-            ip -4 route replace 100.64.0.0/10 dev tb-usb-tun
-            break
-          fi
-          sleep 0.2
-        done
-      fi
-    elif ! mac_socks_reachable; then
-      echo "tb-usb-net-fallback: host Mac USB gateway unreachable -> tearing down tb-usb-tun"
-      stop_tunnel
-    fi
+    echo "tb-usb-net-fallback: could not restore tailscaled; will retry" >&2
+    return 1
   fi
-  sleep 4
-done
+}
+
+pause_tailscaled() {
+  if ! systemctl is-active --quiet tailscaled.service; then
+    return 0
+  fi
+  # Record ownership before stopping, including if we're interrupted in systemctl.
+  : >"$TAILSCALED_PAUSED" || return 1
+  if ! systemctl stop tailscaled.service; then
+    restore_tailscaled || true
+    return 1
+  fi
+}
+
+stop_tunnel() {
+  ip -4 route del 100.64.0.0/10 dev tb-usb-tun 2>/dev/null || true
+  ip -4 route del default dev tb-usb-tun metric 900 2>/dev/null || true
+  if [ -n "$child_pid" ]; then
+    if kill -0 "$child_pid" 2>/dev/null; then
+      echo "tb-usb-net-fallback: stopping tb-usb-tun (PID ${child_pid})"
+      kill -TERM "$child_pid" 2>/dev/null || true
+    fi
+    wait "$child_pid" 2>/dev/null || true
+  fi
+  child_pid=""
+}
+
+start_tunnel() {
+  if ! pause_tailscaled; then
+    echo "tb-usb-net-fallback: did not start tb-usb-tun because tailscaled could not be paused" >&2
+    return 1
+  fi
+  if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
+    printf 'nameserver 223.5.5.5\n' >> /etc/resolv.conf || true
+  fi
+  echo "tb-usb-net-fallback: wlan0 offline & host Mac USB gateway reachable -> starting tb-usb-tun"
+  "$MIHOMO_BIN" -d "$RUN_DIR" -f "$CFG_FILE" &
+  child_pid="$!"
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$child_pid" 2>/dev/null; then
+      break
+    fi
+    if ip link show dev tb-usb-tun >/dev/null 2>&1 &&
+       ip link set dev tb-usb-tun up &&
+       ip -4 route replace default dev tb-usb-tun metric 900 &&
+       ip -4 route replace 100.64.0.0/10 dev tb-usb-tun; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "tb-usb-net-fallback: tb-usb-tun failed to become ready" >&2
+  stop_tunnel
+  restore_tailscaled || true
+  return 1
+}
+
+reconcile() {
+  if wifi_has_default_route; then
+    if [ -n "$child_pid" ] || [ -f "$TAILSCALED_PAUSED" ]; then
+      stop_tunnel
+      restore_tailscaled || true
+    fi
+    return 0
+  fi
+
+  if [ -n "$child_pid" ] && ! kill -0 "$child_pid" 2>/dev/null; then
+    stop_tunnel
+  fi
+  if mac_socks_reachable; then
+    if [ -z "$child_pid" ]; then
+      start_tunnel || true
+    fi
+  elif [ -n "$child_pid" ]; then
+    echo "tb-usb-net-fallback: host Mac USB gateway unreachable -> tearing down tb-usb-tun"
+    stop_tunnel
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  stop_tunnel
+  restore_tailscaled || true
+  exit "$rc"
+}
+
+main() {
+  mkdir -p "$RUN_DIR"
+  trap cleanup EXIT
+  trap 'exit 0' INT TERM
+  if [ ! -x "$MIHOMO_BIN" ]; then
+    echo "tb-usb-net-fallback: ${MIHOMO_BIN} not found" >&2
+    exit 1
+  fi
+  write_config
+  while true; do
+    reconcile
+    sleep 4
+  done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
