@@ -358,33 +358,23 @@ impl Blur {
                             bounds
                         }
                     };
-                    let geometry = match bounds {
-                        Bounds::Empty => continue,
-                        Bounds::Unknown => {
-                            // dmabuf 셸 표면(모든 앱, 클립보드 등 화면 전체를 덮는 투명 레이어)이 흐릴 영역을 함께 알렸으면
-                            // 가림(mask)은 그대로 두고 흐릴 바깥 사각형만 그 영역으로 줄인다
-                            let hinted = with_states(surface, |states| {
-                                states
-                                    .cached_state
-                                    .get::<BlurRegionState>()
-                                    .current()
-                                    .rects()
-                                    .cloned()
-                            });
-                            match hinted {
-                                Some(rects) => {
-                                    let parts = region_parts(&rects, surface_geometry, scale);
-                                    let Some(geometry) =
-                                        parts.iter().copied().reduce(Rectangle::merge)
-                                    else {
-                                        continue;
-                                    };
-                                    geometry
-                                }
-                                None => surface_geometry,
-                            }
+                    // The shell can explicitly opt out even with a readable SHM
+                    // buffer. Never expand a known empty hint to the whole layer.
+                    let hinted = with_states(surface, |states| {
+                        states.cached_state.get::<BlurRegionState>().current().rects().cloned()
+                    });
+                    let geometry = match (bounds, hinted) {
+                        (Bounds::Empty, _) => continue,
+                        (_, Some(rects)) => {
+                            let Some(geometry) = region_parts(&rects, surface_geometry, scale)
+                                .into_iter().reduce(Rectangle::merge)
+                            else {
+                                continue;
+                            };
+                            geometry
                         }
-                        Bounds::Area([left, top, right, bottom]) => {
+                        (Bounds::Unknown, None) => surface_geometry,
+                        (Bounds::Area([left, top, right, bottom]), None) => {
                             let size = surface_geometry.size.to_f64();
                             let x0 = (left * size.w).floor() as i32;
                             let y0 = (top * size.h).floor() as i32;
@@ -1679,6 +1669,22 @@ mod tests {
         assert!(blurred(pixel(&pixels, SIZE as usize, 16, 32), 51));
         assert!(sharp(pixel(&pixels, SIZE as usize, 40, 32)));
         assert!(sharp(pixel(&pixels, SIZE as usize, 16, 4)));
+
+        let empty = compositor.create_region(&client.qh, ());
+        effect.set_blur_region(Some(&empty));
+        empty.destroy();
+        wl_surface.commit();
+        server.pump(&mut client);
+        let mut elements = server.surface_elements(0, (0, 0).into(), scale);
+        elements.push(background(server.renderer(), &wallpaper()));
+        let surface = server.state.surfaces[0].clone();
+        assert!(!blur.insert(
+            server.renderer(),
+            &mut elements,
+            &[BlurTarget::glass(surface)],
+            &frames.output,
+            scale,
+        ));
     }
 
     #[test]

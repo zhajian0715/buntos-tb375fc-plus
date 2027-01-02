@@ -446,6 +446,23 @@ pub(crate) fn compute_zero_shift_layout(
             tuner = Some(inner_tuner);
         }
     }
+    // On very short screens every full-size candidate can intersect the
+    // keyboard. Keep the tuner reachable, anchored away from the active hand.
+    // The sliders already scroll. Only overlap as a last resort.
+    if tuner_open && tuner.is_none() {
+        let w = TUNER_WIDTH.min(screen.0 - 2 * FLOATING_MARGIN_X);
+        let h = TUNER_HEIGHT.min(screen.1 - FLOATING_MARGIN_TOP - FLOATING_MARGIN_BOTTOM);
+        let left = FLOATING_MARGIN_X;
+        let right = screen.0 - FLOATING_MARGIN_X - w;
+        let x = if hand == HandAnchor::Right { [left, right] } else { [right, left] };
+        let overlap = |a: Rect, b: Rect| {
+            ((a.x + a.w).min(b.x + b.w) - a.x.max(b.x)).max(0)
+                * ((a.y + a.h).min(b.y + b.h) - a.y.max(b.y)).max(0)
+        };
+        tuner = x.into_iter()
+            .map(|x| Rect { x, y: FLOATING_MARGIN_TOP, w, h })
+            .min_by_key(|r| (overlap(*r, kb), wing.map_or(0, |wr| overlap(*r, wr))));
+    }
     ZeroShiftLayout { kb, wing, tuner }
 }
 
@@ -714,7 +731,7 @@ struct Inner {
     pending_layout: Cell<bool>,
     presentation_mode: Cell<Option<OskMode>>,
     docked_paint: RefCell<Option<gtk::TickCallbackId>>,
-    save_dirty: Cell<bool>,
+    dirty_fields: RefCell<std::collections::BTreeSet<&'static str>>,
     save_timer: RefCell<Option<glib::SourceId>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     reader: RefCell<Option<glib::SourceId>>,
@@ -813,7 +830,7 @@ impl Osk {
             pending_layout: Cell::new(false),
             presentation_mode: Cell::new(None),
             docked_paint: RefCell::default(),
-            save_dirty: Cell::new(false),
+            dirty_fields: RefCell::default(),
             save_timer: RefCell::default(),
             hide_timer: RefCell::default(),
             reader: RefCell::default(),
@@ -859,15 +876,15 @@ impl Osk {
     }
 
     pub fn has_pending_save(&self) -> bool {
-        self.0.save_dirty.get()
+        !self.0.dirty_fields.borrow().is_empty()
     }
 
     /// Hot-reload `TabletUxConfig` from disk (called by Phase 3 `gio::FileMonitor` with 0 polling).
-    /// Preserves unsaved local `[keyboard]` Tuner edits when `save_dirty` is set so a self-generated
+    /// Preserves unsaved local `[keyboard]` Tuner edits while fields are pending so a self-generated
     /// monitor event (e.g. immediately after clicking Reset Defaults) never clobbers a follow-up slider drag.
     pub fn reload_tablet_config(&self, cfg: TabletUxConfig) {
         let mut next = cfg.sanitized();
-        if self.0.save_dirty.get() {
+        if self.has_pending_save() {
             next.keyboard = self.0.tablet_cfg.borrow().keyboard.clone();
         }
         self.0.tablet_cfg.replace(next);
@@ -1147,7 +1164,7 @@ impl Osk {
             },
             move || {
                 if let Some(inner) = weak_resize_end.upgrade() {
-                    inner.tablet_cfg.borrow().save_keyboard_section();
+                    inner.tablet_cfg.borrow().save_fields("keyboard", &["width_mm"]);
                 }
             },
         );
@@ -1180,7 +1197,7 @@ impl Osk {
                         WingDirection::Left => WingDirection::Right,
                         WingDirection::Right => WingDirection::Auto,
                     };
-                    cfg.save_keyboard_section();
+                    cfg.save_fields("keyboard", &["wing_direction"]);
                 }
                 osk.sync_keyboard_from_config();
                 osk.sync_tuner_controls();
@@ -1198,7 +1215,7 @@ impl Osk {
                     {
                         let mut cfg = osk.0.tablet_cfg.borrow_mut();
                         cfg.keyboard.prototype = preset;
-                        cfg.save_keyboard_section();
+                        cfg.save_fields("keyboard", &["prototype"]);
                     }
                     osk.sync_keyboard_from_config();
                     osk.sync_tuner_controls();
@@ -1233,7 +1250,7 @@ impl Osk {
                     {
                         let mut cfg = osk.0.tablet_cfg.borrow_mut();
                         cfg.keyboard.wing_direction = dir;
-                        cfg.save_keyboard_section();
+                        cfg.save_fields("keyboard", &["wing_direction"]);
                     }
                     osk.sync_keyboard_from_config();
                     osk.sync_tuner_controls();
@@ -1258,7 +1275,7 @@ impl Osk {
             inner.keyboard.set_scale(scale);
             let osk = Osk(inner);
             osk.apply_presentation();
-            osk.schedule_save();
+            osk.schedule_save("width_mm");
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1275,7 +1292,7 @@ impl Osk {
             let osk = Osk(inner);
             osk.sync_keyboard_from_config();
             osk.apply_presentation();
-            osk.schedule_save();
+            osk.schedule_save("row_height_px");
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1292,7 +1309,7 @@ impl Osk {
             let osk = Osk(inner);
             osk.sync_keyboard_from_config();
             osk.reposition_satellites_only();
-            osk.schedule_save();
+            osk.schedule_save("palm_guard_mm");
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1308,7 +1325,7 @@ impl Osk {
             inner.tablet_cfg.borrow_mut().keyboard.joystick_max_hz = val;
             let osk = Osk(inner);
             osk.sync_keyboard_from_config();
-            osk.schedule_save();
+            osk.schedule_save("joystick_max_hz");
         });
 
         let weak = Rc::downgrade(&self.0);
@@ -1331,7 +1348,7 @@ impl Osk {
                 inner.tablet_cfg.borrow_mut().keyboard.opacity = op;
                 let osk = Osk(inner);
                 osk.sync_keyboard_from_config();
-                osk.schedule_save();
+                osk.schedule_save("opacity");
             });
 
         let weak = Rc::downgrade(&self.0);
@@ -1355,7 +1372,7 @@ impl Osk {
                 return;
             }
             cancel(&inner.save_timer);
-            inner.save_dirty.set(false);
+            inner.dirty_fields.borrow_mut().clear();
             let next_scale = clamp_scale(candidate.keyboard.width_mm / DEFAULT_PROTO_B_WIDTH_MM);
             inner.tablet_cfg.replace(candidate);
             inner.scale.set(next_scale);
@@ -1498,16 +1515,14 @@ impl Osk {
         self.reposition_satellites_only();
     }
 
-    fn schedule_save(&self) {
-        self.0.save_dirty.set(true);
+    fn schedule_save(&self, field: &'static str) {
+        self.0.dirty_fields.borrow_mut().insert(field);
         cancel(&self.0.save_timer);
         let weak = Rc::downgrade(&self.0);
         let timer = glib::timeout_add_local_once(Duration::from_millis(320), move || {
             if let Some(inner) = weak.upgrade() {
                 inner.save_timer.borrow_mut().take();
-                if inner.save_dirty.replace(false) {
-                    inner.tablet_cfg.borrow().save_keyboard_section();
-                }
+                Osk(inner).flush_save();
             }
         });
         self.0.save_timer.replace(Some(timer));
@@ -1515,8 +1530,11 @@ impl Osk {
 
     fn flush_save(&self) {
         cancel(&self.0.save_timer);
-        if self.0.save_dirty.replace(false) {
-            self.0.tablet_cfg.borrow().save_keyboard_section();
+        let fields = self.0.dirty_fields.take();
+        if !fields.is_empty() {
+            self.0.tablet_cfg.borrow().save_fields(
+                "keyboard", &fields.into_iter().collect::<Vec<_>>(),
+            );
         }
     }
 
@@ -1534,7 +1552,11 @@ impl Osk {
             } else {
                 cfg.keyboard.portrait_anchor_x = target_x;
             }
-            cfg.save_keyboard_section();
+            cfg.save_fields("keyboard", &["hand", if is_landscape {
+                "landscape_anchor_x"
+            } else {
+                "portrait_anchor_x"
+            }]);
         }
         self.sync_keyboard_from_config();
         self.sync_tuner_controls();
@@ -1545,14 +1567,21 @@ impl Osk {
         let is_landscape = self.is_landscape();
         {
             let mut cfg = self.0.tablet_cfg.borrow_mut();
+            let mut fields = if is_landscape {
+                vec!["landscape_anchor_x", "landscape_anchor_y"]
+            } else {
+                vec!["portrait_anchor_x", "portrait_anchor_y"]
+            };
             if matches!(
                 cfg.keyboard.prototype,
                 PrototypePreset::Docked | PrototypePreset::ProtoC
             ) {
+                fields.push("prototype");
                 cfg.keyboard.prototype = PrototypePreset::ProtoB;
             }
             let (xr, yr, hand_opt) = preset.target();
             if let Some(hand) = hand_opt {
+                fields.push("hand");
                 cfg.keyboard.hand = hand;
             }
             if is_landscape {
@@ -1562,7 +1591,7 @@ impl Osk {
                 cfg.keyboard.portrait_anchor_x = xr;
                 cfg.keyboard.portrait_anchor_y = yr;
             }
-            cfg.save_keyboard_section();
+            cfg.save_fields("keyboard", &fields);
         }
         self.sync_keyboard_from_config();
         self.sync_tuner_controls();
@@ -1617,7 +1646,7 @@ impl Osk {
         {
             let mut cfg = self.0.tablet_cfg.borrow_mut();
             cfg.keyboard.prototype = cfg.keyboard.prototype.next();
-            cfg.save_keyboard_section();
+            cfg.save_fields("keyboard", &["prototype"]);
         }
         self.sync_keyboard_from_config();
         self.sync_tuner_controls();
@@ -1631,7 +1660,7 @@ impl Osk {
         {
             let mut cfg = self.0.tablet_cfg.borrow_mut();
             cfg.keyboard.width_mm = (72.0 * next).clamp(MIN_WIDTH_MM, MAX_WIDTH_MM);
-            cfg.save_keyboard_section();
+            cfg.save_fields("keyboard", &["width_mm"]);
         }
         self.sync_tuner_controls();
         self.apply_presentation();
@@ -1679,7 +1708,11 @@ impl Osk {
                 cfg.keyboard.portrait_anchor_x = xr;
                 cfg.keyboard.portrait_anchor_y = yr;
             }
-            cfg.save_keyboard_section();
+            cfg.save_fields("keyboard", if screen_w >= screen_h {
+                &["landscape_anchor_x", "landscape_anchor_y"]
+            } else {
+                &["portrait_anchor_x", "portrait_anchor_y"]
+            });
         }
     }
 
@@ -1850,7 +1883,7 @@ impl Osk {
         // region there would also opt the surface into ordinary app blur.
         crate::blur_region::set_blur_widgets(
             &inner.window,
-            blur.then(|| inner.canvas.clone().upcast()),
+            blur.then(|| inner.keyboard.widget().clone()),
         );
         if inner.presentation_mode.replace(Some(mode)) != Some(mode) {
             self.cancel_docked_paint();
@@ -2722,6 +2755,18 @@ fn placement(how: Avoid, keyboard: i32) -> Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_center_bottom_tuner_stays_on_screen_without_moving_keyboard() {
+        let kb = Rect { x: 126, y: 64, w: 388, h: 248 };
+        for hand in [HandAnchor::Left, HandAnchor::Right] {
+            let layout = compute_zero_shift_layout((640, 320), kb, true, WingDirection::Auto, true, hand);
+            assert_eq!(layout.kb, kb);
+            let panel = layout.tuner.expect("tuner must remain accessible");
+            assert!(panel.x >= 0 && panel.y >= 0 && panel.w > 0 && panel.h > 0);
+            assert!(panel.x + panel.w <= 640 && panel.y + panel.h <= 320);
+        }
+    }
 
     #[test]
     fn hiding_the_keyboard_restores_the_idle_reader_for_the_current_mode() {

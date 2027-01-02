@@ -266,10 +266,12 @@ pub(crate) fn compute_radial_fan_geometry(
     anchor_side: HandAnchor,
     anchor_x_px: Option<i32>,
     anchor_y_px: i32,
+    tap_mode: bool,
 ) -> RadialFanGeometry {
+    let footer = if tap_mode { FAN_FOOTER_H + FAN_FOOTER_GAP } else { 0 };
     let (sw, sh) = (screen.0.max(320), screen.1.max(320));
     let w = FAN_W.min((sw - 2 * MARGIN_X).max(160));
-    let h = FAN_H.min(sh - MARGIN_TOP - MARGIN_BOTTOM - FAN_FOOTER_H - FAN_FOOTER_GAP);
+    let h = FAN_H.min(sh - MARGIN_TOP - MARGIN_BOTTOM - footer);
     // Derive inner/outer radii from available bounds so short displays never clip sectors
     let scale_h = (f64::from(h) - 2.0 * FAN_PADDING) / (2.0 * (FAN_OUTER_R + 4.0));
     let scale_w = (f64::from(w) - 2.0 * FAN_PADDING) / (FAN_OUTER_R + 4.0 + FAN_INNER_R);
@@ -287,7 +289,7 @@ pub(crate) fn compute_radial_fan_geometry(
     let origin_x = anchor_x_px.map_or(origin_x, |x| {
         (x - local_cx.round() as i32).clamp(MARGIN_X, (sw - w - MARGIN_X).max(MARGIN_X))
     });
-    let max_y = (sh - h - FAN_FOOTER_H - FAN_FOOTER_GAP - MARGIN_BOTTOM).max(MARGIN_TOP);
+    let max_y = (sh - h - footer - MARGIN_BOTTOM).max(MARGIN_TOP);
     let origin_y = (anchor_y_px - h / 2).clamp(MARGIN_TOP, max_y);
     let local_cy = f64::from(h) * 0.5;
     RadialFanGeometry {
@@ -354,7 +356,6 @@ fn rect_contains(r: Rect, x: f64, y: f64) -> bool {
 }
 
 const RELOAD_DEBOUNCE_MS: u64 = 150;
-const SAVE_DEBOUNCE_MS: u64 = 320;
 const EDGE_PULL_OPEN_PX: f64 = 44.0;
 const DRAG_SLOP_PX: f64 = 10.0;
 const MAX_CONCURRENT_SCRIPTS: usize = 4;
@@ -427,7 +428,7 @@ pub(crate) fn compute_radial_rect(
     anchor_side: HandAnchor,
     anchor_y_px: i32,
 ) -> Rect {
-    let g = compute_radial_fan_geometry(screen, anchor_side, None, anchor_y_px);
+    let g = compute_radial_fan_geometry(screen, anchor_side, None, anchor_y_px, true);
     Rect {
         x: g.origin_x,
         y: g.origin_y,
@@ -743,8 +744,7 @@ struct Inner {
     drag_moved: Cell<bool>,
     hold_timer: RefCell<Option<glib::SourceId>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
-    save_dirty: Cell<bool>,
-    save_timer: RefCell<Option<glib::SourceId>>,
+    drag_preview: Cell<Option<(f64, f64)>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
     monitor_signals: RefCell<Option<(glib::WeakRef<gdk::Monitor>, Vec<glib::SignalHandlerId>)>>,
     monitors_list_signal: RefCell<Option<(glib::WeakRef<gio::ListModel>, glib::SignalHandlerId)>>,
@@ -823,10 +823,13 @@ impl TabletUx {
             window.set_margin(edge, 0);
         }
         window.set_child(Some(&canvas));
-        // Keep the full drag canvas, but only sample behind its visible
-        // controls (pill/orb, radial fan and placement buttons).
+        // The small persistent controls retain their CSS and input geometry.
+        // Only the open menu needs a sampled background.
         crate::blur_region::clip_blur_to_child(&window);
-        crate::blur_region::set_blur_widgets(&window, [canvas.clone().upcast()]);
+        crate::blur_region::set_blur_widgets(
+            &window,
+            [radial_ui.fan_host.clone().upcast(), radial_ui.footer.clone().upcast()],
+        );
 
         let initial_items = cfg.persistent.radial_items.clone();
         let initial_side = cfg.persistent.side;
@@ -859,8 +862,7 @@ impl TabletUx {
             drag_moved: Cell::new(false),
             hold_timer: RefCell::default(),
             reload_timer: RefCell::default(),
-            save_dirty: Cell::new(false),
-            save_timer: RefCell::default(),
+            drag_preview: Cell::new(None),
             monitor: RefCell::default(),
             monitor_signals: RefCell::default(),
             monitors_list_signal: RefCell::default(),
@@ -1218,6 +1220,7 @@ impl TabletUx {
                     cfg.persistent.radial_items.clone(),
                 )
             };
+            ux.0.drag_preview.set(None);
             ux.0.drag_origin.set((ox, oy));
             ux.0.frozen_side.set(side);
             ux.0.frozen_items.replace(items);
@@ -1314,13 +1317,8 @@ impl TabletUx {
                     let avail_y = f64::from((sh - ORB_SIZE - MARGIN_TOP - MARGIN_BOTTOM).max(1));
                     let next_x = (start_x + dx / avail_x).clamp(0.04, 0.96);
                     let next_y = (start_y + dy / avail_y).clamp(0.15, 0.88);
-                    {
-                        let mut cfg = ux.0.cfg.borrow_mut();
-                        cfg.persistent.orb_x_ratio = next_x;
-                        cfg.persistent.y_ratio = next_y;
-                    }
+                    ux.0.drag_preview.set(Some((next_x, next_y)));
                     ux.sync_layout();
-                    ux.schedule_save();
                 }
                 GestureMode::PillHandle => {
                     if dx.hypot(dy) < DRAG_SLOP_PX {
@@ -1352,12 +1350,11 @@ impl TabletUx {
                         return;
                     }
                     let (_sw, sh) = monitor_size(&ux.0.window).unwrap_or((1472, 920));
-                    let (_start_x, start_y) = ux.0.drag_origin.get();
+                    let (start_x, start_y) = ux.0.drag_origin.get();
                     let avail_y = f64::from((sh - PILL_HIT_H - MARGIN_TOP - MARGIN_BOTTOM).max(1));
                     let next_y = (start_y + dy / avail_y).clamp(0.15, 0.88);
-                    ux.0.cfg.borrow_mut().persistent.y_ratio = next_y;
+                    ux.0.drag_preview.set(Some((start_x, next_y)));
                     ux.sync_layout();
-                    ux.schedule_save();
                 }
             }
         });
@@ -1375,22 +1372,13 @@ impl TabletUx {
                 .is_some_and(|ev| is_genuine_release_event(ev.event_type()));
             let (sx, sy) = ux.0.drag_start_px.get();
             let (end_x, end_y) = (sx + dx, sy + dy);
-            let mode = ux.0.gesture_mode.replace(GestureMode::None);
-            let moved_in_stroke = ux.0.stroke_moved.replace(false);
-
             if !genuine_release {
-                // Recognition broken (e.g. second finger touch-begin): cancel cleanly, never commit
-                ux.set_hovered_sector(None);
-                if mode == GestureMode::RadialStroke {
-                    ux.close_radial();
-                } else {
-                    ux.0.pill_hit.set_opacity(1.0);
-                    ux.0.orb_btn.set_opacity(1.0);
-                    ux.update_hub_label();
-                }
-                ux.flush_pending_reload();
+                ux.cancel_active_gesture();
                 return;
             }
+            let mode = ux.0.gesture_mode.replace(GestureMode::None);
+            let moved_in_stroke = ux.0.stroke_moved.replace(false);
+            let (raw_x, raw_y) = ux.0.drag_preview.take().unwrap_or(ux.0.drag_origin.get());
 
             match mode {
                 GestureMode::None => {}
@@ -1481,10 +1469,6 @@ impl TabletUx {
                     if !ux.0.drag_moved.get() {
                         ux.open_radial_from_handle_tap();
                     } else if mode == GestureMode::OrbHandle {
-                        let (raw_x, raw_y) = {
-                            let cfg = ux.0.cfg.borrow();
-                            (cfg.persistent.orb_x_ratio, cfg.persistent.y_ratio)
-                        };
                         let (side, snap_x, snap_y) =
                             resolve_orb_release_snap(raw_x, raw_y, dx, dy, elapsed_ms);
                         {
@@ -1494,15 +1478,12 @@ impl TabletUx {
                             cfg.persistent.y_ratio = snap_y;
                         }
                         ux.sync_layout();
-                        ux.schedule_save();
+                        ux.0.cfg.borrow().save_fields("persistent", &["side", "orb_x_ratio", "y_ratio"]);
                     } else {
-                        let raw_y = ux.0.cfg.borrow().persistent.y_ratio;
                         let snap_y = resolve_pill_vertical_release(raw_y, dy, elapsed_ms);
-                        if (snap_y - raw_y).abs() > 1e-4 {
-                            ux.0.cfg.borrow_mut().persistent.y_ratio = snap_y;
-                            ux.sync_layout();
-                            ux.schedule_save();
-                        }
+                        ux.0.cfg.borrow_mut().persistent.y_ratio = snap_y;
+                        ux.sync_layout();
+                        ux.0.cfg.borrow().save_fields("persistent", &["y_ratio"]);
                     }
                 }
             }
@@ -1561,7 +1542,7 @@ impl TabletUx {
                         PersistentMorph::EdgePill | PersistentMorph::Hidden => {}
                     }
                     cfg.persistent.morph = next_morph;
-                    cfg.save_persistent_section();
+                    cfg.save_fields("persistent", &["morph", "side", "orb_x_ratio"]);
                 }
                 ux.close_radial();
                 ux.write_status();
@@ -1580,23 +1561,6 @@ impl TabletUx {
         if let Some(id) = self.0.hold_timer.take() {
             id.remove();
         }
-    }
-
-    fn schedule_save(&self) {
-        self.0.save_dirty.set(true);
-        if let Some(id) = self.0.save_timer.take() {
-            id.remove();
-        }
-        let weak = Rc::downgrade(&self.0);
-        let timer = glib::timeout_add_local_once(Duration::from_millis(SAVE_DEBOUNCE_MS), move || {
-            if let Some(inner) = weak.upgrade() {
-                inner.save_timer.borrow_mut().take();
-                if inner.save_dirty.replace(false) {
-                    inner.cfg.borrow().save_persistent_section();
-                }
-            }
-        });
-        self.0.save_timer.replace(Some(timer));
     }
 
     fn set_hovered_sector(&self, hovered: Option<usize>) {
@@ -1640,6 +1604,9 @@ impl TabletUx {
         self.0.active_sequence.replace(None);
         let prev = self.0.gesture_mode.replace(GestureMode::None);
         self.0.drag_moved.set(false);
+        if self.0.drag_preview.take().is_some() {
+            self.sync_layout();
+        }
         self.0.stroke_moved.set(false);
         self.set_hovered_sector(None);
         if prev == GestureMode::RadialStroke {
@@ -1674,6 +1641,7 @@ impl TabletUx {
         } else {
             self.0.frozen_side.get()
         };
+        self.0.drag_preview.set(None);
         self.0.gesture_mode.set(GestureMode::RadialStroke);
         self.0.stroke_moved.set(already_moved);
         let anchor_x = self.orb_anchor_x();
@@ -1760,7 +1728,12 @@ impl TabletUx {
             }
             cfg.persistent.orb_x_ratio = x;
             cfg.persistent.y_ratio = y;
-            cfg.save_persistent_section();
+            let keys: &[&str] = if x == 0.50 {
+                &["orb_x_ratio", "y_ratio"]
+            } else {
+                &["side", "orb_x_ratio", "y_ratio"]
+            };
+            cfg.save_fields("persistent", keys);
         }
         self.close_radial();
         self.write_status();
@@ -1775,7 +1748,7 @@ impl TabletUx {
                 HandAnchor::Left => 0.04,
                 HandAnchor::Right => 0.96,
             };
-            cfg.save_persistent_section();
+            cfg.save_fields("persistent", &["side", "orb_x_ratio"]);
         }
         self.close_radial();
         self.write_status();
@@ -1873,6 +1846,8 @@ impl TabletUx {
                 cfg.persistent.orb_x_ratio,
             )
         };
+        // Keep drag coordinates out of the persisted model until a real release.
+        let (orb_x_ratio, y_ratio) = inner.drag_preview.get().unwrap_or((orb_x_ratio, y_ratio));
         let handle = compute_handle_rect((sw, sh), morph, side, y_ratio, orb_x_ratio);
         inner.handle_rect.set(handle);
 
@@ -1895,7 +1870,9 @@ impl TabletUx {
 
         if inner.radial_open.get() {
             let (anchor_side, anchor_x, anchor_y) = inner.radial_anchor.get();
-            let geom = compute_radial_fan_geometry((sw, sh), anchor_side, anchor_x, anchor_y);
+            let geom = compute_radial_fan_geometry(
+                (sw, sh), anchor_side, anchor_x, anchor_y, inner.radial_tap_mode.get(),
+            );
             inner.fan_geom.set(Some(geom));
             inner.radial_ui.fan_host.set_size_request(geom.w, geom.h);
             inner.radial_ui.fan_area.set_size_request(geom.w, geom.h);
@@ -2077,7 +2054,6 @@ impl TabletUx {
             match fs::read_to_string(&path) {
                 Ok(content) => match TabletUxConfig::parse_str(&content) {
                     Ok(disk_cfg) => {
-                        let preserve_persistent = self.0.save_dirty.get();
                         let preserve_keyboard = self
                             .0
                             .osk
@@ -2088,7 +2064,6 @@ impl TabletUx {
                             reconcile_disk_reload(
                                 &live,
                                 disk_cfg,
-                                preserve_persistent,
                                 preserve_keyboard,
                             )
                         };
@@ -2355,13 +2330,9 @@ pub(crate) fn is_genuine_release_event(event_type: gdk::EventType) -> bool {
 pub(crate) fn reconcile_disk_reload(
     live: &TabletUxConfig,
     disk: TabletUxConfig,
-    preserve_local_persistent: bool,
     preserve_local_keyboard: bool,
 ) -> TabletUxConfig {
     let mut merged = disk.sanitized();
-    if preserve_local_persistent {
-        merged.persistent = live.persistent.clone();
-    }
     if preserve_local_keyboard {
         merged.keyboard = live.keyboard.clone();
     }
@@ -2372,6 +2343,19 @@ pub(crate) fn reconcile_disk_reload(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn bottom_stroke_reserves_footer_only_when_tapped() {
+        let screen = (1683, 1052);
+        let stroke = compute_radial_fan_geometry(screen, HandAnchor::Left, None, 880, false);
+        let tap = compute_radial_fan_geometry(screen, HandAnchor::Left, None, 880, true);
+        assert_eq!(stroke.center_y, 880.);
+        assert!(tap.origin_y + tap.h + FAN_FOOTER_GAP + FAN_FOOTER_H <= screen.1 - MARGIN_BOTTOM);
+        assert_eq!(
+            hit_test_radial_sector(stroke, 6, stroke.center_x + 100., 880., FAN_STROKE_OUTER_SLOP),
+            RadialHit::Sector(3)
+        );
+    }
 
     #[test]
     fn handle_and_radial_geometry_stay_within_screen_bounds() {
@@ -2405,7 +2389,7 @@ mod tests {
     fn radial_sector_hit_testing_covers_all_6_sectors_left_and_right_hands() {
         let screen = (1963, 1227);
         for side in [HandAnchor::Left, HandAnchor::Right] {
-            let geom = compute_radial_fan_geometry(screen, side, None, 720);
+            let geom = compute_radial_fan_geometry(screen, side, None, 720, true);
             // Center deadzone
             assert_eq!(
                 hit_test_radial_sector(geom, 6, geom.center_x, geom.center_y, 0.0),
@@ -2454,7 +2438,7 @@ mod tests {
         for screen in [(1963, 1227), (1472, 920), (800, 600), (640, 320)] {
             for side in [HandAnchor::Left, HandAnchor::Right] {
                 for y in [0, 40, screen.1 / 2, screen.1 - 10, screen.1 + 100] {
-                    let g = compute_radial_fan_geometry(screen, side, None, y);
+                    let g = compute_radial_fan_geometry(screen, side, None, y, true);
                     assert!(g.origin_x >= MARGIN_X);
                     assert!(g.origin_x + g.w <= screen.0 - MARGIN_X);
                     assert!(g.origin_y >= MARGIN_TOP);
@@ -2560,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_disk_reload_preserves_unsaved_orb_and_tuner_edits() {
+    fn reconcile_disk_reload_preserves_pending_tuner_edits() {
         let mut live = TabletUxConfig::default();
         live.persistent.orb_x_ratio = 0.25;
         live.persistent.y_ratio = 0.42;
@@ -2576,23 +2560,15 @@ mod tests {
             disk.profiles.insert("custom_app".to_string(), default_prof);
         }
 
-        // 1. Mid-save orb drag: 150ms monitor event must preserve live orb coords while
-        // still adopting external non-persistent edits (e.g. profiles).
-        let after_orb = reconcile_disk_reload(&live, disk.clone(), true, false);
-        assert!((after_orb.persistent.orb_x_ratio - 0.25).abs() < 1e-6);
-        assert!((after_orb.persistent.y_ratio - 0.42).abs() < 1e-6);
-        assert!((after_orb.keyboard.width_mm - 64.0).abs() < 1e-6);
-        assert!(after_orb.profiles.contains_key("custom_app"));
-
         // 2. Post-reset immediate Tuner adjustment: self-generated monitor event from
         // the reset write must preserve live keyboard edits.
-        let after_tuner = reconcile_disk_reload(&live, disk.clone(), false, true);
+        let after_tuner = reconcile_disk_reload(&live, disk.clone(), true);
         assert!((after_tuner.keyboard.width_mm - 78.0).abs() < 1e-6);
         assert_eq!(after_tuner.keyboard.row_height_px, 38);
         assert!((after_tuner.persistent.orb_x_ratio - 0.92).abs() < 1e-6);
 
         // 3. No pending local edits: disk config applies in full.
-        let clean = reconcile_disk_reload(&live, disk, false, false);
+        let clean = reconcile_disk_reload(&live, disk, false);
         assert!((clean.persistent.orb_x_ratio - 0.92).abs() < 1e-6);
         assert!((clean.keyboard.width_mm - 64.0).abs() < 1e-6);
     }
@@ -2600,7 +2576,7 @@ mod tests {
     #[test]
     fn centered_orb_radial_hits_the_drawn_hub_and_sectors() {
         for side in [HandAnchor::Left, HandAnchor::Right] {
-            let geom = compute_radial_fan_geometry((1280, 800), side, Some(640), 405);
+            let geom = compute_radial_fan_geometry((1280, 800), side, Some(640), 405, true);
             let x = f64::from(geom.origin_x) + geom.local_cx;
             let y = f64::from(geom.origin_y) + geom.local_cy;
             assert!((x - 640.0).abs() <= 0.5);

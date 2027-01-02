@@ -371,6 +371,7 @@ dependencies = [
  "png",
  "serde",
  "toml",
+ "toml_edit",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -2176,6 +2177,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

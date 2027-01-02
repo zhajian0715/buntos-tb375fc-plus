@@ -2730,10 +2730,8 @@ impl BuntState {
     /// 메뉴바는 macOS 26처럼 흐리지 않는다(투명하거나 검은색). "메뉴 막대 배경 보기"를 켜면 흐린다.
     /// 메뉴와 제어 센터 팝업은 늘 흐린다
     pub fn blur_surfaces(&self, output: &Output) -> Vec<WlSurface> {
-        let output_h = self
-            .space
-            .output_geometry(output)
-            .map_or(0, |geo| geo.size.h);
+        let output_geo = self.space.output_geometry(output);
+        let output_h = output_geo.map_or(0, |geo| geo.size.h);
         let map = layer_map_for_output(output);
         let now = Instant::now();
         let mut surfaces = Vec::new();
@@ -2754,7 +2752,17 @@ impl BuntState {
             let allow_blur = (layer.namespace() != MENUBAR_NAMESPACE
                 || self.panels.menu_bar_background)
                 && (!self.is_keyboard(layer.namespace(), surface) || self.osk.blur_enabled());
-            if allow_blur {
+            // Unhinted, full-output shell canvases must never implicitly
+            // blur the entire desktop. Preserve ordinary popups and bars.
+            let full_canvas = map.layer_geometry(layer).zip(output_geo)
+                .is_some_and(|(layer, output)| {
+                    layer.size.w >= output.size.w && layer.size.h >= output.size.h
+                });
+            let wants_glass = !full_canvas || with_states(surface, |states| {
+                states.cached_state.get::<crate::background_effect::BlurRegionState>()
+                    .current().rects().is_some_and(|rects| !rects.is_empty())
+            });
+            if allow_blur && wants_glass {
                 surfaces.push(surface.clone());
             }
             surfaces.extend(

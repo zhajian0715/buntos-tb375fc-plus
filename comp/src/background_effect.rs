@@ -53,7 +53,8 @@ pub struct BlurRegionState {
 
 impl BlurRegionState {
     pub fn rects(&self) -> Option<&Arc<[Rectangle<i32, Logical>]>> {
-        self.rects.as_ref().filter(|rects| !rects.is_empty())
+        // Shell glass distinguishes an absent hint from an explicit opt-out.
+        self.rects.as_ref()
     }
 }
 

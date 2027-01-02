@@ -629,16 +629,6 @@ impl TabletUxConfig {
         Self::parse_str(&content).unwrap_or_default()
     }
 
-    /// Load config strictly: returns `Ok(Self::default())` ONLY when the file does not exist,
-    /// and returns `Err` on I/O errors or malformed TOML so section saves never clobber user data.
-    pub fn load_or_default_if_missing(path: &Path) -> Result<Self, String> {
-        match fs::read_to_string(path) {
-            Ok(content) => Self::parse_str(&content),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(format!("读取配置失败: {err}")),
-        }
-    }
-
     #[allow(dead_code)]
     pub fn save(&self) {
         let Some(path) = tablet_ux_config_path() else {
@@ -652,58 +642,69 @@ impl TabletUxConfig {
         }
     }
 
-    pub fn save_keyboard_section_to(&self, path: &Path) -> Result<(), String> {
-        let mut merged = Self::load_or_default_if_missing(path)?;
-        merged.keyboard = self.keyboard.clone();
-        merged
-            .save_to(path)
-            .map_err(|err| format!("写入配置失败: {err}"))
-    }
-
-    pub fn save_persistent_section_to(&self, path: &Path) -> Result<(), String> {
-        let mut merged = Self::load_or_default_if_missing(path)?;
-        merged.persistent = self.persistent.clone();
-        merged
-            .save_to(path)
-            .map_err(|err| format!("写入配置失败: {err}"))
-    }
-
-    /// Atomically persist only the `[keyboard]` section on top of the latest on-disk file,
-    /// refusing to overwrite if the existing file is unreadable or malformed TOML.
-    pub fn save_keyboard_section(&self) {
-        let Some(path) = tablet_ux_config_path() else {
-            return;
+    /// Change only the fields owned by this interaction. Re-read the file
+    /// even during the monitor debounce, retaining comments and unknown keys.
+    fn save_fields_to(
+        &self,
+        path: &Path,
+        section: &str,
+        fields: &[&str],
+    ) -> Result<(), String> {
+        let original = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return self.save_to(path).map_err(|e| e.to_string());
+            }
+            Err(e) => return Err(e.to_string()),
         };
-        if let Err(err) = self.save_keyboard_section_to(&path) {
-            eprintln!(
-                "bunt-shell: skipped saving keyboard section {} to protect existing file: {err}",
-                path.display()
-            );
+        Self::parse_str(&original)?;
+        let mut doc = original.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
+        let values = toml::to_string(&self.clone().sanitized()).map_err(|e| e.to_string())?
+            .parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
+        let source = values[section].as_table_like().ok_or("invalid source section")?;
+        let target = doc.entry(section).or_insert(toml_edit::Item::Table(Default::default()))
+            .as_table_like_mut().ok_or("invalid target section")?;
+        for (name, value) in source.iter() {
+            if !fields.is_empty() && !fields.contains(&name) {
+                continue;
+            }
+            let mut value = value.clone();
+            if let Some(old) = target.get(name).and_then(|item| item.as_value())
+                && let Some(new) = value.as_value_mut()
+            {
+                *new.decor_mut() = old.decor().clone();
+            }
+            target.insert(name, value);
         }
+        let next = doc.to_string();
+        Self::parse_str(&next)?;
+        Self::write_config(path, &next, Some(&original)).map_err(|e| e.to_string())
     }
 
-    /// Atomically persist only the `[persistent]` section on top of the latest on-disk file,
-    /// refusing to overwrite if the existing file is unreadable or malformed TOML.
-    pub fn save_persistent_section(&self) {
-        let Some(path) = tablet_ux_config_path() else {
-            return;
-        };
-        if let Err(err) = self.save_persistent_section_to(&path) {
-            eprintln!(
-                "bunt-shell: skipped saving persistent section {} to protect existing file: {err}",
-                path.display()
-            );
+    pub fn save_keyboard_section_to(&self, path: &Path) -> Result<(), String> {
+        // The explicit reset button owns every keyboard setting.
+        self.save_fields_to(path, "keyboard", &[])
+    }
+
+    pub fn save_fields(&self, section: &str, fields: &[&str]) {
+        if let Some(path) = tablet_ux_config_path()
+            && let Err(err) = self.save_fields_to(&path, section, fields)
+        {
+            eprintln!("bunt-shell: could not save {section} in {}: {err}", path.display());
         }
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let serialized = toml::to_string_pretty(&self.clone().sanitized())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        Self::write_config(path, &serialized, None)
+    }
+
+    fn write_config(path: &Path, serialized: &str, expected: Option<&str>) -> std::io::Result<()> {
         static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let clean = self.clone().sanitized();
-        let serialized = toml::to_string_pretty(&clean)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
         let mut file = fs::OpenOptions::new()
@@ -711,9 +712,15 @@ impl TabletUxConfig {
             .create_new(true)
             .open(&tmp)?;
         let write_result = (|| -> std::io::Result<()> {
+            if let Ok(metadata) = path.metadata() {
+                file.set_permissions(metadata.permissions())?;
+            }
             file.write_all(serialized.as_bytes())?;
             file.flush()?;
             file.sync_all()?;
+            if let Some(old) = expected && fs::read_to_string(path)? != old {
+                return Err(std::io::Error::other("configuration changed while saving"));
+            }
             Ok(())
         })();
         drop(file);
@@ -1016,6 +1023,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snap_writes_only_coordinate_keys_in_the_latest_file() {
+        let path = std::env::temp_dir().join(format!("bunt-snap-{}.toml", std::process::id()));
+        let mut live = TabletUxConfig::default();
+        live.persistent.y_ratio = 0.42;
+        live.keyboard.landscape_anchor_x = 0.76;
+        let external = r#"[persistent]
+hold_ms = 275
+y_ratio = 0.2 # keep
+future = "local"
+[keyboard]
+width_mm = 78.0
+grip_auto_side = true
+cursor_auto_dodge = true
+"#;
+        fs::write(&path, external).unwrap();
+        live.save_fields_to(&path, "persistent", &["y_ratio"]).unwrap();
+        live.save_fields_to(&path, "keyboard", &["landscape_anchor_x"]).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("0.42 # keep") && written.contains("future = \"local\""));
+        let parsed = TabletUxConfig::parse_str(&written).unwrap();
+        assert_eq!(parsed.persistent.hold_ms, 275);
+        assert_eq!(parsed.keyboard.width_mm, 78.);
+        assert_eq!(parsed.keyboard.landscape_anchor_x, 0.76);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn defaults_match_tb375fc_spec_and_roundtrip_atomically() {
         let dir = std::env::temp_dir().join(format!("buntos-tablet-ux-test-{}", std::process::id()));
         let path = dir.join("tablet-ux.toml");
@@ -1036,7 +1070,7 @@ mod tests {
         let corrupt = "schema_version = 1\n[keyboard\n";
         fs::write(&path, corrupt).unwrap();
         assert!(cfg.save_keyboard_section_to(&path).is_err());
-        assert!(cfg.save_persistent_section_to(&path).is_err());
+        assert!(cfg.save_fields_to(&path, "persistent", &["y_ratio"]).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
 
         let _ = fs::remove_dir_all(&dir);
