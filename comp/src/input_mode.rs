@@ -262,9 +262,13 @@ impl<D: PartialEq> InputDevices<D> {
     }
 
     pub fn set_remote_pointer_active(&mut self, active: bool) -> bool {
-        let before = self.cursor_shown();
+        let before_active = self.remote_pointer_active;
+        let before_cursor = self.cursor_shown();
+        let before_detected = self.detected();
         self.remote_pointer_active = active;
-        self.cursor_shown() != before
+        before_active != active
+            || self.cursor_shown() != before_cursor
+            || self.detected() != before_detected
     }
 
     /// 포인터 장치를 썼다. 커서가 새로 보이면 true
@@ -292,8 +296,11 @@ impl<D: PartialEq> InputDevices<D> {
             })
     }
 
-    /// 장치로 정한 모드: 터치스크린이 있고 물리 키보드와 포인터 장치가 없으면 터치 모드
+    /// 장치로 정한 모드: 원격 포인터가 활성이면 포인터 모드, 아니면 터치스크린이 있고 물리 키보드와 포인터 장치가 없으면 터치 모드
     pub fn detected(&self) -> InputMode {
+        if self.remote_pointer_active {
+            return InputMode::Pointer;
+        }
         let census = self.census();
         if census.touchscreens > 0 && census.keyboards == 0 && census.pointers == 0 {
             InputMode::Touch
@@ -356,7 +363,7 @@ impl BuntState {
     }
 
     /// 이번 이벤트 묶음(시작할 때와 가상 터미널에서 돌아올 때는 모든 장치)이 끝난 뒤 모드를 정한다
-    fn queue_input_mode(&mut self) {
+    pub(crate) fn queue_input_mode(&mut self) {
         if std::mem::replace(&mut self.input_devices.queued, true) {
             return;
         }
@@ -721,5 +728,26 @@ mod tests {
         assert_eq!(InputMode::Pointer.as_str(), "pointer");
         assert_eq!(InputMode::Touch.as_str(), "touch");
         assert_eq!(InputMode::default(), InputMode::Pointer);
+    }
+
+    #[test]
+    fn remote_pointer_switches_touch_tablet_to_pointer_mode_and_back() {
+        let mut devices = InputDevices::<u32>::new(ModeSetting::Auto);
+        devices.add(1, Role::of(TOUCHSCREEN));
+        assert_eq!(devices.settle(ModeSetting::Auto), Some(InputMode::Touch));
+        assert_eq!(devices.mode(), InputMode::Touch);
+        assert!(!devices.cursor_shown());
+
+        assert!(devices.set_remote_pointer_active(true));
+        assert!(devices.cursor_shown());
+        assert_eq!(devices.detected(), InputMode::Pointer);
+        assert_eq!(devices.settle(ModeSetting::Auto), Some(InputMode::Pointer));
+        assert_eq!(devices.mode(), InputMode::Pointer);
+
+        assert!(devices.set_remote_pointer_active(false));
+        assert!(!devices.cursor_shown());
+        assert_eq!(devices.detected(), InputMode::Touch);
+        assert_eq!(devices.settle(ModeSetting::Auto), Some(InputMode::Touch));
+        assert_eq!(devices.mode(), InputMode::Touch);
     }
 }

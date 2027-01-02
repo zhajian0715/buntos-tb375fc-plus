@@ -99,3 +99,26 @@ windowcontrols:hover > button.minimize:backdrop > image {
 windowcontrols:hover > button.maximize:backdrop > image {
   background-color: #28c840;
 }
+
+/* Touch & pointer ergonomics for checkboxes, sliders, and scrollbars */
+checkbutton > check,
+checkbutton > radio {
+  min-width: 18px;
+  min-height: 18px;
+}
+
+scale > trough > slider {
+  min-width: 20px;
+  min-height: 20px;
+}
+
+scrollbar > range > trough > slider {
+  min-width: 8px;
+  min-height: 8px;
+}
+
+scrollbar:hover > range > trough > slider,
+scrollbar.dragging > range > trough > slider {
+  min-width: 12px;
+  min-height: 12px;
+}

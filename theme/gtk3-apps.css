@@ -49,3 +49,26 @@ headerbar button.titlebutton:backdrop,
   background-color: rgba(0, 0, 0, 0.13);
   box-shadow: none;
 }
+
+/* Touch & pointer ergonomics for checkboxes, sliders, and scrollbars */
+checkbutton check,
+radiobutton radio {
+  min-width: 18px;
+  min-height: 18px;
+}
+
+scale slider {
+  min-width: 20px;
+  min-height: 20px;
+}
+
+scrollbar slider {
+  min-width: 8px;
+  min-height: 8px;
+}
+
+scrollbar:hover slider,
+scrollbar.dragging slider {
+  min-width: 12px;
+  min-height: 12px;
+}

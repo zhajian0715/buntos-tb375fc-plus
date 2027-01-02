@@ -241,7 +241,7 @@ pub struct BuntState {
     bar_timer: Option<(RegistrationToken, Instant)>,
     /// 마지막으로 본 창 영역 (화면마다 보통 창, 최대화, 전체 화면). 막대가 바뀌면 달라진다
     window_areas: Option<Vec<[Rectangle<i32, Logical>; 3]>>,
-    refill_timer: Option<RegistrationToken>,
+    refill_at: Option<Instant>,
     pub dbus: dbus::Service,
     pub input_method_process: InputMethodProcess,
     /// 키보드를 잡은 입력기의 연결 (ime.rs의 tell_input_method_key_repeat)
@@ -268,6 +268,7 @@ pub struct BuntState {
     /// AI 대상 강조 테두리 (agent_target.rs)
     pub agent_target: crate::agent_target::AgentTarget,
     pub cross_screen: crate::cross_screen::CrossScreenState,
+    pub(crate) stylus: crate::input::StylusState,
 }
 
 impl BuntState {
@@ -465,7 +466,7 @@ impl BuntState {
             dock_move: None,
             bar_timer: None,
             window_areas: None,
-            refill_timer: None,
+            refill_at: None,
             dbus,
             input_method_process: InputMethodProcess::default(),
             input_method_client: None,
@@ -481,6 +482,7 @@ impl BuntState {
             agent_guard,
             agent_target: crate::agent_target::AgentTarget::default(),
             cross_screen,
+            stylus: crate::input::StylusState::default(),
         })
     }
 
@@ -1469,23 +1471,29 @@ impl BuntState {
 
     /// REFILL_DELAY 뒤 refill_windows를 부른다. 그 사이에 또 바뀌면 다시 기다린다
     fn schedule_refill(&mut self) {
-        if let Some(token) = self.refill_timer.take() {
-            self.loop_handle.remove(token);
+        let at = Instant::now() + REFILL_DELAY;
+        // A Wayland commit and the old timer can both be in the current dispatch batch.
+        // Keep that source registered and let it read the renewed deadline.
+        if self.refill_at.replace(at).is_some() {
+            return;
         }
-        let token =
-            self.loop_handle
-                .insert_source(Timer::from_duration(REFILL_DELAY), |_, _, state| {
-                    state.refill_timer = None;
-                    state.refill_windows();
-                    state.queue_redraw_all();
-                    TimeoutAction::Drop
-                });
-        match token {
-            Ok(token) => self.refill_timer = Some(token),
-            Err(err) => {
-                tracing::warn!("failed to schedule a window refit: {err}");
-                self.refill_windows();
-            }
+        if let Err(err) = self.loop_handle.insert_source(
+            Timer::from_deadline(at),
+            |_, _, state| {
+                if let Some(next) = state.refill_at
+                    && next > Instant::now()
+                {
+                    return TimeoutAction::ToInstant(next);
+                }
+                state.refill_at = None;
+                state.refill_windows();
+                state.queue_redraw_all();
+                TimeoutAction::Drop
+            },
+        ) {
+            self.refill_at = None;
+            tracing::warn!("failed to schedule a window refit: {err}");
+            self.refill_windows();
         }
     }
 
@@ -3228,7 +3236,7 @@ mod tests {
     /// 전역 목록 청하기 한 번에 전역 수만큼의 이벤트가 나가므로, 200번이면 수십 KiB다
     fn burst_disconnects(max_buffer_size: usize) -> bool {
         use crate::testing::{Server, ServerOptions};
-        use wayland_client::backend::WaylandError;
+        use wayland_client::protocol::wl_compositor::WlCompositor;
 
         let mut server = Server::new(
             None,
@@ -3255,9 +3263,17 @@ mod tests {
             };
             assert_eq!(ret, 0, "SO_SNDBUF");
         });
+        let compositor = client.bind::<WlCompositor>("wl_compositor", 1).unwrap();
+        let surface = compositor.create_surface(&client.qh, ());
+        surface.commit();
+        server.pump(&mut client);
+        let peer = server.state.surfaces.pop().expect("committed surface");
+
         for _ in 0..200 {
             client.conn.display().get_registry(&client.qh, ());
         }
+        // A second commit marks the end of the request burst on this connection.
+        surface.commit();
         client.conn.flush().expect("client flush");
         // 클라이언트가 읽지 않는 동안 서버가 요청을 처리하고 보낸다
         server
@@ -3265,30 +3281,27 @@ mod tests {
             .dispatch_clients(&mut server.state)
             .expect("server dispatch");
         let _ = server.display.flush_clients();
-        // 이제 클라이언트가 읽는다. 서버는 쌓아 둔 것을 이어 보낸다
-        let mut idle = 0;
-        while idle < 3 {
-            let _ = client.queue.dispatch_pending(&mut client.data);
-            let _ = server.display.flush_clients();
-            let Some(guard) = client.conn.prepare_read() else {
-                continue;
-            };
-            match guard.read() {
-                Ok(_) => idle = 0,
-                Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    idle += 1
-                }
-                Err(_) => return true,
-            }
+        // The server can defer disconnecting a client until it dispatches again.
+        // Determine liveness on the server; an empty read on the client is ambiguous.
+        server
+            .display
+            .dispatch_clients(&mut server.state)
+            .expect("server dispatch");
+        let disconnected = !peer.is_alive();
+        if !disconnected {
+            assert!(
+                server.state.surfaces.contains(&peer),
+                "the last request in the burst was not processed"
+            );
         }
-        false
+        disconnected
     }
 
     #[test]
     fn a_client_that_reads_late_is_kept_through_a_burst_of_events() {
         // wayland-backend의 기본 상한(4 KiB)이면 끊는다: 덮개를 닫을 때 셸이 끊긴 것과 같은 꼴
         assert!(burst_disconnects(4096));
-        // 컴포지터의 상한이면 쌓아 두었다가 다 보낸다
+        // 컴포지터의 상한이면 이 요청 묶음 동안 연결을 유지한다.
         assert!(!burst_disconnects(CLIENT_BUFFER_MAX));
     }
 }

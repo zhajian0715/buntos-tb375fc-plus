@@ -780,7 +780,11 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
                 // 다른 가상 터미널로 가면 누르고 있던 키와 단추를 떼는 이벤트가 오지 않는다 (agent_guard.rs)
                 state.clear_touch_resampler();
                 state.cancel_zone_drag();
+                state.note_press_cancelled();
+                state.cross_screen_preempt(crate::cross_screen::RevokeReason::Sleep);
                 state.shift_tap.cancel();
+                let time = state.start_time.elapsed().as_millis() as u32;
+                state.release_local_buttons(|_| true, time);
                 state.agent_guard.human.release_all();
                 state.caps_key.forget();
                 if let Some(floor) = &mut state.backend.frame_floor {
@@ -2186,7 +2190,11 @@ impl BuntState {
     /// 손가락 떼기, 제스처 끝)는 그대로 보낸다: 닫기 전에 누른 것이 눌린 채로 남지 않게 한다
     fn lid_event(&mut self, event: &InputEvent<LibinputInputBackend>) -> bool {
         use smithay::{
-            backend::input::{ButtonState, Event, KeyState, KeyboardKeyEvent, PointerButtonEvent},
+            backend::input::{
+                ButtonState, Event, KeyState, KeyboardKeyEvent, PointerButtonEvent, ProximityState,
+                TabletToolButtonEvent, TabletToolProximityEvent, TabletToolTipEvent,
+                TabletToolTipState,
+            },
             reexports::input::event::switch::{Switch, SwitchState},
         };
         if let InputEvent::SwitchToggle { event } = event {
@@ -2195,6 +2203,13 @@ impl BuntState {
                 tracing::info!("lid {}", if closed { "closed" } else { "opened" });
                 self.lid.present = true;
                 self.lid.closed = closed;
+                if self.lid.blocks_internal_input() {
+                    let devices = self.lid.internal_devices.clone();
+                    self.release_local_buttons(
+                        |held| held.is_pen() && devices.contains(&held.device),
+                        event.time_msec(),
+                    );
+                }
                 self.update_lid();
                 // 덮개를 여닫는 것도 사람이 한 일이다: 쓰지 않을 때 끈 화면을 깨운다
                 self.idle_wake();
@@ -2214,6 +2229,22 @@ impl BuntState {
             InputEvent::PointerAxis { event } => event.device(),
             InputEvent::TouchDown { event } => event.device(),
             InputEvent::TouchMotion { event } => event.device(),
+            InputEvent::TabletToolAxis { event } => event.device(),
+            InputEvent::TabletToolProximity { event } if event.state() == ProximityState::In => {
+                event.device()
+            }
+            InputEvent::TabletToolTip { event }
+                if TabletToolTipEvent::<LibinputInputBackend>::tip_state(event)
+                    == TabletToolTipState::Down =>
+            {
+                event.device()
+            }
+            InputEvent::TabletToolButton { event }
+                if TabletToolButtonEvent::<LibinputInputBackend>::button_state(event)
+                    == ButtonState::Pressed =>
+            {
+                event.device()
+            }
             // 제스처는 끝까지 버린다: 앱은 시작 없이 끝만 받으면 안 된다
             InputEvent::GestureSwipeBegin { event } => event.device(),
             InputEvent::GestureSwipeUpdate { event } => event.device(),
@@ -2232,7 +2263,8 @@ impl BuntState {
     /// 사람의 입력을 유휴 시계에 알린다. 쓰지 않을 때 끈 화면을 깨운 입력이면 true: 앱에 보내지 않는다 (idle.rs)
     fn idle_event(&mut self, event: &InputEvent<LibinputInputBackend>) -> bool {
         use smithay::backend::input::{
-            ButtonState, KeyState, KeyboardKeyEvent, PointerButtonEvent, TouchEvent,
+            ButtonState, KeyState, KeyboardKeyEvent, PointerButtonEvent, ProximityState,
+            TabletToolProximityEvent, TouchEvent,
         };
         // 화면을 깨운 손가락의 나머지는 끝까지 버린다: 앱은 시작 없이 움직임이나 뗌만 받으면 안 된다
         match event {
@@ -2246,6 +2278,41 @@ impl BuntState {
                 return true;
             }
             _ => {}
+        }
+        let pen_button = match event {
+            InputEvent::TabletToolTip { event } => {
+                Some(crate::input::stylus_tip::<LibinputInputBackend>(event))
+            }
+            InputEvent::TabletToolButton { event } => {
+                Some(crate::input::stylus_side::<LibinputInputBackend>(event))
+            }
+            _ => None,
+        };
+        if let Some((button, state)) = pen_button {
+            let pressed = state == ButtonState::Pressed;
+            if self
+                .stylus
+                .swallow_wake_button(button, pressed, self.idle.blanked)
+            {
+                if pressed && self.idle.blanked {
+                    self.cross_screen_preempt(crate::cross_screen::RevokeReason::TouchOverride);
+                    self.idle_wake();
+                }
+                return true;
+            }
+        }
+        if self.idle.blanked {
+            // Hovering should not wake the display ahead of the contact that woke it.
+            match event {
+                InputEvent::TabletToolAxis { .. } => return true,
+                InputEvent::TabletToolProximity { event } => {
+                    return event.state() == ProximityState::In;
+                }
+                InputEvent::TabletToolTip { .. } | InputEvent::TabletToolButton { .. } => {
+                    return false;
+                }
+                _ => {}
+            }
         }
         // 전원 메뉴를 쓰거나 깨어 있기면 전원 키를 컴포지터가 가진다(sync_power_key). 짧은 누름은 떼는 때에 한다:
         // 누를 때 하면 길게 누르는지 알 수 없다. 깨어 있기면 잠들지 않고 화면만 끄고(그동안 AI나 내려받기가 Wi-Fi와
@@ -2343,7 +2410,7 @@ impl BuntState {
     /// 알리는 것과 같게 한다: 키는 keyboard_kind로 바꾼 코드로 적어야 뒤에 앱으로 가는 놓음이 눌린 키를 지운다
     fn idle_swallowed_human(&mut self, event: &InputEvent<LibinputInputBackend>) {
         use smithay::backend::input::{
-            ButtonState, Device as _, Event, KeyState, KeyboardKeyEvent, PointerButtonEvent,
+            Device as _, Event, KeyState, KeyboardKeyEvent,
         };
         let now = Instant::now();
         match event {
@@ -2358,12 +2425,9 @@ impl BuntState {
                 let pressed = event.state() == KeyState::Pressed;
                 self.agent_guard.human.key(code, pressed, false, now);
             }
-            InputEvent::PointerButton { event } => {
-                let pressed = event.state() == ButtonState::Pressed;
-                self.agent_guard
-                    .human
-                    .button(event.button_code(), pressed, now);
-            }
+            InputEvent::PointerButton { .. }
+            | InputEvent::TabletToolTip { .. }
+            | InputEvent::TabletToolButton { .. } => self.agent_guard.human.touch_down(now),
             InputEvent::TouchDown { .. } => self.agent_guard.human.touch_down(now),
             InputEvent::TouchMotion { .. }
             | InputEvent::TouchUp { .. }

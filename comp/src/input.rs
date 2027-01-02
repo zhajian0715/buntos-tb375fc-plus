@@ -3,14 +3,15 @@
 
 //! 키보드·포인터 입력 처리와 컴포지터 단축키 (단축키 표는 shortcuts.rs, 터치 화면은 touch.rs)
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
             InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-            PointerButtonEvent, PointerMotionEvent, ProximityState, TabletToolProximityEvent,
+            PointerButtonEvent, PointerMotionEvent, ProximityState, TabletToolButtonEvent,
+            TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
         },
         session::Session,
     },
@@ -27,8 +28,10 @@ use smithay::{
 };
 
 use crate::{
+    agent_guard::{LocalButton, LocalControl},
     caps_lock::{self, Step},
     dbus::Command,
+    input_mode::InputMode,
     keyboard_kind::EVDEV_OFFSET,
     prefs::KeyRepeat,
     screenshot::AreaSelection,
@@ -50,6 +53,83 @@ fn shortcut_symbol(code: Keycode, resolved: Keysym, remote: bool) -> (Keysym, bo
     } else {
         (resolved, false)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct StylusState {
+    wake_buttons: Vec<LocalButton>,
+}
+
+impl StylusState {
+    pub(crate) fn swallow_wake_button(
+        &mut self,
+        button: LocalButton,
+        pressed: bool,
+        blanked: bool,
+    ) -> bool {
+        if let Some(index) = self.wake_buttons.iter().position(|held| *held == button) {
+            if !pressed {
+                self.wake_buttons.swap_remove(index);
+            }
+            return true;
+        }
+        if blanked && pressed {
+            self.wake_buttons.push(button);
+            return true;
+        }
+        false
+    }
+
+    fn forget(&mut self, remove: impl Fn(&LocalButton) -> bool) {
+        self.wake_buttons.retain(|held| !remove(held));
+    }
+}
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_STYLUS: u32 = 0x14b;
+const BTN_STYLUS2: u32 = 0x14c;
+
+fn map_stylus_button(code: u32) -> u32 {
+    match code {
+        BTN_STYLUS => BTN_RIGHT,
+        BTN_STYLUS2 => BTN_MIDDLE,
+        other => other,
+    }
+}
+
+pub(crate) fn stylus_tip<I: InputBackend>(
+    event: &I::TabletToolTipEvent,
+) -> (LocalButton, ButtonState) {
+    let button = LocalButton {
+        device: event.device().id(),
+        control: LocalControl::Pen {
+            tool: event.tool(),
+            side: None,
+        },
+        code: BTN_LEFT,
+    };
+    let state = match event.tip_state() {
+        TabletToolTipState::Down => ButtonState::Pressed,
+        TabletToolTipState::Up => ButtonState::Released,
+    };
+    (button, state)
+}
+
+pub(crate) fn stylus_side<I: InputBackend>(
+    event: &I::TabletToolButtonEvent,
+) -> (LocalButton, ButtonState) {
+    let side = event.button();
+    let button = LocalButton {
+        device: event.device().id(),
+        control: LocalControl::Pen {
+            tool: event.tool(),
+            side: Some(side),
+        },
+        code: map_stylus_button(side),
+    };
+    (button, event.button_state())
 }
 
 /// A physical Shift candidate, independent of the modifier state sent to the client.
@@ -146,6 +226,7 @@ impl BuntState {
                 };
                 let from = pointer.current_location();
                 let pos = self.clamp_to_outputs(from, from + event.delta());
+                self.touch.pointer_moved();
                 self.pointer_moved(pos, event.time_msec());
             }
             InputEvent::PointerMotionAbsolute { event } => {
@@ -160,25 +241,17 @@ impl BuntState {
                     return;
                 };
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                self.touch.pointer_moved();
                 self.pointer_moved(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
-                let btn = event.button_code();
-                let pressed = event.state() == ButtonState::Pressed;
-                let was_human = self.agent_guard.human.has_button(btn);
-                let held_by_remote = self.cross_screen.has_remote_button(btn);
-                if pressed {
-                    self.shift_tap.cancel();
-                }
-                self.agent_guard.human.button(btn, pressed, now);
                 self.pointer_device_used();
-                if crate::cross_screen::should_forward_union_transition(
-                    pressed,
-                    was_human,
-                    held_by_remote,
-                ) {
-                    self.on_button::<I>(event);
-                }
+                let button = LocalButton {
+                    device: event.device().id(),
+                    control: LocalControl::Pointer,
+                    code: event.button_code(),
+                };
+                self.local_pointer_button(button, event.state(), event.time_msec(), now, None);
             }
             InputEvent::PointerAxis { event } => {
                 self.shift_tap.cancel();
@@ -211,12 +284,44 @@ impl BuntState {
             }
             InputEvent::TouchFrame { event } => self.on_touch_frame::<I>(event),
             InputEvent::TabletToolProximity { event } => {
+                self.agent_guard.human.pointer(now);
+                let time = event.time_msec();
                 if event.state() == ProximityState::In {
                     self.note_input_device_stylus(true);
+                    if let Some(pos) = self.touch_location::<I, _>(&event) {
+                        self.touch.pointer_moved();
+                        self.pointer_moved(pos, time);
+                    }
+                } else {
+                    let device = event.device().id();
+                    let tool = event.tool();
+                    self.release_local_buttons(|held| held.belongs_to_pen(&device, &tool), time);
                 }
             }
-            InputEvent::TabletToolTip { .. } | InputEvent::TabletToolAxis { .. } => {
+            InputEvent::TabletToolAxis { event } => {
+                self.agent_guard.human.pointer(now);
                 self.note_input_device_stylus(true);
+                if let Some(pos) = self.touch_location::<I, _>(&event) {
+                    self.touch.pointer_moved();
+                    self.pointer_moved(pos, event.time_msec());
+                }
+            }
+            InputEvent::TabletToolTip { event } => {
+                self.note_input_device_stylus(true);
+                let (button, state) = stylus_tip::<I>(&event);
+                let time = event.time_msec();
+                let location = self.touch_location::<I, _>(&event);
+                self.local_pointer_button(button, state, time, now, location);
+            }
+            InputEvent::TabletToolButton { event } => {
+                self.note_input_device_stylus(true);
+                let (button, state) = stylus_side::<I>(&event);
+                let location = if state == ButtonState::Pressed {
+                    self.touch_location::<I, _>(&event)
+                } else {
+                    None
+                };
+                self.local_pointer_button(button, state, event.time_msec(), now, location);
             }
             // 터치 화면이 붙고 빠지면 seat의 터치를 열고 닫는다. 빠지면 닿아 있던 손가락의 떼기가 오지 않는다
             InputEvent::DeviceAdded { device }
@@ -224,10 +329,13 @@ impl BuntState {
             {
                 self.touch_device_added(device.id())
             }
-            InputEvent::DeviceRemoved { device }
-                if device.has_capability(DeviceCapability::Touch) =>
-            {
-                self.touch_device_removed(&device.id())
+            InputEvent::DeviceRemoved { device } => {
+                let id = device.id();
+                let time = self.start_time.elapsed().as_millis() as u32;
+                self.release_local_buttons(|held| held.device == id, time);
+                if device.has_capability(DeviceCapability::Touch) {
+                    self.touch_device_removed(&id);
+                }
             }
             _ => {}
         }
@@ -811,7 +919,7 @@ impl BuntState {
             return;
         }
         let serial = SERIAL_COUNTER.next_serial();
-        self.agent_guard.note_agent_serial(serial);
+        let to_app = self.keyboard_focus().is_some() && !self.focus_on_shell();
         let key_state = if pressed { KeyState::Pressed } else { KeyState::Released };
         let hit = keyboard.input::<Option<(Hit, Keycode)>, _>(
             self,
@@ -821,10 +929,14 @@ impl BuntState {
             time,
             |state, modifiers, handle| state.filter_key(pressed, true, modifiers, &handle),
         );
+        let shortcut_hit = matches!(hit, Some(Some(_)));
         if let Some(Some((hit, code))) = hit {
             self.perform(hit, code);
         }
-        if let Some(builtin) = self.chord_hit.take() {
+        let chord_hit = self.chord_hit.take();
+        let typed = to_app && !shortcut_hit && chord_hit.is_none();
+        self.agent_guard.human.remote_key(pressed, typed, Instant::now());
+        if let Some(builtin) = chord_hit {
             self.run(builtin);
         }
     }
@@ -850,7 +962,28 @@ impl BuntState {
         crate::layout::clamp_motion(&screens, (from.x, from.y), (to.x, to.y)).into()
     }
 
+    pub(crate) fn clear_ended_popup_pointer_grab(&mut self, time: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if !pointer.is_grabbed() {
+            return;
+        }
+        let ended = self.touch.popup_grab.as_ref().is_some_and(|grab| {
+            grab.has_ended()
+                && (pointer.has_grab(grab.serial())
+                    || grab
+                        .previous_serial()
+                        .is_some_and(|serial| pointer.has_grab(serial)))
+        });
+        if ended {
+            self.touch.popup_grab = None;
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+    }
+
     pub(crate) fn pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
+        self.clear_ended_popup_pointer_grab(time);
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -905,16 +1038,58 @@ impl BuntState {
         pointer.frame(self);
     }
 
-    fn on_button<I: InputBackend>(&mut self, event: I::PointerButtonEvent) {
-        self.pointer_reenters(event.time_msec());
-        let _ = self.press_button(event.button_code(), event.state(), event.time_msec());
+    fn local_pointer_button(
+        &mut self,
+        button: LocalButton,
+        state: ButtonState,
+        time: u32,
+        now: std::time::Instant,
+        location: Option<Point<f64, Logical>>,
+    ) {
+        let code = button.code;
+        let pen = button.is_pen();
+        let pressed = state == ButtonState::Pressed;
+        let remote_held = self.cross_screen.has_remote_button(code);
+        let Some(edge) = self.agent_guard.human.button(button, pressed, now) else {
+            return;
+        };
+        if pressed {
+            self.shift_tap.cancel();
+            if pen {
+                // Record the pen's hold before revoking the remote lease. If both hold
+                // this button the remote release won't break the local drag.
+                self.cross_screen_preempt(crate::cross_screen::RevokeReason::TouchOverride);
+            }
+        }
+        if let Some(pos) = location {
+            self.touch.pointer_moved();
+            self.pointer_moved(pos, time);
+        }
+        if edge && !remote_held {
+            self.pointer_reenters(time);
+            let _ = self.press_button(code, state, time);
+        }
+    }
+
+    pub(crate) fn release_local_buttons(&mut self, remove: impl Fn(&LocalButton) -> bool, time: u32) {
+        self.stylus.forget(&remove);
+        let released = self.agent_guard.human.release_buttons(remove);
+        if !released.is_empty() {
+            self.note_press_cancelled();
+        }
+        for code in released {
+            if !self.cross_screen.has_remote_button(code) {
+                let _ = self.press_button(code, ButtonState::Released, time);
+            }
+        }
     }
 
     /// 터치와 마우스 동기화: 손가락을 쓴 뒤 포인터는 마지막으로 만진 자리에 있지만 앱에서 빠져 있다
     /// (touch.rs의 pointer_leaves_after_touch). 마우스를 움직이지 않고 단추를 누르거나 굴리면 먼저 그 자리의 표면에
     /// 다시 들여보내, 누르기가 아무 데도 가지 않거나 옛 자리로 가지 않게 한다. 사람의 장치에서 온 단추와 휠만 이 길로
     /// 온다(에이전트의 누르기는 press_button을 바로 부르고 그 앞에 포인터를 옮긴다)
-    fn pointer_reenters(&mut self, time: u32) {
+    pub(crate) fn pointer_reenters(&mut self, time: u32) {
+        self.clear_ended_popup_pointer_grab(time);
         // 사람이 포인터 장치를 썼다. 손가락을 뗀 뒤의 빼내기(touch.rs)를 하지 않는다
         self.touch.stop_following();
         let Some(pointer) = self.seat.get_pointer() else {
@@ -936,6 +1111,7 @@ impl BuntState {
         state: ButtonState,
         time: u32,
     ) -> Option<Serial> {
+        self.clear_ended_popup_pointer_grab(time);
         if state == ButtonState::Pressed {
             self.shift_tap.cancel();
         }
@@ -957,13 +1133,18 @@ impl BuntState {
             self.focus_at(location, serial);
         }
 
-        // 화면 키보드는 사람이 글 칸을 눌렀는지 본다(osk.rs). 터치 모드의 포인터(개발용 설정)도 손가락과 같다
-        match state {
-            ButtonState::Pressed => {
-                let surface = self.surface_under(location).map(|(surface, _)| surface);
-                self.note_press(location, surface.as_ref(), focus_before.as_ref());
+        // 화면 키보드는 터치 모드나 스타일러스 입력일 때만 포인터 클릭을 탭으로 본다.
+        // 포인터 모드(마우스/CrossScreen)에서 체크박스·슬라이더 클릭이 OSK를 띄우지 않게 한다.
+        if self.input_mode() == InputMode::Touch || self.osk.stylus_active() {
+            match state {
+                ButtonState::Pressed => {
+                    let surface = self.surface_under(location).map(|(surface, _)| surface);
+                    self.note_press(location, surface.as_ref(), focus_before.as_ref());
+                }
+                ButtonState::Released => self.note_release(location),
             }
-            ButtonState::Released => self.note_release(location),
+        } else {
+            self.note_press_cancelled();
         }
 
         pointer.button(
@@ -1016,6 +1197,7 @@ impl BuntState {
     }
 
     fn on_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {
+        self.clear_ended_popup_pointer_grab(event.time_msec());
         self.pointer_reenters(event.time_msec());
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -1134,5 +1316,37 @@ mod tests {
             shortcut_symbol(shift, state.key_get_one_sym(shift), true),
             (Keysym::Shift_L, false),
         );
+    }
+
+    #[test]
+    fn stylus_buttons_map_to_pointer_buttons() {
+        assert_eq!(map_stylus_button(BTN_STYLUS), BTN_RIGHT);
+        assert_eq!(map_stylus_button(BTN_STYLUS2), BTN_MIDDLE);
+        assert_eq!(map_stylus_button(BTN_LEFT), BTN_LEFT);
+    }
+
+    #[test]
+    fn stylus_wake_press_and_its_release_are_both_consumed() {
+        use smithay::backend::input::{
+            TabletToolCapabilities, TabletToolDescriptor, TabletToolType,
+        };
+        let mut stylus = StylusState::default();
+        let tip = LocalButton {
+            device: "digitizer".into(),
+            control: LocalControl::Pen {
+                tool: TabletToolDescriptor {
+                    tool_type: TabletToolType::Pen,
+                    hardware_serial: 1,
+                    hardware_id_wacom: 0,
+                    capabilities: TabletToolCapabilities::empty(),
+                },
+                side: None,
+            },
+            code: BTN_LEFT,
+        };
+        assert!(stylus.swallow_wake_button(tip.clone(), true, true));
+        assert!(stylus.swallow_wake_button(tip.clone(), true, false));
+        assert!(stylus.swallow_wake_button(tip.clone(), false, false));
+        assert!(!stylus.swallow_wake_button(tip, true, false));
     }
 }

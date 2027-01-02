@@ -139,6 +139,7 @@
   /* 화면 키보드 (iPadOS 키보드, keyboard/data/keyboard.css). 판은 유리(뒤를 흐린다), 글자 키는 밝고 기능 키(Shift,
    * 삭제, Return, 쪽 바꾸기)는 어둡다. 누르면 글자 키는 기능 키 색, 기능 키는 글자 키 색이 된다 */
   --osk-bg: rgba(224, 226, 231, 0.86);
+  --osk-floating-bg: rgba(230, 232, 237, 0.96);
   --osk-key: #ffffff;
   --osk-key-function: rgb(172, 177, 186);
   --osk-key-shadow: 0 1px 0 rgba(0, 0, 0, 0.3);
@@ -197,6 +198,7 @@
   --shadow-panel: 0 20px 60px rgba(0, 0, 0, 0.55);
 
   --osk-bg: rgba(43, 43, 46, 0.86);
+  --osk-floating-bg: rgba(45, 45, 49, 0.96);
   --osk-key: rgba(255, 255, 255, 0.3);
   --osk-key-function: rgba(255, 255, 255, 0.15);
   --osk-key-shadow: 0 1px 0 rgba(0, 0, 0, 0.6);

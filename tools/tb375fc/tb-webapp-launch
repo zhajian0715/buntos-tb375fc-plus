@@ -15,11 +15,7 @@ mkdir -p "$profile_dir"
 
 unset GTK_IM_MODULE QT_IM_MODULE QT_IM_MODULES SDL_IM_MODULE XMODIFIERS
 
-exec /usr/local/bin/tb-app-launch gtk "$app_id" 1800M 0 /usr/bin/chromium \
-  --ozone-platform=wayland \
-  --enable-wayland-ime \
-  --wayland-text-input-version=3 \
-  --enable-features=WaylandTextInputV3,TouchpadOverscrollHistoryNavigation \
+exec /usr/local/bin/tb-app-launch chromium "$app_id" 1800M 0 /usr/bin/chromium \
   --class="$wm_class" \
   --user-data-dir="$profile_dir" \
   --app="$url"

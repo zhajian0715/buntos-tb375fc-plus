@@ -682,7 +682,7 @@ pub struct Touch {
     /// 손가락을 쓴 뒤로 포인터를 움직이지 않았다. 그동안 포인터 자리로는 막대를 꺼내거나 붙들지 않는다
     pointer_idle: bool,
     /// 열린 팝업 메뉴의 그랩 (state.rs의 XdgShellHandler::grab). 손가락으로 그 밖을 누르면 닫는다
-    popup_grab: Option<PopupGrab<BuntState>>,
+    pub(crate) popup_grab: Option<PopupGrab<BuntState>>,
     /// 터치와 마우스 동기화: 손가락을 다 뗀 뒤 포인터를 둘 자리. 첫 손가락이 닿을 때 그 자리로 정하고 포인터를 그 아래
     /// 표면에 들여보낸다(pointer_follows_touch). 마지막 손가락을 뗀 자리로 고치고, POINTER_LEAVE_DELAY 뒤에 포인터를
     /// 그 자리로 옮겨 앱에서 빼낸다(pointer_leaves_after_touch). 그사이 사람이 포인터 장치를 쓰면(stop_following) 버린다
@@ -983,11 +983,17 @@ struct CancelGrab<D: SeatHandler> {
     seat: Seat<D>,
     /// 거둘 손가락: 손가락, 마지막 자리, 받던 표면
     fingers: Vec<(TouchSlot, Point<f64, Logical>, WlSurface)>,
+    /// 다른 앱의 남은 손가락이 있을 때 되살릴 암묵 그랩
+    restore_implicit: Option<(Serial, GrabStartData<D>, Vec<TouchSlot>)>,
     start_data: GrabStartData<D>,
 }
 
 impl<D: SeatHandler> CancelGrab<D> {
-    fn new(seat: Seat<D>, fingers: Vec<(TouchSlot, Point<f64, Logical>, WlSurface)>) -> Self {
+    fn new(
+        seat: Seat<D>,
+        fingers: Vec<(TouchSlot, Point<f64, Logical>, WlSurface)>,
+        restore_implicit: Option<(Serial, GrabStartData<D>, Vec<TouchSlot>)>,
+    ) -> Self {
         let (slot, location) = fingers
             .first()
             .map(|(slot, location, _)| (*slot, *location))
@@ -995,6 +1001,7 @@ impl<D: SeatHandler> CancelGrab<D> {
         Self {
             seat,
             fingers,
+            restore_implicit,
             // 표면이 없으므로 smithay가 사라진 표면의 그랩으로 보고 버리지 않는다
             start_data: GrabStartData {
                 focus: None,
@@ -1025,7 +1032,13 @@ where
             };
             handle.down(data, None, &event, seq);
         }
-        handle.unset_grab(self, data);
+        if let Some((serial, start_data, slots)) = self.restore_implicit.take()
+            && !slots.is_empty()
+        {
+            handle.set_grab(self, data, serial, ImplicitGrab { start_data, slots });
+        } else {
+            handle.unset_grab(self, data);
+        }
     }
 
     // 끼운 바로 뒤에 cancel을 부르므로 다른 이벤트는 오지 않는다. 와도 그대로 보낸다
@@ -1213,22 +1226,15 @@ impl BuntState {
         let Some(pos) = self.touch.follow.take() else {
             return;
         };
+        if self.input_devices.cursor_shown() {
+            return;
+        }
+        self.clear_ended_popup_pointer_grab(time);
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
         if pointer.is_grabbed() {
-            let ended_menu = self.touch.popup_grab.as_ref().is_some_and(|grab| {
-                grab.has_ended()
-                    && (pointer.has_grab(grab.serial())
-                        || grab
-                            .previous_serial()
-                            .is_some_and(|serial| pointer.has_grab(serial)))
-            });
-            if !ended_menu {
-                return;
-            }
-            self.touch.popup_grab = None;
-            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            return;
         }
         pointer.motion(
             self,
@@ -1272,8 +1278,8 @@ impl BuntState {
         pointer.frame(self);
     }
 
-    /// 터치 장치의 자리를 터치 화면의 전역 논리 좌표로 바꾼다
-    fn touch_location<I: InputBackend, E: AbsolutePositionEvent<I>>(
+    /// 터치 장치의 자리를 터치 화면의 전역 논리 좌표로 바꾼다 (스타일러스도 함께 쓴다)
+    pub(crate) fn touch_location<I: InputBackend, E: AbsolutePositionEvent<I>>(
         &self,
         event: &E,
     ) -> Option<Point<f64, Logical>> {
@@ -2128,7 +2134,35 @@ impl BuntState {
         if cancelled.is_empty() {
             return;
         }
-        let grab = CancelGrab::new(self.seat.clone(), cancelled);
+        let restore_implicit = touch
+            .with_grab(|serial, grab| grab.is::<ImplicitGrab<BuntState>>().then_some(serial))
+            .flatten()
+            .and_then(|orig_serial| {
+                let remaining: Vec<&Finger> = self
+                    .touch
+                    .fingers
+                    .iter()
+                    .filter(|finger| finger.route == Route::Client && finger.forwarded)
+                    .collect();
+                let first = remaining.first()?;
+                let slots: Vec<TouchSlot> = remaining.iter().map(|finger| finger.slot).collect();
+                if let Some(old_start) = touch.grab_start_data()
+                    && slots.contains(&old_start.slot)
+                {
+                    Some((orig_serial, old_start, slots))
+                } else {
+                    Some((
+                        first.serial,
+                        GrabStartData {
+                            focus: first.focus.clone(),
+                            slot: first.slot,
+                            location: first.position,
+                        },
+                        slots,
+                    ))
+                }
+            });
+        let grab = CancelGrab::new(self.seat.clone(), cancelled, restore_implicit);
         touch.set_grab(self, grab, SERIAL_COUNTER.next_serial());
         touch.cancel(self);
     }
@@ -3292,7 +3326,19 @@ mod tests {
 
             /// touch.rs의 cancel_fingers처럼 거둔다
             fn cancel(&mut self, fingers: Vec<(TouchSlot, Point<f64, Logical>, WlSurface)>) {
-                let grab = CancelGrab::new(self.seat.clone(), fingers);
+                let grab = CancelGrab::new(self.seat.clone(), fingers, None);
+                self.touch
+                    .set_grab(&mut self.server, grab, SERIAL_COUNTER.next_serial());
+                self.touch.cancel(&mut self.server);
+                self.pump();
+            }
+
+            fn cancel_preserving(
+                &mut self,
+                fingers: Vec<(TouchSlot, Point<f64, Logical>, WlSurface)>,
+                restore: Option<(Serial, GrabStartData<WireServer>, Vec<TouchSlot>)>,
+            ) {
+                let grab = CancelGrab::new(self.seat.clone(), fingers, restore);
                 self.touch
                     .set_grab(&mut self.server, grab, SERIAL_COUNTER.next_serial());
                 self.touch.cancel(&mut self.server);
@@ -3377,6 +3423,41 @@ mod tests {
             world.up(1);
             world.frame();
             assert_eq!(world.take(a), []);
+        }
+
+        #[test]
+        fn cancel_grab_preserves_implicit_grab_for_remaining_client_fingers() {
+            let mut world = World::new(true);
+            let (a, surface_a) = world.connect();
+            let (b, surface_b) = world.connect();
+            world.down(0, &surface_a, (10.0, 10.0));
+            let second = world.down(1, &surface_b, (500.0, 10.0));
+            world.frame();
+            world.take(a);
+            world.take(b);
+            let restore = (
+                second,
+                GrabStartData {
+                    focus: Some((surface_b.clone(), Point::default())),
+                    slot: slot(1),
+                    location: (500.0, 10.0).into(),
+                },
+                vec![slot(1)],
+            );
+            world.cancel_preserving(
+                vec![(slot(0), (10.0, 10.0).into(), surface_a.clone())],
+                Some(restore),
+            );
+            assert_eq!(world.take(a), [Cancel]);
+            assert_eq!(world.take(b), []);
+            assert!(world.touch.has_grab(second));
+            world.motion(1, (510.0, 12.0));
+            world.frame();
+            assert_eq!(world.take(b), [Motion(1), Frame]);
+            world.up(1);
+            world.frame();
+            assert_eq!(world.take(b), [Up(1), Frame]);
+            assert!(!world.touch.is_grabbed());
         }
 
         /// smithay 0.7의 기본 그랩이 하는 것. 이 시험이 깨지면 smithay가 바뀐 것이니 PerSlotGrab과 CancelGrab이 아직

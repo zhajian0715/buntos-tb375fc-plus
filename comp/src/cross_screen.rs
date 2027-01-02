@@ -199,6 +199,14 @@ pub enum CompositorIpcResponse {
     },
 }
 
+fn should_reuse_lease_timer(
+    has_timer: bool,
+    timer_wakeup: Option<Instant>,
+    new_deadline: Instant,
+) -> bool {
+    has_timer && timer_wakeup.is_some_and(|wake| wake <= new_deadline)
+}
+
 pub const fn should_forward_union_transition(
     pressed: bool,
     was_held_by_this_source: bool,
@@ -333,7 +341,9 @@ pub struct CrossScreenState {
     remote_held_xkb_keys: BTreeSet<u32>,
     remote_held_buttons: BTreeSet<u32>,
     remote_scroll_active: bool,
+    remote_screenshot_drag: bool,
     lease_deadline: Option<Instant>,
+    lease_timer_wakeup: Option<Instant>,
     lease_timer: Option<RegistrationToken>,
     latched_revoke_reason: Option<RevokeReason>,
     client_token: Option<RegistrationToken>,
@@ -364,6 +374,7 @@ impl CrossScreenState {
         !self.remote_held_xkb_keys.is_empty()
             || !self.remote_held_buttons.is_empty()
             || self.remote_scroll_active
+            || self.remote_screenshot_drag
     }
 
     pub fn has_active_video_tap(&self) -> bool { self.video_tap.is_some() }
@@ -1235,22 +1246,39 @@ impl BuntState {
         let dur = Duration::from_millis(clamped_ms);
         let deadline = Instant::now() + dur;
         self.cross_screen.lease_deadline = Some(deadline);
+        if !self.cross_screen.active {
+            if let Some(tok) = self.cross_screen.lease_timer.take() {
+                self.loop_handle.remove(tok);
+            }
+            self.cross_screen.lease_timer_wakeup = None;
+            return false;
+        }
+        // Keep the existing calloop timer whenever its next wake-up is at or before the new
+        // deadline; the callback reads `lease_deadline` and extends itself with `ToInstant`,
+        // avoiding timer remove/re-insert churn on every 100ms RenewLease heartbeat.
+        if should_reuse_lease_timer(
+            self.cross_screen.lease_timer.is_some(),
+            self.cross_screen.lease_timer_wakeup,
+            deadline,
+        ) {
+            return true;
+        }
         if let Some(tok) = self.cross_screen.lease_timer.take() {
             self.loop_handle.remove(tok);
         }
-        if !self.cross_screen.active {
-            return false;
-        }
+        self.cross_screen.lease_timer_wakeup = Some(deadline);
         match self
             .loop_handle
             .insert_source(Timer::from_duration(dur), |_, _, state| {
                 let now = Instant::now();
                 if let Some(deadline) = state.cross_screen.lease_deadline {
                     if now < deadline {
+                        state.cross_screen.lease_timer_wakeup = Some(deadline);
                         return TimeoutAction::ToInstant(deadline);
                     }
                 }
                 state.cross_screen.lease_timer = None;
+                state.cross_screen.lease_timer_wakeup = None;
                 state.cross_screen_preempt(RevokeReason::LeaseExpired);
                 TimeoutAction::Drop
             }) {
@@ -1259,6 +1287,7 @@ impl BuntState {
                 true
             }
             Err(err) => {
+                self.cross_screen.lease_timer_wakeup = None;
                 tracing::warn!("cross-screen: failed to schedule deadman timer: {}", err.error);
                 self.cross_screen_release_holds_and_deactivate(Some(RevokeReason::LeaseExpired));
                 false
@@ -1271,8 +1300,10 @@ impl BuntState {
             return;
         }
         self.shift_tap.cancel();
+        self.note_press_cancelled();
         let left_button = 0x110; // linux/input-event-codes.h: BTN_LEFT
-        if self.cross_screen.remote_held_buttons.contains(&left_button)
+        let screenshot_drag = std::mem::take(&mut self.cross_screen.remote_screenshot_drag);
+        if (screenshot_drag || self.cross_screen.remote_held_buttons.contains(&left_button))
             && !self.agent_guard.human.has_button(left_button)
         {
             self.cancel_zone_drag();
@@ -1297,7 +1328,6 @@ impl BuntState {
             for btn in buttons {
                 if !self.agent_guard.human.has_button(btn) {
                     let serial = SERIAL_COUNTER.next_serial();
-                    self.agent_guard.note_agent_serial(serial);
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -1326,6 +1356,7 @@ impl BuntState {
             self.loop_handle.remove(tok);
         }
         self.cross_screen.lease_deadline = None;
+        self.cross_screen.lease_timer_wakeup = None;
         if let Some(reason) = latch_reason {
             self.cross_screen.latched_revoke_reason = Some(reason);
         }
@@ -1337,6 +1368,7 @@ impl BuntState {
         }
         self.cross_screen.active = false;
         if self.input_devices.set_remote_pointer_active(false) {
+            self.queue_input_mode();
             self.queue_redraw_all();
         }
     }
@@ -1472,6 +1504,7 @@ impl BuntState {
                 }
                 self.cross_screen.active = true;
                 if self.input_devices.set_remote_pointer_active(true) {
+                    self.queue_input_mode();
                     self.queue_redraw_all();
                 }
                 if !self.arm_cross_screen_lease_timer(lease_ms) {
@@ -1490,6 +1523,8 @@ impl BuntState {
                     .unwrap_or_default();
                 let clamped = self.clamp_to_outputs(from, Point::from((x, y)));
                 let time = self.start_time.elapsed().as_millis() as u32;
+                self.agent_guard.human.pointer(Instant::now());
+                self.touch.pointer_moved();
                 self.pointer_moved(clamped, time);
                 let actual = self
                     .seat
@@ -1525,6 +1560,7 @@ impl BuntState {
                     }
                     self.cross_screen.active = true;
                     if self.input_devices.set_remote_pointer_active(true) {
+                        self.queue_input_mode();
                         self.queue_redraw_all();
                     }
                     if self.arm_cross_screen_lease_timer(lease_ms) {
@@ -1545,6 +1581,7 @@ impl BuntState {
                     return CompositorIpcResponse::Warped { x, y };
                 }
                 let _ = self.note_cross_screen_input_activity();
+                self.agent_guard.human.pointer(Instant::now());
                 let from = self
                     .seat
                     .get_pointer()
@@ -1552,6 +1589,7 @@ impl BuntState {
                     .unwrap_or_default();
                 let clamped = self.clamp_to_outputs(from, Point::from((x, y)));
                 let time = self.start_time.elapsed().as_millis() as u32;
+                self.touch.pointer_moved();
                 self.pointer_moved(clamped, time);
                 CompositorIpcResponse::Warped {
                     x: clamped.x,
@@ -1584,6 +1622,7 @@ impl BuntState {
                     };
                 }
                 let _ = self.note_cross_screen_input_activity();
+                self.agent_guard.human.pointer(Instant::now());
                 let from = self
                     .seat
                     .get_pointer()
@@ -1591,6 +1630,7 @@ impl BuntState {
                     .unwrap_or_default();
                 let clamped = self.clamp_to_outputs(from, Point::from((x, y)));
                 let time = self.start_time.elapsed().as_millis() as u32;
+                self.touch.pointer_moved();
                 self.pointer_moved(clamped, time);
                 let actual = self
                     .seat
@@ -1634,6 +1674,7 @@ impl BuntState {
                     };
                 }
                 let _ = self.note_cross_screen_input_activity();
+                self.agent_guard.human.pointer(Instant::now());
                 let from = self
                     .seat
                     .get_pointer()
@@ -1642,6 +1683,7 @@ impl BuntState {
                 let target = Point::from((from.x + dx, from.y + dy));
                 let clamped = self.clamp_to_outputs(from, target);
                 let time = self.start_time.elapsed().as_millis() as u32;
+                self.touch.pointer_moved();
                 self.pointer_moved(clamped, time);
                 let actual = self
                     .seat
@@ -1667,37 +1709,48 @@ impl BuntState {
                     };
                 }
                 let was_blanked = self.note_cross_screen_input_activity();
+                self.agent_guard.human.pointer(Instant::now());
                 if was_blanked && pressed {
                     return CompositorIpcResponse::Applied {
                         applied: true,
                         revoked_reason: None,
                     };
                 }
+                let time = self.start_time.elapsed().as_millis() as u32;
+                let code = button.evdev_code();
                 if pressed {
+                    self.pointer_reenters(time);
                     let loc = self
                         .seat
                         .get_pointer()
                         .map(|p| p.current_location())
                         .unwrap_or_default();
                     self.ensure_greeter_or_lock_keyboard_focus(loc);
+                } else if code == 0x110 && std::mem::take(&mut self.cross_screen.remote_screenshot_drag)
+                {
+                    let _ = self.screenshot_button(code, ButtonState::Released);
+                    return CompositorIpcResponse::Applied {
+                        applied: true,
+                        revoked_reason: None,
+                    };
                 }
-                let code = button.evdev_code();
                 let was_remote = self.cross_screen.remote_held_buttons.contains(&code);
                 let held_by_human = self.agent_guard.human.has_button(code);
                 if pressed {
-                    self.cross_screen.remote_held_buttons.insert(code);
+                    if should_forward_union_transition(true, was_remote, held_by_human) {
+                        if self.press_button(code, ButtonState::Pressed, time).is_some() {
+                            self.cross_screen.remote_held_buttons.insert(code);
+                        } else if code == 0x110 && self.screenshot_area.is_some() {
+                            self.cross_screen.remote_screenshot_drag = true;
+                        }
+                    } else if was_remote || held_by_human {
+                        self.cross_screen.remote_held_buttons.insert(code);
+                    }
                 } else {
                     self.cross_screen.remote_held_buttons.remove(&code);
-                }
-                if should_forward_union_transition(pressed, was_remote, held_by_human) {
-                    let time = self.start_time.elapsed().as_millis() as u32;
-                    let state = if pressed {
-                        ButtonState::Pressed
-                    } else {
-                        ButtonState::Released
-                    };
-                    if let Some(serial) = self.press_button(code, state, time) {
-                        self.agent_guard.note_agent_serial(serial);
+                    if should_forward_union_transition(false, was_remote, held_by_human) {
+                        self.pointer_reenters(time);
+                        let _ = self.press_button(code, ButtonState::Released, time);
                     }
                 }
                 CompositorIpcResponse::Applied {
@@ -1713,13 +1766,15 @@ impl BuntState {
                     };
                 }
                 let _ = self.note_cross_screen_input_activity();
+                self.agent_guard.human.pointer(Instant::now());
+                let time = self.start_time.elapsed().as_millis() as u32;
+                self.pointer_reenters(time);
                 let Some(pointer) = self.seat.get_pointer() else {
                     return CompositorIpcResponse::Applied {
                         applied: false,
                         revoked_reason: None,
                     };
                 };
-                let time = self.start_time.elapsed().as_millis() as u32;
                 let speed = self.pointer_prefs().scroll_speed;
                 let mut frame = AxisFrame::new(time).source(AxisSource::Finger);
                 if dx != 0.0 {
@@ -1928,5 +1983,18 @@ mod tests {
         assert!(!should_forward_union_transition(true, false, true));
         assert!(!should_forward_union_transition(false, true, true));
         assert!(should_forward_union_transition(false, true, false));
+    }
+
+    #[test]
+    fn lease_timer_is_reused_when_heartbeat_extends_deadline() {
+        let base = Instant::now();
+        let initial_wakeup = base + Duration::from_millis(500);
+        assert!(!should_reuse_lease_timer(false, None, initial_wakeup));
+        for step in 1..=20 {
+            let extended = initial_wakeup + Duration::from_millis(step * 100);
+            assert!(should_reuse_lease_timer(true, Some(initial_wakeup), extended));
+        }
+        let shorter = base + Duration::from_millis(200);
+        assert!(!should_reuse_lease_timer(true, Some(initial_wakeup), shorter));
     }
 }

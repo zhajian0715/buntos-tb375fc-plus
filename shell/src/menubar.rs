@@ -512,20 +512,38 @@ impl HoverSwitch {
             return;
         }
         popovers.push(popover.downgrade());
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape && let Some(switch) = weak.upgrade() {
+                // Escape closes the menu on purpose. Only a following pointer click
+                // needs the hover switch's reopen behavior.
+                switch.pending.take();
+                switch.switched.take();
+            }
+            glib::Propagation::Proceed
+        });
+        popover.add_controller(keys);
         let weak = Rc::downgrade(self);
         popover.connect_closed(move |popover| {
             let Some(switch) = weak.upgrade() else {
                 return;
             };
+            if switch.open_button().is_none() {
+                switch.pending.take();
+            }
             let Some((button, at)) = switch.switched.take() else {
                 return;
             };
             let same = button.popover().as_ref() == Some(popover);
-            let still_over = button.state_flags().contains(gtk::StateFlags::PRELIGHT);
+            let still_over = button.is_mapped()
+                && button.state_flags().contains(gtk::StateFlags::PRELIGHT);
             if same && still_over && at.elapsed() < REOPEN_WITHIN {
                 glib::idle_add_local_once(move || {
                     // 그사이 사람이 다른 메뉴를 열었으면 그대로 둔다
-                    let over = button.state_flags().contains(gtk::StateFlags::PRELIGHT);
+                    let over = button.is_mapped()
+                        && button.state_flags().contains(gtk::StateFlags::PRELIGHT);
                     if over && switch.open_button().is_none() {
                         button.popup();
                     }
@@ -656,10 +674,14 @@ fn menu_buttons(widget: &gtk::Widget, found: &mut Vec<gtk::MenuButton>) {
     }
 }
 
-/// 메뉴가 열린(active) 메뉴 단추. 그 아래를 모두 훑는다(앱이 넣는 항목은 상자 안에 있다)
+/// 메뉴가 열린(active && mapped popover) 메뉴 단추. 그 아래를 모두 훑는다(앱이 넣는 항목은 상자 안에 있다)
 fn open_menu_button(widget: &gtk::Widget) -> Option<gtk::MenuButton> {
     if let Some(button) = widget.downcast_ref::<gtk::MenuButton>() {
-        return button.is_active().then(|| button.clone());
+        let open = button.is_active()
+            && button
+                .popover()
+                .is_some_and(|popover| popover.is_visible() && popover.is_mapped());
+        return open.then(|| button.clone());
     }
     std::iter::successors(widget.first_child(), gtk::Widget::next_sibling)
         .find_map(|child| open_menu_button(&child))

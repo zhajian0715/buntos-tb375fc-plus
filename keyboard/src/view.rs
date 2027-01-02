@@ -94,6 +94,7 @@ pub const SCALE_LARGE: f64 = 1.20;
 const BAR_ROW: usize = 4;
 /// 기능 키 그림의 크기
 const ICON_SIZE: i32 = 22;
+const ICON_SIZE_COMPACT: i32 = 16;
 /// 미끄러져 나오고 들어가는 시간 (tokens.css의 --duration)
 const SLIDE: u32 = 200;
 
@@ -320,7 +321,6 @@ struct Inner {
     mode_label_override: RefCell<Option<String>>,
     on_next_source: RefCell<Option<Rc<dyn Fn()>>>,
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
-    on_concealed: RefCell<Option<Rc<dyn Fn()>>>,
     on_return: RefCell<Option<Rc<dyn Fn()>>>,
     on_mode_cycle: RefCell<Option<Rc<dyn Fn()>>>,
     on_size_cycle: RefCell<Option<Rc<dyn Fn()>>>,
@@ -374,7 +374,7 @@ impl Keyboard {
             wing_btn.update_property(&[gtk::accessible::Property::Label("快捷面板")]);
 
             let tuner_btn = gtk::Button::builder()
-                .label("🎛")
+                .label("⚙")
                 .css_classes(["osk-tool-btn", "osk-tuner-btn"])
                 .focusable(false)
                 .tooltip_text("形态与尺寸实时调节")
@@ -503,7 +503,7 @@ impl Keyboard {
             let mk_col = || {
                 let col = gtk::Box::builder()
                     .orientation(gtk::Orientation::Vertical)
-                    .spacing(4)
+                    .spacing(2)
                     .homogeneous(true)
                     .css_classes(["osk-palm-guard"])
                     .visible(false)
@@ -678,7 +678,6 @@ impl Keyboard {
             mode_label_override: RefCell::new(None),
             on_next_source: RefCell::default(),
             on_hide: RefCell::default(),
-            on_concealed: RefCell::default(),
             on_return: RefCell::default(),
             on_mode_cycle: RefCell::default(),
             on_size_cycle: RefCell::default(),
@@ -976,6 +975,14 @@ impl Keyboard {
         }
     }
 
+    /// The panel's minimum size is independent of the revealer's animation.
+    pub fn measure_panel(&self, requested_width: i32) -> (i32, i32) {
+        let (min_width, _, _, _) = self.0.panel.measure(gtk::Orientation::Horizontal, -1);
+        let width = requested_width.max(min_width);
+        let (min_height, _, _, _) = self.0.panel.measure(gtk::Orientation::Vertical, width);
+        (width, min_height)
+    }
+
     /// 입력 소스가 바뀌었다 (한글이면 두벌식, 그 밖은 QWERTY)
     pub fn set_script(&self, script: Script) {
         if self.0.board.borrow_mut().set_script(script) {
@@ -1140,11 +1147,6 @@ impl Keyboard {
     /// 키보드 가리기 키를 눌렀다
     pub fn connect_hide(&self, f: impl Fn() + 'static) {
         self.0.on_hide.replace(Some(Rc::new(f)));
-    }
-
-    /// 다 들어갔다 (conceal 뒤)
-    pub fn connect_concealed(&self, f: impl Fn() + 'static) {
-        self.0.on_concealed.replace(Some(Rc::new(f)));
     }
 
     /// 나오기 시작하면 참, 다 들어가면 거짓을 알린다. 잠금·로그인 화면이 그동안 내용의 여백을 줄인다(embed.rs)
@@ -1446,21 +1448,6 @@ impl Keyboard {
             });
             grip.add_controller(resize);
         }
-        let weak = Rc::downgrade(&self.0);
-        self.0
-            .revealer
-            .connect_child_revealed_notify(move |revealer| {
-                if revealer.is_child_revealed() || revealer.reveals_child() {
-                    return;
-                }
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                let concealed = inner.on_concealed.borrow().clone();
-                if let Some(concealed) = concealed {
-                    concealed();
-                }
-            });
     }
 
     /// 격자(키 격자, 단축 줄)가 받은 누르기를 손가락마다 따라간다
@@ -2320,26 +2307,36 @@ impl Inner {
         };
         match &key.face {
             Face::Text(label, hint) => {
-                if let Some(hint) = hint {
-                    face.append(
-                        &gtk::Label::builder()
-                            .label(hint.to_string())
-                            .css_classes(["osk-hint"])
-                            .accessible_role(gtk::AccessibleRole::Presentation)
-                            .build(),
-                    );
-                }
                 // 키의 이름은 칸(접근성 단추)에 단다. 글자는 접근성 트리에 따로 나오지 않는다
-                face.append(
-                    &gtk::Label::builder()
-                        .label(label)
+                let main_lbl = gtk::Label::builder()
+                    .label(label)
+                    .vexpand(true)
+                    .halign(gtk::Align::Center)
+                    .valign(gtk::Align::Center)
+                    .accessible_role(gtk::AccessibleRole::Presentation)
+                    .build();
+                if let Some(hint) = hint {
+                    let overlay = gtk::Overlay::builder()
+                        .child(&main_lbl)
+                        .hexpand(true)
                         .vexpand(true)
-                        .valign(gtk::Align::Center)
+                        .build();
+                    let hint_lbl = gtk::Label::builder()
+                        .label(hint.to_string())
+                        .css_classes(["osk-hint"])
+                        .halign(gtk::Align::End)
+                        .valign(gtk::Align::Start)
+                        .can_target(false)
                         .accessible_role(gtk::AccessibleRole::Presentation)
-                        .build(),
-                );
+                        .build();
+                    overlay.add_overlay(&hint_lbl);
+                    overlay.set_measure_overlay(&hint_lbl, false);
+                    face.append(&overlay);
+                } else {
+                    face.append(&main_lbl);
+                }
             }
-            Face::Icon(icon) => face.append(&icon_widget(*icon)),
+            Face::Icon(icon) => face.append(&icon_widget(*icon, self.mode.get() == OskMode::Floating)),
             Face::Blank => {
                 // 스페이스 막대의 입력 소스 이름. 접근성 이름은 그대로 "스페이스"다
                 if key.action == Action::Space
@@ -2371,14 +2368,14 @@ impl Inner {
 }
 
 /// 기능 키의 그림. 아이콘 테마에 없으면(개발 중 이미지 밖) 글자로 보인다
-fn icon_widget(icon: Icon) -> gtk::Widget {
+fn icon_widget(icon: Icon, compact: bool) -> gtk::Widget {
     let found = gdk::Display::default()
         .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(icon.icon_name()));
     // 키의 이름은 칸(접근성 단추)에 단다. 그림과 대체 글자는 접근성 트리에 따로 나오지 않는다
     if found {
         gtk::Image::builder()
             .icon_name(icon.icon_name())
-            .pixel_size(ICON_SIZE)
+            .pixel_size(if compact { ICON_SIZE_COMPACT } else { ICON_SIZE })
             .vexpand(true)
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build()

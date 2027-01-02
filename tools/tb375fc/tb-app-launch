@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Unified Wayland + fcitx5 (pure text-input-v3) + native gsettings proxy + 8GB RAM guard launcher for TB375FC buntOS.
-# Usage: tb-app-launch <electron|qt|tauri|gtk> <app-id> <mem-high> <heap-mb> <binary> [args...]
+# Usage: tb-app-launch <electron|chromium|qt|tauri|gtk> <app-id> <mem-high> <heap-mb> <binary> [args...]
 if [ "$#" -lt 5 ]; then
-  echo "Usage: tb-app-launch <electron|qt|tauri|gtk> <app-id> <mem-high> <heap-mb> <binary> [args...]" >&2
+  echo "Usage: tb-app-launch <electron|chromium|qt|tauri|gtk> <app-id> <mem-high> <heap-mb> <binary> [args...]" >&2
   exit 2
 fi
 
@@ -41,22 +41,64 @@ if [ -r /proc/meminfo ]; then
 fi
 
 extra_args=()
+forwarded_args=()
 case "$kind" in
-  electron)
+  electron|chromium)
     export ELECTRON_OZONE_PLATFORM_HINT="wayland"
+    merged_features=("WaylandTextInputV3" "TouchpadOverscrollHistoryNavigation")
+    has_touch_flag=0
+    while [ "$#" -gt 0 ]; do
+      arg="$1"
+      shift
+      case "$arg" in
+        --)
+          forwarded_args+=("$arg" "$@")
+          break
+          ;;
+        --enable-features=*)
+          IFS=',' read -ra tokens <<< "${arg#--enable-features=}"
+          for tok in "${tokens[@]}"; do
+            [ -n "$tok" ] || continue
+            found=0
+            for existing in "${merged_features[@]}"; do
+              if [ "$existing" = "$tok" ]; then
+                found=1
+                break
+              fi
+            done
+            if [ "$found" -eq 0 ]; then
+              merged_features+=("$tok")
+            fi
+          done
+          ;;
+        --touch-events=*)
+          has_touch_flag=1
+          forwarded_args+=("$arg")
+          ;;
+        *)
+          forwarded_args+=("$arg")
+          ;;
+      esac
+    done
+    features_csv="$(IFS=,; printf '%s' "${merged_features[*]}")"
     extra_args+=(
       "--ozone-platform=wayland"
       "--enable-wayland-ime"
       "--wayland-text-input-version=3"
-      "--enable-features=WaylandTextInputV3"
+      "--enable-features=${features_csv}"
     )
-    if [ "$heap_mb" -gt 0 ] 2>/dev/null; then
-      extra_args+=("--js-flags=--max-old-space-size=${heap_mb}")
+    if [ "$has_touch_flag" -eq 0 ]; then
+      extra_args+=("--touch-events=enabled")
     fi
-    bin_dir="$(dirname "$(readlink -f "$binary" 2>/dev/null || echo "$binary")")"
-    sandbox="${bin_dir}/chrome-sandbox"
-    if [ -e "$sandbox" ] && ! [ -u "$sandbox" ]; then
-      extra_args+=("--no-sandbox")
+    if [ "$kind" = "electron" ]; then
+      if [ "$heap_mb" -gt 0 ] 2>/dev/null; then
+        extra_args+=("--js-flags=--max-old-space-size=${heap_mb}")
+      fi
+      bin_dir="$(dirname "$(readlink -f "$binary" 2>/dev/null || echo "$binary")")"
+      sandbox="${bin_dir}/chrome-sandbox"
+      if [ -e "$sandbox" ] && ! [ -u "$sandbox" ]; then
+        extra_args+=("--no-sandbox")
+      fi
     fi
     ;;
   qt)
@@ -70,13 +112,16 @@ case "$kind" in
       # System Qt 6.11+ natively supports zwp_text_input_v3 via QT_WAYLAND_TEXT_INPUT_PROTOCOL.
       export QT_WAYLAND_TEXT_INPUT_PROTOCOL="zwp_text_input_v3"
     fi
+    forwarded_args=("$@")
     ;;
   tauri)
     export GDK_BACKEND="wayland"
     export WEBKIT_DISABLE_DMABUF_RENDERER="1"
+    forwarded_args=("$@")
     ;;
   gtk)
     export GDK_BACKEND="wayland"
+    forwarded_args=("$@")
     ;;
   *)
     echo "Unknown launcher kind: $kind" >&2
@@ -107,7 +152,7 @@ if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && \
     -p "ManagedOOMMemoryPressure=kill" \
     -p "ManagedOOMMemoryPressureLimit=85%" \
     -p "ManagedOOMMemoryPressureDurationSec=20s" \
-    -- "$binary" "${extra_args[@]}" "$@"
+    -- "$binary" "${extra_args[@]}" "${forwarded_args[@]}"
 fi
 
-exec "$binary" "${extra_args[@]}" "$@"
+exec "$binary" "${extra_args[@]}" "${forwarded_args[@]}"

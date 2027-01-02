@@ -50,7 +50,9 @@
 
 /* 쉼표·마침표 키 위의 작은 느낌표·물음표 */
 .osk-hint {
-  margin-top: var(--space-1);
+  margin-top: 2px;
+  margin-right: 4px;
+  line-height: 1;
   font-size: var(--text-footnote);
   color: var(--label-secondary);
 }
@@ -121,9 +123,30 @@
 
 /* 悬浮圆角面板（不走合成器模糊，保持清晰圆角与柔和投影） */
 .osk.floating {
+  background: var(--osk-floating-bg);
   border-radius: 18px;
   border: 1px solid var(--glass-highlight);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px var(--glass-highlight);
+}
+
+.osk.floating .osk-key {
+  margin: 2px;
+  font-size: 17px;
+}
+
+.osk.floating .osk-key.function {
+  font-size: 13px;
+}
+
+.osk.floating .osk-bar-button {
+  margin: 1px;
+  font-size: 12px;
+}
+
+.osk.floating .osk-hint {
+  margin-top: 1px;
+  margin-right: 3px;
+  font-size: 9px;
 }
 
 /* 分体模式面板透明，中央走廊直透底层应用 */
@@ -136,7 +159,7 @@
 /* 集成顶部工具栏：大小预设 / 模式切换 / 拖拽把手 / 收起 */
 .osk-toolbar {
   min-height: 36px;
-  padding: 2px 3px;
+  padding: 0 3px;
 }
 
 .osk-tool-btn {
@@ -217,7 +240,7 @@
 
 .osk-palm-key {
   min-width: 0;
-  min-height: 30px;
+  min-height: 26px;
   padding: 0 2px;
   border-radius: var(--radius-md);
   background: var(--osk-key-function);
@@ -234,8 +257,8 @@
 }
 
 .osk-nav-strip {
-  min-height: 48px;
-  padding: 2px 6px 4px;
+  min-height: 44px;
+  padding: 2px 6px;
 }
 
 .osk-nav-key {
@@ -265,9 +288,9 @@
 }
 
 .osk-nav-puck {
-  min-width: 44px;
-  min-height: 44px;
-  border-radius: 22px;
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 20px;
   background: var(--osk-key-function);
   border: 1px solid var(--glass-highlight);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
@@ -283,7 +306,8 @@
 }
 
 .osk-nav-hint {
-  font-size: 9px;
+  font-size: 8px;
+  line-height: 1;
   color: var(--label-secondary);
   opacity: 0.25;
 }

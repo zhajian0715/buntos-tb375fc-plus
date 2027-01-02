@@ -114,7 +114,7 @@ fn format_quick_paste_chip(preview: &str, max_chars: usize) -> Option<String> {
     } else {
         clean
     };
-    Some(format!("📋 {clipped}"))
+    Some(format!("❏ {clipped}"))
 }
 
 /// 레이어 이름이자 창의 접근성 이름 (comp/src/osk.rs의 KEYBOARD_NAMESPACE, agent/src/atspi.rs의 KEYBOARD_WINDOW)
@@ -1004,16 +1004,6 @@ impl Osk {
                 Osk(inner).apply_input_region();
             }
         });
-        let weak = Rc::downgrade(&self.0);
-        self.0.keyboard.connect_concealed(move || {
-            if let Some(inner) = weak.upgrade()
-                && !inner.keyboard.is_revealed()
-            {
-                inner.wing_ui.container.set_visible(false);
-                inner.tuner_ui.container.set_visible(false);
-                inner.window.set_visible(false);
-            }
-        });
     }
 
     fn wire_wing_and_tuner(&self) {
@@ -1377,8 +1367,7 @@ impl Osk {
         let Some((screen_w, screen_h)) = monitor_size(&inner.window) else {
             return;
         };
-        let (room, panel) = inner.keyboard.heights();
-        let win_w = inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w);
+        let (win_w, room, panel) = self.current_geometry(OskMode::Floating, screen_w);
         let win_h = room + panel;
         let max_left = (screen_w - win_w - FLOATING_MARGIN_X).max(FLOATING_MARGIN_X);
         let max_top = (screen_h - win_h - FLOATING_MARGIN_BOTTOM).max(FLOATING_MARGIN_TOP);
@@ -1398,8 +1387,7 @@ impl Osk {
             return;
         }
         if let Some((screen_w, screen_h)) = monitor_size(&inner.window) {
-            let (room, panel) = inner.keyboard.heights();
-            let win_w = inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w);
+            let (win_w, room, panel) = self.current_geometry(OskMode::Floating, screen_w);
             let win_h = room + panel;
             let (left, top) = inner.floating_pos.get();
             let (xr, yr) = origin_to_ratios(screen_w, screen_h, win_w, win_h, left, top);
@@ -1451,17 +1439,25 @@ impl Osk {
         });
     }
 
+    /// Use the same panel size before reveal, during animation, and after a mode change.
+    fn current_geometry(&self, mode: OskMode, screen_w: i32) -> (i32, i32, i32) {
+        let inner = &self.0;
+        let (room, panel) = inner.keyboard.heights();
+        let req_w = match mode {
+            OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
+            OskMode::Docked | OskMode::Split => screen_w,
+        };
+        let (width, min_panel) = inner.keyboard.measure_panel(req_w);
+        (width, room, panel.max(min_panel))
+    }
+
     /// Reposition ONLY the satellite shortcut wing and live tuner drawer around the stationary
     /// main keyboard rect (strict 0px main-keyboard shift guarantee).
     fn reposition_satellites_only(&self) {
         let inner = &self.0;
         let (screen_w, screen_h) = monitor_size(&inner.window).unwrap_or((1472, 920));
-        let (room, panel) = inner.keyboard.heights();
         let mode = self.effective_mode();
-        let kb_w = match mode {
-            OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
-            OskMode::Docked | OskMode::Split => screen_w,
-        };
+        let (kb_w, room, panel) = self.current_geometry(mode, screen_w);
         let (left, top) = inner.floating_pos.get();
         let kb_panel_rect = Rect {
             x: left,
@@ -1522,48 +1518,44 @@ impl Osk {
         let (screen_w, screen_h) = monitor_size(&inner.window).unwrap_or((1472, 920));
         inner.last_screen.set((screen_w, screen_h));
         inner.keyboard.set_screen_height(screen_h);
-        let (room, panel) = inner.keyboard.heights();
+        let (measured_w, room, panel) = self.current_geometry(mode, screen_w);
         let total_h = room + panel;
+        inner.keyboard.widget().set_size_request(measured_w, total_h);
 
-        let (win_w, left, top) = match mode {
+        let (left, top) = match mode {
             OskMode::Floating => {
-                let (win_w, xr, yr, auto_dodge) = {
+                let (xr, yr, auto_dodge) = {
                     let cfg = inner.tablet_cfg.borrow();
                     let (xr, yr) = if screen_w >= screen_h {
                         (cfg.keyboard.landscape_anchor_x, cfg.keyboard.landscape_anchor_y)
                     } else {
                         (cfg.keyboard.portrait_anchor_x, cfg.keyboard.portrait_anchor_y)
                     };
-                    (
-                        cfg.keyboard.pod_width_px(screen_w),
-                        xr,
-                        yr,
-                        cfg.keyboard.cursor_auto_dodge,
-                    )
+                    (xr, yr, cfg.keyboard.cursor_auto_dodge)
                 };
                 let (left, mut top) =
-                    floating_origin(screen_w, screen_h, win_w, total_h, xr, yr);
+                    floating_origin(screen_w, screen_h, measured_w, total_h, xr, yr);
                 if auto_dodge && let Some(cursor) = inner.cursor_rect.get() {
                     let kb_rect = Rect {
                         x: left,
                         y: top,
-                        w: win_w,
+                        w: measured_w,
                         h: total_h,
                     };
                     top = cursor_dodge_top(screen_h, kb_rect, cursor);
                 }
-                (win_w, left, top)
+                (left, top)
             }
             OskMode::Docked | OskMode::Split => {
                 let top = (screen_h - total_h).max(0);
-                (screen_w, 0, top)
+                (0, top)
             }
         };
 
         inner.floating_pos.set((left, top));
-        let kb = inner.keyboard.widget();
-        kb.set_size_request(win_w, total_h);
-        inner.canvas.move_(kb, f64::from(left), f64::from(top));
+        inner
+            .canvas
+            .move_(inner.keyboard.widget(), f64::from(left), f64::from(top));
 
         inner
             .compositor
@@ -1618,17 +1610,11 @@ impl Osk {
         };
         let region = gtk::cairo::Region::create();
         if inner.keyboard.is_revealed() {
-            let (room, panel) = inner.keyboard.heights();
             let (dx, dy) = inner.window.surface_transform();
             let mode = self.effective_mode();
             let (left, top) = inner.floating_pos.get();
             let (screen_w, _) = monitor_size(&inner.window).unwrap_or((1472, 920));
-            let target_w = match mode {
-                OskMode::Floating => inner.tablet_cfg.borrow().keyboard.pod_width_px(screen_w),
-                OskMode::Docked | OskMode::Split => screen_w,
-            };
-            let effective_w = target_w.max(inner.keyboard.widget().width());
-            let effective_panel = panel.max((inner.keyboard.widget().height() - room).max(0));
+            let (width, room, panel) = self.current_geometry(mode, screen_w);
             let layout = inner.last_layout.get();
             let wing = layout.and_then(|l| l.wing).map(|r| Rect {
                 x: r.x + dx.floor() as i32,
@@ -1647,8 +1633,8 @@ impl Osk {
                 dx.floor() as i32 + left,
                 dy.floor() as i32 + top,
                 room,
-                effective_w,
-                effective_panel,
+                width,
+                panel,
                 inner.keyboard.split_gap_ratios(),
                 inner.keyboard.is_candidates_expanded(),
                 inner.keyboard.candidate_sheet_top(),
@@ -1974,7 +1960,8 @@ impl Osk {
         self.sync_quick_paste();
         self.apply_input_region();
         let mode = self.effective_mode();
-        let (fill, centered) = insets_for(mode, inner.keyboard.heights().1);
+        let (_, _, panel) = self.current_geometry(mode, inner.last_screen.get().0);
+        let (fill, centered) = insets_for(mode, panel);
         set_insets(fill, centered);
         self.notify_visibility(true);
     }
@@ -2007,6 +1994,9 @@ impl Osk {
         if !inner.keyboard.is_revealed() {
             return;
         }
+        // Removing the layer releases its input and docked space immediately. A hidden layer
+        // may stop receiving frame callbacks before the revealer finishes an animation.
+        inner.window.set_visible(false);
         inner.keyboard.conceal();
         inner.compositor.show_candidates(false);
         self.read_every(READ_TOUCH);
@@ -2074,7 +2064,7 @@ fn build_tuner_ui() -> TunerUi {
         .visible(false)
         .build();
     let title = gtk::Label::builder()
-        .label("🎛 键盘形态与尺寸实时调节")
+        .label("⚙ 键盘形态与尺寸实时调节")
         .css_classes(["osk-tuner-title"])
         .xalign(0.0)
         .build();
@@ -2498,11 +2488,11 @@ mod tests {
         assert_eq!(format_quick_paste_chip("  \n\t ", 18), None);
         assert_eq!(
             format_quick_paste_chip("hello\n  world\u{7}", 18).as_deref(),
-            Some("📋 hello world")
+            Some("❏ hello world")
         );
         let cjk = "这是一段很长的剪贴板测试文本内容用于验证截断";
         let formatted = format_quick_paste_chip(cjk, 8).unwrap();
-        assert!(formatted.starts_with("📋 "));
+        assert!(formatted.starts_with("❏ "));
         assert!(formatted.ends_with('…'));
         assert_eq!(formatted.chars().count(), 10);
     }

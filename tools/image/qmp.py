@@ -92,6 +92,7 @@ class Qmp:
         return x * ABS_MAX // (width - 1), y * ABS_MAX // (height - 1)
 
     def move(self, x, y):
+        self.ready_buttons()
         x, y = self.absolute(x, y)
         events = [
             {"type": "abs", "data": {"axis": "x", "value": x}},
@@ -106,7 +107,11 @@ class Qmp:
         if self.buttons_ready:
             return
         self.buttons_ready = True
-        tablet = next((mouse for mouse in self.command("query-mice") if mouse.get("absolute")), None)
+        mice = [mouse for mouse in self.command("query-mice") if mouse.get("absolute")]
+        tablet = next(
+            (mouse for mouse in mice if "multitouch" not in mouse.get("name", "").lower()),
+            mice[0] if mice else None,
+        )
         if tablet is not None:
             self.command("human-monitor-command", **{"command-line": f"mouse_set {tablet['index']}"})
 

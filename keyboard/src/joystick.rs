@@ -350,8 +350,12 @@ impl NavPuck {
             .css_classes(["osk-nav-puck"])
             .focusable(false)
             .build();
-        puck.set_size_request(44, 44);
+        puck.set_size_request(40, 40);
         puck.update_property(&[gtk::accessible::Property::Label("触屏方向摇杆")]);
+
+        let base = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        base.set_size_request(40, 40);
+        puck.set_child(Some(&base));
 
         // Directional light-hint overlay (subtle ↑↓←→ visible on touch-down)
         let hints = gtk::Grid::builder()
@@ -372,7 +376,8 @@ impl NavPuck {
         hints.attach(&mk_hint("←", "hint-left"), 0, 1, 1, 1);
         hints.attach(&mk_hint("→", "hint-right"), 2, 1, 1, 1);
         hints.attach(&mk_hint("↓", "hint-down"), 1, 2, 1, 1);
-        puck.set_child(Some(&hints));
+        puck.add_overlay(&hints);
+        puck.set_measure_overlay(&hints, false);
 
         let nub = gtk::Label::builder()
             .label("●")
@@ -383,6 +388,7 @@ impl NavPuck {
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
         puck.add_overlay(&nub);
+        puck.set_measure_overlay(&nub, false);
 
         container.append(&mode_btn);
         container.append(&puck);
@@ -437,7 +443,7 @@ impl NavPuck {
                 self.0.puck.remove_css_class("scroll-mode");
             }
             JoystickMode::Scroll => {
-                self.0.mode_btn.set_label("🖱");
+                self.0.mode_btn.set_label("⇅");
                 self.0.mode_btn.add_css_class("active");
                 self.0.puck.add_css_class("scroll-mode");
             }

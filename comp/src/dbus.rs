@@ -3115,7 +3115,9 @@ mod tests {
                 .arg(format!("--address=unix:path={}", socket.display()))
                 .spawn()
                 .unwrap();
-            until("the bus socket", || socket.exists().then_some(()));
+            until("the bus to accept connections", || {
+                std::os::unix::net::UnixStream::connect(socket).ok()
+            });
             Self(child)
         }
     }

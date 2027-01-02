@@ -2137,7 +2137,7 @@ popover.drop-in > contents {
 .osk-satellite-wing,
 .osk-tuner-panel {
   border-radius: var(--radius-xl);
-  background: var(--glass-strong);
+  background: var(--osk-floating-bg);
   border: 1px solid var(--glass-highlight);
   box-shadow: var(--shadow-menu), 0 0 0 1px var(--glass-outline);
   color: var(--label);

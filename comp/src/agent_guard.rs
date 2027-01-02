@@ -22,7 +22,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smithay::{reexports::calloop::RegistrationToken, utils::Serial};
+use smithay::{
+    backend::input::TabletToolDescriptor, reexports::calloop::RegistrationToken, utils::Serial,
+};
 
 use crate::dbus::Refused;
 
@@ -34,6 +36,33 @@ pub const ACTIVE_FOR: Duration = Duration::from_secs(5);
 const AGENT_SERIALS: usize = 512;
 /// AI 이름(ReportAgentActivity의 client)의 최대 글자 수. 메뉴 막대에 보인다
 const CLIENT_CHARS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalButton {
+    pub(crate) device: String,
+    pub(crate) control: LocalControl,
+    pub(crate) code: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalControl {
+    Pointer,
+    Pen {
+        tool: TabletToolDescriptor,
+        side: Option<u32>,
+    },
+}
+
+impl LocalButton {
+    pub(crate) fn is_pen(&self) -> bool {
+        matches!(self.control, LocalControl::Pen { .. })
+    }
+
+    pub(crate) fn belongs_to_pen(&self, device: &str, tool: &TabletToolDescriptor) -> bool {
+        self.device == device
+            && matches!(&self.control, LocalControl::Pen { tool: held, .. } if held == tool)
+    }
+}
 
 /// 사람의 실제 입력 기록. 에이전트의 입력은 이것을 바꾸지 않는다
 #[derive(Debug, Default)]
@@ -48,8 +77,8 @@ pub struct HumanInput {
     last_click: Option<Instant>,
     /// 누르고 있는 키 (xkb 키 코드)
     keys: Vec<u32>,
-    /// 누르고 있는 포인터 단추 (linux 단추 번호)
-    buttons: Vec<u32>,
+    /// Physical sources may hold the same logical pointer button simultaneously.
+    buttons: Vec<LocalButton>,
 }
 
 impl HumanInput {
@@ -72,22 +101,56 @@ impl HumanInput {
         self.last_press = Some((now, typed));
     }
 
+    /// CrossScreen 원격 키보드 입력의 시각만 기록한다. `self.keys`는 로컬 물리 evdev 홀드 전용이므로
+    /// 합집합(union) 해제 판정을 깨뜨리지 않도록 건드리지 않는다.
+    pub fn remote_key(&mut self, pressed: bool, typed: bool, now: Instant) {
+        self.last_key = Some(now);
+        if pressed {
+            self.last_press = Some((now, typed));
+        }
+    }
+
     /// 포인터 움직임, 휠, 손가락 움직임과 떼기
     pub fn pointer(&mut self, now: Instant) {
         self.last_pointer = Some(now);
     }
 
-    /// 포인터 단추 하나
-    pub fn button(&mut self, button: u32, pressed: bool, now: Instant) {
+    /// A real physical transition returns whether it was the first press or last release.
+    pub(crate) fn button(
+        &mut self,
+        button: LocalButton,
+        pressed: bool,
+        now: Instant,
+    ) -> Option<bool> {
         self.last_pointer = Some(now);
+        let index = self.buttons.iter().position(|held| held == &button);
         if pressed {
-            if !self.buttons.contains(&button) {
-                self.buttons.push(button);
+            if index.is_some() {
+                return None;
             }
+            let first = !self.has_button(button.code);
+            self.buttons.push(button);
             self.last_click = Some(now);
+            Some(first)
         } else {
-            self.buttons.retain(|held| *held != button);
+            self.buttons.swap_remove(index?);
+            Some(!self.has_button(button.code))
         }
+    }
+
+    pub(crate) fn release_buttons(&mut self, remove: impl Fn(&LocalButton) -> bool) -> Vec<u32> {
+        let mut released = Vec::new();
+        self.buttons.retain(|held| {
+            if !remove(held) {
+                return true;
+            }
+            if !released.contains(&held.code) {
+                released.push(held.code);
+            }
+            false
+        });
+        released.retain(|code| !self.has_button(*code));
+        released
     }
 
     /// 손가락이 닿았다
@@ -116,7 +179,7 @@ impl HumanInput {
     }
 
     pub fn has_button(&self, button: u32) -> bool {
-        self.buttons.contains(&button)
+        self.buttons.iter().any(|held| held.code == button)
     }
 
     pub fn has_any_button(&self) -> bool {
@@ -370,6 +433,58 @@ fn ceil_millis(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::backend::input::{TabletToolCapabilities, TabletToolType};
+
+    fn mouse(code: u32) -> LocalButton {
+        LocalButton {
+            device: "mouse".into(),
+            control: LocalControl::Pointer,
+            code,
+        }
+    }
+
+    fn pen(code: u32) -> LocalButton {
+        LocalButton {
+            device: "pen".into(),
+            control: LocalControl::Pen {
+                tool: TabletToolDescriptor {
+                    tool_type: TabletToolType::Pen,
+                    hardware_serial: 1,
+                    hardware_id_wacom: 0,
+                    capabilities: TabletToolCapabilities::empty(),
+                },
+                side: None,
+            },
+            code,
+        }
+    }
+
+    #[test]
+    fn pen_and_mouse_share_only_the_first_press_and_last_release() {
+        let mut human = HumanInput::default();
+        let now = Instant::now();
+        assert_eq!(human.button(mouse(272), true, now), Some(true));
+        assert_eq!(human.button(pen(272), true, now), Some(false));
+        assert_eq!(human.button(pen(272), true, now), None);
+        assert_eq!(human.button(mouse(272), false, now), Some(false));
+        assert!(human.has_any_button());
+        assert_eq!(human.button(pen(272), false, now), Some(true));
+        assert_eq!(human.button(pen(272), false, now), None);
+        assert!(!human.has_any_button());
+    }
+
+    #[test]
+    fn removing_a_pen_releases_only_buttons_without_another_holder() {
+        let mut human = HumanInput::default();
+        let now = Instant::now();
+        assert_eq!(human.button(mouse(272), true, now), Some(true));
+        assert_eq!(human.button(pen(272), true, now), Some(false));
+        assert_eq!(human.button(pen(273), true, now), Some(true));
+        assert_eq!(human.release_buttons(LocalButton::is_pen), [273]);
+        assert!(human.has_button(272));
+        assert_eq!(human.release_buttons(|_| true), [272]);
+        assert!(!human.has_any_button());
+    }
 
     fn guard() -> (AgentGuard, Instant) {
         (AgentGuard::new(DEFAULT_YIELD_MS), Instant::now())
@@ -466,12 +581,12 @@ mod tests {
         );
         let late = after(start, 5000);
         assert_eq!(guard.admit(Touches::POINTER, IDLE, late), Ok(()));
-        guard.human.button(272, true, late);
+        let _ = guard.human.button(mouse(272), true, late);
         assert_eq!(
             guard.admit(Touches::POINTER, IDLE, after(start, 9000)),
             Err(Refused::UserActive { retry_ms: 1500 })
         );
-        guard.human.button(272, false, after(start, 9000));
+        let _ = guard.human.button(mouse(272), false, after(start, 9000));
         assert_eq!(
             guard.admit(Touches::POINTER, IDLE, after(start, 10_500)),
             Ok(())
@@ -574,8 +689,8 @@ mod tests {
         guard.human.tapped(true, after(start, 3000));
         assert!(guard.human_typing(after(start, 3100)));
         // 그 뒤 사람이 단추를 눌렀다 (Dock에서 앱을 열었다)
-        guard.human.button(272, true, after(start, 3200));
-        guard.human.button(272, false, after(start, 3250));
+        let _ = guard.human.button(mouse(272), true, after(start, 3200));
+        let _ = guard.human.button(mouse(272), false, after(start, 3250));
         assert!(!guard.human_typing(after(start, 3300)));
         // 손가락도 같다
         guard.human.key(38, true, true, after(start, 4000));
@@ -650,7 +765,7 @@ mod tests {
     fn losing_the_session_forgets_held_keys_and_buttons() {
         let (mut guard, start) = guard();
         guard.human.key(37, true, true, start);
-        guard.human.button(272, true, start);
+        let _ = guard.human.button(mouse(272), true, start);
         guard.human.release_all();
         let late = after(start, 2000);
         assert_eq!(guard.admit(Touches::FOCUS, IDLE, late), Ok(()));
@@ -762,5 +877,16 @@ mod tests {
             kept.last().copied(),
             Some(Serial::from(AGENT_SERIALS as u32 + 9))
         );
+    }
+
+    #[test]
+    fn remote_key_marks_human_activity_without_polluting_local_evdev_holds() {
+        let now = Instant::now();
+        let mut human = HumanInput::default();
+        human.remote_key(true, true, now);
+        assert!(human.active_within(Duration::from_millis(500), now));
+        assert!(!human.has_any_key());
+        assert!(!human.has_key(38));
+        assert!(!human.has_any_button());
     }
 }

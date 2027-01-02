@@ -137,6 +137,9 @@ const ACTIVE_RE_TAP_SETTLE: Duration = Duration::from_millis(55);
 /// 창 위쪽 제목 줄(닫기·최대화·끌기 영역) 높이. 조용한 재터치 판정에서 제목 줄 누르기는 제외한다
 const TITLEBAR_GUARD_Y: f64 = 36.0;
 const UNFOCUSED_CURSOR_ABOVE_GUARD: i32 = 48;
+/// 이미 포커스된 앱에서 프로토콜 enable 없이 발생한 조용한 재터치가 활성 글 커서 줄에서 이만큼 벗어나면
+/// (체크박스·툴바·슬라이더 클릭 등) OSK를 다시 띄우지 않는다
+const QUIET_RETAP_Y_MARGIN: i32 = 56;
 
 /// 터치 떼기(wl_touch.up) 직후 비동기로 text-input-v3를 켜는 툴킷인지. 네이티브 GTK4 앱(org.buntos.*, org.gnome.*)은
 /// 누르는 동안(touch_down) 곧바로 켜고, 뗀 뒤 켜는 것은 탭 전환 뒤 검색 칸 자동 포커스일 수 있으므로 커서 위치를 본다.
@@ -149,6 +152,22 @@ fn trusts_fast_enable(app_id: &str) -> bool {
 fn prefers_explicit_enable_protocol(app_id: &str) -> bool {
     let id = app_id.to_ascii_lowercase();
     id.starts_with("org.buntos.") || id.starts_with("org.gnome.") || id.starts_with("firefox")
+}
+
+fn quiet_retap_y_allowed(
+    start_y: f64,
+    brought_focus: bool,
+    cursor_rect: Rectangle<i32, Logical>,
+) -> bool {
+    if cursor_rect.size.h <= 0 {
+        return true;
+    }
+    if brought_focus {
+        start_y >= f64::from(cursor_rect.loc.y - UNFOCUSED_CURSOR_ABOVE_GUARD)
+    } else {
+        start_y >= f64::from(cursor_rect.loc.y - QUIET_RETAP_Y_MARGIN)
+            && start_y <= f64::from(cursor_rect.loc.y + cursor_rect.size.h + QUIET_RETAP_Y_MARGIN)
+    }
 }
 
 /// 화면 키보드의 키 하나. 글자는 지금 키 배열(us)에 있는 것만 친다. 한글 자모는 셸이 두벌식 자리의 라틴 글자로
@@ -751,6 +770,10 @@ impl OskState {
 
     pub(crate) fn blur_enabled(&self) -> bool {
         self.presentation.blur
+    }
+
+    pub(crate) fn stylus_active(&self) -> bool {
+        self.stylus_active
     }
 
     pub(crate) fn set_quick_paste_selection(
@@ -1968,10 +1991,9 @@ impl BuntState {
                 return;
             }
         }
-        if brought_focus
-            && let Some((cursor_root, rect)) = &self.osk.last_cursor
+        if let Some((cursor_root, rect)) = &self.osk.last_cursor
             && cursor_root == &root
-            && start.y < f64::from(rect.loc.y - UNFOCUSED_CURSOR_ABOVE_GUARD)
+            && !quiet_retap_y_allowed(start.y, brought_focus, *rect)
         {
             return;
         }
@@ -3121,5 +3143,19 @@ mod tests {
         assert!(!validate_commit_text(&too_long, true));
         let exact = "a".repeat(MAX_COMMIT_TEXT_BYTES);
         assert!(validate_commit_text(&exact, true));
+    }
+
+    #[test]
+    fn quiet_retap_on_distant_checkbox_does_not_summon_osk() {
+        let cursor = Rectangle::new((100, 120).into(), (2, 24).into());
+        // Already-focused window: tapping the same input line stays allowed; tapping a checkbox far below is blocked.
+        assert!(quiet_retap_y_allowed(130.0, false, cursor));
+        assert!(quiet_retap_y_allowed(120.0 + 24.0 + f64::from(QUIET_RETAP_Y_MARGIN), false, cursor));
+        assert!(!quiet_retap_y_allowed(360.0, false, cursor));
+        assert!(!quiet_retap_y_allowed(40.0, false, cursor));
+        // Unfocused window: keep existing above-cursor guard.
+        assert!(!quiet_retap_y_allowed(60.0, true, cursor));
+        assert!(quiet_retap_y_allowed(130.0, true, cursor));
+        assert!(quiet_retap_y_allowed(360.0, true, cursor));
     }
 }

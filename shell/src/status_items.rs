@@ -447,6 +447,16 @@ fn action_name(id: i32) -> String {
 /// GetLayout의 자식 항목들을 model에 넣고, 누를 수 있는 항목마다 (dbusmenu id, 켜짐)을 `items`에
 /// 더한다. 구분선이 나오면 새 묶음(section)을 열고, 하위 메뉴는 그 안으로 들어간다
 fn fill_model(model: &gio::Menu, children: &[glib::Variant], items: &mut Vec<(i32, bool)>) {
+    let mut seen_submenus = std::collections::HashMap::new();
+    fill_model_inner(model, children, items, &mut seen_submenus);
+}
+
+fn fill_model_inner(
+    model: &gio::Menu,
+    children: &[glib::Variant],
+    items: &mut Vec<(i32, bool)>,
+    seen_submenus: &mut std::collections::HashMap<String, usize>,
+) {
     let mut section = gio::Menu::new();
     for child in children {
         // 자식(av)은 glib-rs가 Vec<Variant>로 읽을 때 상자(v)를 이미 벗겼다(FromVariant for Variant). 한 번 더
@@ -482,8 +492,20 @@ fn fill_model(model: &gio::Menu, children: &[glib::Variant], items: &mut Vec<(i3
         }
         if text("children-display").as_deref() == Some("submenu") {
             let submenu = gio::Menu::new();
-            fill_model(&submenu, &grandchildren, items);
-            section.append_submenu(Some(&label), &submenu);
+            fill_model_inner(&submenu, &grandchildren, items, seen_submenus);
+            let base_label = if label.is_empty() {
+                format!("submenu-{}", id.unsigned_abs())
+            } else {
+                label
+            };
+            let count = seen_submenus.entry(base_label.clone()).or_insert(0);
+            let unique_label = if *count == 0 {
+                base_label
+            } else {
+                format!("{base_label}{}", "\u{200B}".repeat(*count))
+            };
+            *count += 1;
+            section.append_submenu(Some(&unique_label), &submenu);
             continue;
         }
         items.push((id, flag("enabled", true)));
@@ -792,5 +814,46 @@ mod tests {
         );
         // 누를 수 있는 항목마다 동작이 하나다. 꺼진 항목은 꺼진 동작이다
         assert_eq!(items, [(1, true), (4, false), (6, true)]);
+    }
+
+    #[test]
+    fn duplicate_submenu_labels_get_unique_stack_names() {
+        let text = |value: &str| value.to_variant();
+        let root = entry(
+            0,
+            &[("children-display", text("submenu"))],
+            &[
+                entry(
+                    1,
+                    &[
+                        ("label", text("桌宠")),
+                        ("children-display", text("submenu")),
+                    ],
+                    &[entry(2, &[("label", text("显示"))], &[])],
+                ),
+                entry(
+                    3,
+                    &[
+                        ("label", text("桌宠")),
+                        ("children-display", text("submenu")),
+                    ],
+                    &[entry(4, &[("label", text("隐藏"))], &[])],
+                ),
+            ],
+        );
+        let reply = glib::Variant::tuple_from_iter([1u32.to_variant(), root]);
+        let layout = reply.child_value(1).get::<Layout>().unwrap();
+        let model = gio::Menu::new();
+        let mut items = Vec::new();
+        fill_model(&model, &layout.2, &mut items);
+
+        let sec = sections(&model);
+        assert_eq!(sec.len(), 1);
+        assert_eq!(sec[0].len(), 2);
+        let (first_label, _) = &sec[0][0];
+        let (second_label, _) = &sec[0][1];
+        assert_ne!(first_label, second_label);
+        assert_eq!(first_label.trim_end_matches('\u{200B}'), "桌宠");
+        assert_eq!(second_label.trim_end_matches('\u{200B}'), "桌宠");
     }
 }
