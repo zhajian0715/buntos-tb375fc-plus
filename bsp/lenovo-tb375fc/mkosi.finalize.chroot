@@ -1,0 +1,13 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 buntOS contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+# The common post-install step records base packages before the tablet's package
+# removals. Record the installed set again so user-installed packages stay removable.
+base=/usr/share/buntos/base-packages
+[[ -f "$base" ]] || exit 0
+dpkg-query --show --showformat='${db:Status-Status}\t${Package}\n' \
+	| awk '$1 == "installed" { print $2 }' \
+	| sort -u >"$base"
+chmod 0644 "$base"

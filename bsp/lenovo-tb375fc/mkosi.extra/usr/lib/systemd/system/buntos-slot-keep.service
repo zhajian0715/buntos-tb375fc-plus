@@ -9,7 +9,8 @@
 Description=Give slot _b its boot retries back after a good boot
 # 루트가 일찍 올라와 파티션 링크보다 multi-user.target이 먼저 온다. 경로 조건으로 보면 건너뛴다
 Requires=dev-disk-by\x2dpartlabel-misc.device
-After=dev-disk-by\x2dpartlabel-misc.device multi-user.target buntos-charging.service
+# Ordering only: charging-only boots must not start Wi-Fi.
+After=dev-disk-by\x2dpartlabel-misc.device multi-user.target buntos-charging.service buntos-wifi-boot-kick.service
 
 [Service]
 Type=oneshot

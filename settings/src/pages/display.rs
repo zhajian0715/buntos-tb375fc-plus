@@ -955,7 +955,9 @@ impl DisplayPage {
                 &tr.get_with("display-mirror-size", &name_args(source)),
             ));
         } else if output.scales.len() > 1 {
-            list.append(&widgets::info_row(&tr.get("display-size"), ""));
+            if output.scales.len() <= 5 {
+                list.append(&widgets::info_row(&tr.get("display-size"), ""));
+            }
             list.append(&self.scale_row(tr, output));
         }
     }
@@ -1141,6 +1143,35 @@ impl DisplayPage {
             args.set("percent", (scale * 100.0).round() as i64);
             tr.get_with("display-looks-like", &args)
         };
+        if scales.len() > 5 {
+            let labels: Vec<_> = scales
+                .iter()
+                .map(|&scale| {
+                    let label = looks_like(scale);
+                    if (scale - output.preferred_scale).abs() < 0.01 {
+                        format!("{label} · {}", tr.get("display-default"))
+                    } else {
+                        label
+                    }
+                })
+                .collect();
+            let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+            let dropdown = gtk::DropDown::from_strings(&labels);
+            if let Some(index) = scales
+                .iter()
+                .position(|scale| (scale - output.scale).abs() < 0.01)
+            {
+                dropdown.set_selected(index as u32);
+            }
+            let page = self.clone();
+            let name = output.name.clone();
+            dropdown.connect_selected_notify(move |dropdown| {
+                if let Some(scale) = scales.get(dropdown.selected() as usize) {
+                    page.set_scale(&name, *scale);
+                }
+            });
+            return widgets::row(&tr.get("display-size"), &dropdown);
+        }
         let summary = gtk::Label::builder()
             .label(looks_like(output.scale))
             .css_classes(["row-subtitle"])

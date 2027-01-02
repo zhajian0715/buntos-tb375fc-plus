@@ -1,21 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Dedicated Wayland Chromium WebApp launcher for BOS / Group OA on TB375FC buntOS.
-if [ "$#" -lt 3 ]; then
+# Open the BOS and Company OA shortcuts in the installed Firefox ESR browser.
+# Keep accepting the legacy window-class argument in existing desktop entries.
+if [ "$#" -ne 3 ]; then
   echo "Usage: tb-webapp-launch <app-id> <wm-class> <url>" >&2
   exit 2
 fi
 
 app_id="$1"
-wm_class="$2"
 url="$3"
-profile_dir="${HOME}/.local/share/tb-webapps/${app_id}"
-mkdir -p "$profile_dir"
 
-unset GTK_IM_MODULE QT_IM_MODULE QT_IM_MODULES SDL_IM_MODULE XMODIFIERS
-
-exec /usr/local/bin/tb-app-launch chromium "$app_id" 1800M 0 /usr/bin/chromium \
-  --class="$wm_class" \
-  --user-data-dir="$profile_dir" \
-  --app="$url"
+exec /usr/local/bin/tb-app-launch gtk "$app_id" 1800M 0 /usr/bin/firefox-esr \
+  --new-window "$url"

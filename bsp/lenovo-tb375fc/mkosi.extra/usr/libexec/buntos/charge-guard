@@ -16,13 +16,13 @@ stop() {
 	echo "$m" >>"$L"
 	echo "buntos-charge: $m" >/dev/kmsg
 	echo inhibit-charge >"$C/charge_behaviour" 2>>"$L"
-	sync
+	# Flush the emergency entry after inhibiting charging without flushing other workloads.
+	sync -d "$L"
 	[ -z "$once" ] || echo "$m"
 }
 check() {
 	line=$(/usr/libexec/buntos/charge-status)
 	echo "$line" >>"$L"
-	sync
 	bat=$(cat "$G/temp" 2>/dev/null)
 	raw=$(echo "$line" | grep -o 'raw=[0-9]*' | cut -d= -f2)
 	# 0은 못 읽은 것이다
