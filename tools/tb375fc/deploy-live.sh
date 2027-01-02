@@ -98,6 +98,11 @@ TB_OVERLAY="${REPO_ROOT}/bsp/lenovo-tb375fc/mkosi.extra"
 STYLUS_RULE="/usr/lib/udev/rules.d/70-buntos-tb375fc-internal-input.rules"
 PACKAGEKIT_RULE="/usr/share/polkit-1/rules.d/49-buntos-packagekit.rules"
 
+RELEASE_BINS=(bunt-comp bunt-shell bunt-settings buntd-agent)
+if [ "$RELOAD_COMP" -eq 1 ]; then
+  RELEASE_BINS+=(bunt-greeter bunt-lock)
+fi
+
 REQUIRED_FILES=(
   "${REPO_ROOT}/tools/tb375fc/tb-webapp-launch"
   "${REPO_ROOT}/tools/tb375fc/90-buntos-mozilla-wayland.sh"
@@ -145,7 +150,7 @@ mkdir -p "${STAGE_DIR}/payload/bin" \
 
 echo "[1/5] Preparing stripped aarch64 release binaries & staging payload..."
 if [ "$(uname -s)" = "Darwin" ]; then
-  for bin in bunt-comp bunt-shell bunt-settings buntd-agent; do
+  for bin in "${RELEASE_BINS[@]}"; do
     limactl shell "$LIMA_VM" -- bash -c '
       set -euo pipefail
       src="$1"
@@ -159,7 +164,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     chmod 0755 "${STAGE_DIR}/payload/bin/${bin}"
   done
 else
-  for bin in bunt-comp bunt-shell bunt-settings buntd-agent; do
+  for bin in "${RELEASE_BINS[@]}"; do
     src="${LIMA_RELEASE_DIR}/${bin}"
     [ -x "$src" ] || { echo "Missing binary: $src" >&2; exit 1; }
     cp -f "$src" "${STAGE_DIR}/payload/bin/${bin}"
@@ -179,13 +184,13 @@ rm -rf "${STAGE_DIR}/payload/libexec/__pycache__" "${STAGE_DIR}/payload/tools/__
 
 # Verify every staged binary is a valid non-empty AArch64 ELF (e_machine == 0xB7 == 183)
 # and record SHA-256 digests for post-deploy verification.
-python3 - "${STAGE_DIR}/payload" <<'PY'
+python3 - "${STAGE_DIR}/payload" "${RELEASE_BINS[@]}" <<'PY'
 import hashlib, os, struct, sys
 
 payload = sys.argv[1]
 digests = {}
 
-for name in ("bunt-comp", "bunt-shell", "bunt-settings", "buntd-agent"):
+for name in sys.argv[2:]:
     p = os.path.join(payload, "bin", name)
     st = os.stat(p)
     if st.st_size < 1024 * 1024:
@@ -217,6 +222,8 @@ with open(os.path.join(payload, "digests.env"), "w", encoding="utf-8") as out:
     out.write(f"EXPECTED_SHELL_SHA='{digests['bunt-shell']}'\n")
     out.write(f"EXPECTED_SETTINGS_SHA='{digests['bunt-settings']}'\n")
     out.write(f"EXPECTED_AGENT_SHA='{digests['buntd-agent']}'\n")
+    out.write(f"EXPECTED_GREETER_SHA='{digests.get('bunt-greeter', '')}'\n")
+    out.write(f"EXPECTED_LOCK_SHA='{digests.get('bunt-lock', '')}'\n")
     out.write(f"EXPECTED_AB_SHA='{digests['auto-brightness']}'\n")
     out.write(f"EXPECTED_GB_SHA='{digests['greeter-brightness']}'\n")
     out.write(f"EXPECTED_UX_CTL_SHA='{digests['tb-ux-ctl']}'\n")
@@ -421,7 +428,7 @@ COPYFILE_DISABLE=1 tar "${TAR_XATTR_OPTS[@]}" -C "${STAGE_DIR}/payload" -czf - .
 
 echo "[4/5] Applying transactional installs, live activations & in-transaction verification on ${HOST}..."
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AGENT_SHA='${EXPECTED_AGENT_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA}' bash -s" <<'APPLY'
+  "REMOTE_STAGE='${REMOTE_STAGE}' TARGET_USER='${TARGET_USER}' RELOAD_SHELL='${RELOAD_SHELL}' RELOAD_COMP='${RELOAD_COMP}' SEED_USER_DEFAULTS='${SEED_USER_DEFAULTS}' EXPECTED_COMP_SHA='${EXPECTED_COMP_SHA}' EXPECTED_SHELL_SHA='${EXPECTED_SHELL_SHA}' EXPECTED_SETTINGS_SHA='${EXPECTED_SETTINGS_SHA}' EXPECTED_AGENT_SHA='${EXPECTED_AGENT_SHA}' EXPECTED_GREETER_SHA='${EXPECTED_GREETER_SHA}' EXPECTED_LOCK_SHA='${EXPECTED_LOCK_SHA}' EXPECTED_AB_SHA='${EXPECTED_AB_SHA}' EXPECTED_GB_SHA='${EXPECTED_GB_SHA}' EXPECTED_UX_CTL_SHA='${EXPECTED_UX_CTL_SHA}' bash -s" <<'APPLY'
 set -euo pipefail
 
 # M3: Hold an exclusive lock across backup, install, activation, verification, commit, and pruning.
@@ -1098,6 +1105,10 @@ atomic_install "${REMOTE_STAGE}/bin/bunt-shell" /usr/local/libexec/tb375fc/bunt-
 atomic_install "${REMOTE_STAGE}/bin/bunt-settings" /usr/local/libexec/tb375fc/bunt-settings 0755 root root
 AGENT_INSTALLED=1
 atomic_install "${REMOTE_STAGE}/bin/buntd-agent" /usr/bin/buntd-agent 0755 root root
+if [ "$RELOAD_COMP" -eq 1 ]; then
+  atomic_install "${REMOTE_STAGE}/bin/bunt-greeter" /usr/bin/bunt-greeter 0755 root root
+  atomic_install "${REMOTE_STAGE}/bin/bunt-lock" /usr/bin/bunt-lock 0755 root root
+fi
 atomic_install "${REMOTE_STAGE}/libexec/auto-brightness" /usr/local/libexec/tb375fc/auto-brightness 0755 root root
 atomic_install "${REMOTE_STAGE}/libexec/greeter-brightness" /usr/local/libexec/tb375fc/greeter-brightness 0755 root root
 
@@ -1467,6 +1478,10 @@ verify_sha /usr/bin/bunt-comp "$EXPECTED_COMP_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-shell "$EXPECTED_SHELL_SHA"
 verify_sha /usr/local/libexec/tb375fc/bunt-settings "$EXPECTED_SETTINGS_SHA"
 verify_sha /usr/bin/buntd-agent "$EXPECTED_AGENT_SHA"
+if [ "$RELOAD_COMP" -eq 1 ]; then
+  verify_sha /usr/bin/bunt-greeter "$EXPECTED_GREETER_SHA"
+  verify_sha /usr/bin/bunt-lock "$EXPECTED_LOCK_SHA"
+fi
 verify_sha /usr/local/libexec/tb375fc/auto-brightness "$EXPECTED_AB_SHA"
 verify_sha /usr/local/libexec/tb375fc/greeter-brightness "$EXPECTED_GB_SHA"
 verify_sha /usr/local/bin/tb-ux-ctl "$EXPECTED_UX_CTL_SHA"
