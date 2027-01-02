@@ -799,9 +799,6 @@ fn default_opacity() -> f64 {
 fn default_true() -> bool {
     true
 }
-fn default_false() -> bool {
-    false
-}
 fn default_anchor_x() -> f64 {
     0.96
 }

@@ -57,12 +57,13 @@ const FAN_SWEEP_DEG: f64 = 170.0;
 const FAN_MAX_SECTORS: usize = 6;
 const FAN_W: i32 = 200; // (132 + 44 + 2 * 12)
 const FAN_H: i32 = 288; // 2 * (132 + 12)
-const FAN_FOOTER_H: i32 = 76;
+// Three snap rows plus the controls row and footer padding.
+const FAN_FOOTER_H: i32 = 156;
 const FAN_FOOTER_GAP: i32 = 6;
 const FLING_MIN_DIST_PX: f64 = 38.0;
 const FLING_MIN_VELOCITY_PX_PER_MS: f64 = 0.80;
 
-/// Six quick snap targets around the screen perimeter for both `EdgePill` and `FloatingOrb`.
+/// Quick snap targets for the six pill positions and eight orb positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HandleSnapPreset {
     LeftTop,
@@ -263,6 +264,7 @@ pub(crate) fn sector_angle_bounds(side: HandAnchor, idx: usize, count: usize) ->
 pub(crate) fn compute_radial_fan_geometry(
     screen: (i32, i32),
     anchor_side: HandAnchor,
+    anchor_x_px: Option<i32>,
     anchor_y_px: i32,
 ) -> RadialFanGeometry {
     let (sw, sh) = (screen.0.max(320), screen.1.max(320));
@@ -282,6 +284,9 @@ pub(crate) fn compute_radial_fan_geometry(
             (ox, lcx)
         }
     };
+    let origin_x = anchor_x_px.map_or(origin_x, |x| {
+        (x - local_cx.round() as i32).clamp(MARGIN_X, (sw - w - MARGIN_X).max(MARGIN_X))
+    });
     let max_y = (sh - h - FAN_FOOTER_H - FAN_FOOTER_GAP - MARGIN_BOTTOM).max(MARGIN_TOP);
     let origin_y = (anchor_y_px - h / 2).clamp(MARGIN_TOP, max_y);
     let local_cy = f64::from(h) * 0.5;
@@ -422,7 +427,7 @@ pub(crate) fn compute_radial_rect(
     anchor_side: HandAnchor,
     anchor_y_px: i32,
 ) -> Rect {
-    let g = compute_radial_fan_geometry(screen, anchor_side, anchor_y_px);
+    let g = compute_radial_fan_geometry(screen, anchor_side, None, anchor_y_px);
     Rect {
         x: g.origin_x,
         y: g.origin_y,
@@ -1886,11 +1891,7 @@ impl TabletUx {
 
         if inner.radial_open.get() {
             let (anchor_side, anchor_x, anchor_y) = inner.radial_anchor.get();
-            let mut geom = compute_radial_fan_geometry((sw, sh), anchor_side, anchor_y);
-            if let Some(x) = anchor_x {
-                geom.origin_x = (x - geom.local_cx.round() as i32)
-                    .clamp(MARGIN_X, (sw - geom.w - MARGIN_X).max(MARGIN_X));
-            }
+            let geom = compute_radial_fan_geometry((sw, sh), anchor_side, anchor_x, anchor_y);
             inner.fan_geom.set(Some(geom));
             inner.radial_ui.fan_host.set_size_request(geom.w, geom.h);
             inner.radial_ui.fan_area.set_size_request(geom.w, geom.h);
@@ -2400,7 +2401,7 @@ mod tests {
     fn radial_sector_hit_testing_covers_all_6_sectors_left_and_right_hands() {
         let screen = (1963, 1227);
         for side in [HandAnchor::Left, HandAnchor::Right] {
-            let geom = compute_radial_fan_geometry(screen, side, 720);
+            let geom = compute_radial_fan_geometry(screen, side, None, 720);
             // Center deadzone
             assert_eq!(
                 hit_test_radial_sector(geom, 6, geom.center_x, geom.center_y, 0.0),
@@ -2449,7 +2450,7 @@ mod tests {
         for screen in [(1963, 1227), (1472, 920), (800, 600), (640, 320)] {
             for side in [HandAnchor::Left, HandAnchor::Right] {
                 for y in [0, 40, screen.1 / 2, screen.1 - 10, screen.1 + 100] {
-                    let g = compute_radial_fan_geometry(screen, side, y);
+                    let g = compute_radial_fan_geometry(screen, side, None, y);
                     assert!(g.origin_x >= MARGIN_X);
                     assert!(g.origin_x + g.w <= screen.0 - MARGIN_X);
                     assert!(g.origin_y >= MARGIN_TOP);
@@ -2590,6 +2591,27 @@ mod tests {
         let clean = reconcile_disk_reload(&live, disk, false, false);
         assert!((clean.persistent.orb_x_ratio - 0.92).abs() < 1e-6);
         assert!((clean.keyboard.width_mm - 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn centered_orb_radial_hits_the_drawn_hub_and_sectors() {
+        for side in [HandAnchor::Left, HandAnchor::Right] {
+            let geom = compute_radial_fan_geometry((1280, 800), side, Some(640), 405);
+            let x = f64::from(geom.origin_x) + geom.local_cx;
+            let y = f64::from(geom.origin_y) + geom.local_cy;
+            assert!((x - 640.0).abs() <= 0.5);
+            assert_eq!(hit_test_radial_sector(geom, 6, x, y, 0.0), RadialHit::Center);
+            let radius = (geom.inner_r + geom.outer_r) / 2.0;
+            for idx in 0..6 {
+                let (start, end) = sector_angle_bounds(side, idx, 6);
+                let angle = (start + end) / 2.0;
+                let (dx, dy) = (radius * angle.cos(), radius * angle.sin());
+                assert_eq!(
+                    hit_test_radial_sector(geom, 6, x + dx, y + dy, 0.0),
+                    RadialHit::Sector(idx)
+                );
+            }
+        }
     }
 
     #[test]
