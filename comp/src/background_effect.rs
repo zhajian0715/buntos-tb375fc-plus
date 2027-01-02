@@ -634,6 +634,32 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_empty_glass_hint_survives_commit_without_enabling_app_blur() {
+        let (mut server, mut client, surface, _manager, effect) = effect_setup();
+        let compositor: WlCompositor = client.bind("wl_compositor", 4).unwrap();
+        let hint = |server: &Server| {
+            smithay::wayland::compositor::with_states(&server.state.surfaces[0], |states| {
+                states.cached_state.get::<super::BlurRegionState>().current()
+                    .rects().map(|rects| rects.len())
+            })
+        };
+        surface.commit();
+        server.pump(&mut client);
+        assert_eq!(hint(&server), None);
+        let region = compositor.create_region(&client.qh, ());
+        effect.set_blur_region(Some(&region));
+        region.destroy();
+        surface.commit();
+        server.pump(&mut client);
+        assert_eq!(hint(&server), Some(0));
+        assert!(region_of(&mut server).is_none());
+        effect.set_blur_region(None);
+        surface.commit();
+        server.pump(&mut client);
+        assert_eq!(hint(&server), None);
+    }
+
+    #[test]
     fn the_region_changes_with_the_surface_commit() {
         let (mut server, mut client, surface, _manager, effect) = effect_setup();
         let compositor: WlCompositor = client.bind("wl_compositor", 4).unwrap();

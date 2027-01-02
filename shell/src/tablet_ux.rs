@@ -1531,18 +1531,23 @@ impl TabletUx {
                             PersistentMorph::EdgePill
                         }
                     };
-                    // Sync side <-> orb_x_ratio on morph switch so the handle appears right where expected
-                    match next_morph {
-                        PersistentMorph::FloatingOrb => {
-                            cfg.persistent.orb_x_ratio = match cfg.persistent.side {
-                                HandAnchor::Left => 0.04,
-                                HandAnchor::Right => 0.96,
-                            };
-                        }
-                        PersistentMorph::EdgePill | PersistentMorph::Hidden => {}
-                    }
                     cfg.persistent.morph = next_morph;
-                    cfg.save_fields("persistent", &["morph", "side", "orb_x_ratio"]);
+                    if next_morph == PersistentMorph::FloatingOrb {
+                        // A side edit may have reached disk before the file monitor fired.
+                        if let Some(path) = tablet_ux_config_path()
+                            && let Ok(text) = fs::read_to_string(path)
+                            && let Ok(latest) = TabletUxConfig::parse_str(&text)
+                        {
+                            cfg.persistent.side = latest.persistent.side;
+                        }
+                        cfg.persistent.orb_x_ratio = match cfg.persistent.side {
+                            HandAnchor::Left => 0.04,
+                            HandAnchor::Right => 0.96,
+                        };
+                        cfg.save_fields("persistent", &["morph", "orb_x_ratio"]);
+                    } else {
+                        cfg.save_fields("persistent", &["morph"]);
+                    }
                 }
                 ux.close_radial();
                 ux.write_status();

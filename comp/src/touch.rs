@@ -1708,9 +1708,22 @@ impl BuntState {
             mapping: self.touch_mapping(),
             held_bar: None,
         };
+        // A second finger can land outside the tiny handle, before a new
+        // input region could even be committed. Cancel the handle sequence
+        // at the seat, and do not pass the cancelling finger to the app below.
+        let handle = self.touch.fingers.first()
+            .filter(|f| matches!(f.route, Route::Client | Route::Cancelled))
+            .and_then(|f| f.focus.as_ref())
+            .map(|(surface, _)| surface)
+            .filter(|surface| self.is_tablet_handle(surface))
+            .cloned();
         if self.session_lock.is_locked() {
             // 잠긴 동안에는 잠금 표면만 받는다(surface_under). 누른 화면의 잠금 표면에 키보드를 준다
             self.focus_lock_surface_at(pos);
+        } else if let Some(handle) = handle {
+            self.touch.side_pull = None;
+            self.cancel_fingers(|surface| *surface == handle);
+            finger.route = Route::Ignored;
         } else if is_window_grab(&touch) {
             // 손가락으로 창을 옮기거나 크기를 바꾸는 동안 새로 닿은 손가락은 받지 않는다
             finger.route = Route::Ignored;

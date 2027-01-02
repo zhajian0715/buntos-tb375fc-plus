@@ -3251,6 +3251,11 @@ impl BuntState {
             .filter(|output| {
                 self.config.effects.blur && output.current_transform() == Transform::Normal
             });
+        let keyboard_layer = self
+            .backend
+            .outputs
+            .get(&crtc)
+            .and_then(|surface| self.keyboard_layer(&surface.output));
         let blur_targets: Vec<BlurTarget> = match blur_output {
             Some(output) => {
                 let glass = self.blur_surfaces(&output);
@@ -3261,7 +3266,14 @@ impl BuntState {
                     .map(BlurTarget::glass)
                     .chain(
                         apps.into_iter()
-                            .filter(|target| !glass.contains(&target.surface)),
+                            // Shell keyboard hints are only bounds for its glass mask.
+                            // Never reinterpret a pending hint as unmasked app glass.
+                            .filter(|target| {
+                                !glass.contains(&target.surface)
+                                    && !keyboard_layer.as_ref().is_some_and(|layer| {
+                                        layer.wl_surface() == &target.surface
+                                    })
+                            }),
                     )
                     .collect()
             }
@@ -3278,11 +3290,6 @@ impl BuntState {
             Some(surface) => self.bar_places(&surface.output),
             None => Vec::new(),
         };
-        let keyboard_layer = self
-            .backend
-            .outputs
-            .get(&crtc)
-            .and_then(|surface| self.keyboard_layer(&surface.output));
         // AI 대상 강조 (agent_target.rs): 창의 지금 자리를 따르고, 그 창의 쌓인 자리에 그린다. 잠긴 동안에는 그리지 않는다
         let agent_target = if self.session_lock.is_locked() {
             None

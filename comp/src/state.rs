@@ -2774,6 +2774,16 @@ impl BuntState {
         surfaces
     }
 
+
+    pub(crate) fn is_tablet_handle(&self, surface: &WlSurface) -> bool {
+        let root = self.root_surface(surface);
+        self.is_privileged(&root) && self.space.outputs().any(|output| {
+            layer_map_for_output(output)
+                .layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
+                .is_some_and(|layer| layer.namespace() == crate::osk::TABLET_UX_NAMESPACE)
+        })
+    }
+
     /// 컴포지터가 직접 띄운 셸의 표면인지
     fn is_privileged(&self, surface: &WlSurface) -> bool {
         self.display_handle

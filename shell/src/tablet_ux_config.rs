@@ -650,10 +650,19 @@ impl TabletUxConfig {
         section: &str,
         fields: &[&str],
     ) -> Result<(), String> {
+        for _ in 0..3 {
+            if self.try_save_fields(path, section, fields)? {
+                return Ok(());
+            }
+        }
+        Err("configuration changed repeatedly while saving".into())
+    }
+
+    fn try_save_fields(&self, path: &Path, section: &str, fields: &[&str]) -> Result<bool, String> {
         let original = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return self.save_to(path).map_err(|e| e.to_string());
+                return self.save_to(path).map(|()| true).map_err(|e| e.to_string());
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -678,7 +687,11 @@ impl TabletUxConfig {
         }
         let next = doc.to_string();
         Self::parse_str(&next)?;
-        Self::write_config(path, &next, Some(&original)).map_err(|e| e.to_string())
+        match Self::write_config(path, &next, Some(&original)) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     pub fn save_keyboard_section_to(&self, path: &Path) -> Result<(), String> {
@@ -686,12 +699,14 @@ impl TabletUxConfig {
         self.save_fields_to(path, "keyboard", &[])
     }
 
-    pub fn save_fields(&self, section: &str, fields: &[&str]) {
-        if let Some(path) = tablet_ux_config_path()
-            && let Err(err) = self.save_fields_to(&path, section, fields)
+    pub fn save_fields(&self, section: &str, fields: &[&str]) -> bool {
+        let Some(path) = tablet_ux_config_path() else { return false };
+        if let Err(err) = self.save_fields_to(&path, section, fields)
         {
             eprintln!("bunt-shell: could not save {section} in {}: {err}", path.display());
+            return false;
         }
+        true
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -719,7 +734,7 @@ impl TabletUxConfig {
             file.flush()?;
             file.sync_all()?;
             if let Some(old) = expected && fs::read_to_string(path)? != old {
-                return Err(std::io::Error::other("configuration changed while saving"));
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "configuration changed while saving"));
             }
             Ok(())
         })();

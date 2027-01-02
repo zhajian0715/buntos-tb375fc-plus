@@ -676,6 +676,7 @@ struct WingUi {
 struct TunerUi {
     container: gtk::Box,
     reset_btn: gtk::Button,
+    close_btn: gtk::Button,
     proto_btns: [(PrototypePreset, gtk::Button); 4],
     snap_btns: [(QuickSnapPreset, gtk::Button); 6],
     smart_snap_btn: gtk::Button,
@@ -1184,6 +1185,12 @@ impl Osk {
 
     fn wire_wing_and_tuner(&self) {
         let weak = Rc::downgrade(&self.0);
+        self.0.tuner_ui.close_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() && inner.tuner_open.get() {
+                Osk(inner).toggle_tuner();
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
         self.0.wing_ui.dir_btn.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 let osk = Osk(inner);
@@ -1531,10 +1538,12 @@ impl Osk {
     fn flush_save(&self) {
         cancel(&self.0.save_timer);
         let fields = self.0.dirty_fields.take();
-        if !fields.is_empty() {
-            self.0.tablet_cfg.borrow().save_fields(
-                "keyboard", &fields.into_iter().collect::<Vec<_>>(),
-            );
+        if !fields.is_empty()
+            && !self.0.tablet_cfg.borrow().save_fields(
+                "keyboard", &fields.iter().copied().collect::<Vec<_>>(),
+            )
+        {
+            self.0.dirty_fields.replace(fields);
         }
     }
 
@@ -1818,6 +1827,7 @@ impl Osk {
             inner.wing_ui.container.set_visible(false);
         }
         if let Some(tr) = layout.tuner {
+            inner.tuner_ui.close_btn.set_visible(tr.intersects(anchor_rect));
             inner.tuner_ui.container.set_size_request(tr.w, tr.h);
             inner
                 .canvas
@@ -2482,6 +2492,13 @@ fn build_tuner_ui() -> TunerUi {
         .build();
     header.append(&title);
     header.append(&reset_btn);
+    let close_btn = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("收起调节面板")
+        .focusable(false)
+        .visible(false)
+        .build();
+    header.append(&close_btn);
     container.append(&header);
 
     let proto_row = gtk::Box::builder()
@@ -2615,6 +2632,7 @@ fn build_tuner_ui() -> TunerUi {
     TunerUi {
         container,
         reset_btn,
+        close_btn,
         proto_btns,
         snap_btns,
         smart_snap_btn,
