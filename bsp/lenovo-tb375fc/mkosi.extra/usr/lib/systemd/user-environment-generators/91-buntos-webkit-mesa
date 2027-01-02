@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cover D-Bus and systemd --user launches that never read a login profile.
+profile=/etc/profile.d/91-buntos-webkit-mesa.sh
+[ -r "$profile" ] || exit 0
+previous=${LD_LIBRARY_PATH-}
+. "$profile"
+if [ "${LD_LIBRARY_PATH-}" != "$previous" ]; then
+    printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH"
+fi

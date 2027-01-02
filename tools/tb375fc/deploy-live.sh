@@ -138,6 +138,8 @@ REQUIRED_FILES=(
   "${IMAGE_OVERLAY}/usr/lib/environment.d/90-buntos-wayland.conf"
   "${IMAGE_OVERLAY}/etc/firefox-esr/buntos-touch.js"
   "${TB_OVERLAY}/etc/firefox-esr/buntos-refresh.js"
+  "${TB_OVERLAY}/etc/profile.d/91-buntos-webkit-mesa.sh"
+  "${TB_OVERLAY}/usr/lib/systemd/user-environment-generators/91-buntos-webkit-mesa"
   "${TB_OVERLAY}${STYLUS_RULE}"
   "${TB_SYSTEMD}/buntos-wifi-boot-kick.service"
   "${TB_SYSTEMD}/buntos-slot-keep.service"
@@ -284,6 +286,8 @@ cp -f "${IMAGE_OVERLAY}/usr/libexec/buntos/session-file-modes" "${STAGE_DIR}/pay
 cp -f "${IMAGE_OVERLAY}/usr/lib/environment.d/90-buntos-wayland.conf" "${STAGE_DIR}/payload/tools/90-buntos-wayland.conf"
 cp -f "${IMAGE_OVERLAY}/etc/firefox-esr/buntos-touch.js" "${STAGE_DIR}/payload/tools/buntos-touch.js"
 cp -f "${TB_OVERLAY}/etc/firefox-esr/buntos-refresh.js" "${STAGE_DIR}/payload/tools/buntos-refresh.js"
+cp -f "${TB_OVERLAY}/etc/profile.d/91-buntos-webkit-mesa.sh" "${STAGE_DIR}/payload/tools/91-buntos-webkit-mesa.sh"
+cp -f "${TB_OVERLAY}/usr/lib/systemd/user-environment-generators/91-buntos-webkit-mesa" "${STAGE_DIR}/payload/tools/91-buntos-webkit-mesa"
 cp -f "${REPO_ROOT}/tools/tb375fc/tb-app-launch" "${STAGE_DIR}/payload/tools/tb-app-launch"
 cp -f "${REPO_ROOT}/tools/tb375fc/WeChatAppEx-wrapper" "${STAGE_DIR}/payload/tools/WeChatAppEx-wrapper"
 cp -f "${REPO_ROOT}/tools/tb375fc/90-buntos-wayland" "${STAGE_DIR}/payload/tools/90-buntos-wayland"
@@ -1362,6 +1366,8 @@ atomic_install "${REMOTE_STAGE}/tools/90-buntos-mozilla-wayland.sh" /etc/profile
 atomic_install "${REMOTE_STAGE}/tools/90-buntos-wayland.conf" /usr/lib/environment.d/90-buntos-wayland.conf 0644 root root
 atomic_install "${REMOTE_STAGE}/tools/buntos-touch.js" /etc/firefox-esr/buntos-touch.js 0644 root root
 atomic_install "${REMOTE_STAGE}/tools/buntos-refresh.js" /etc/firefox-esr/buntos-refresh.js 0644 root root
+atomic_install "${REMOTE_STAGE}/tools/91-buntos-webkit-mesa.sh" /etc/profile.d/91-buntos-webkit-mesa.sh 0644 root root
+atomic_install "${REMOTE_STAGE}/tools/91-buntos-webkit-mesa" /usr/lib/systemd/user-environment-generators/91-buntos-webkit-mesa 0755 root root
 atomic_install "${REMOTE_STAGE}/libexec/session-file-modes" /usr/libexec/buntos/session-file-modes 0755 root root
 atomic_install "${REMOTE_STAGE}/tools/packagekit.rules" "$PACKAGEKIT_RULE" 0644 root root
 

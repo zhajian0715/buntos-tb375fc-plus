@@ -114,13 +114,13 @@ case "$kind" in
     fi
     forwarded_args=("$@")
     ;;
-  tauri)
+  tauri|gtk)
     export GDK_BACKEND="wayland"
-    export WEBKIT_DISABLE_DMABUF_RENDERER="1"
-    forwarded_args=("$@")
-    ;;
-  gtk)
-    export GDK_BACKEND="wayland"
+    # Direct invocation may not inherit the login or user manager environment.
+    if [ -r /etc/profile.d/91-buntos-webkit-mesa.sh ]; then
+      # shellcheck source=/dev/null
+      . /etc/profile.d/91-buntos-webkit-mesa.sh
+    fi
     forwarded_args=("$@")
     ;;
   *)

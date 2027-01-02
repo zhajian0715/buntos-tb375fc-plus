@@ -104,6 +104,11 @@ export PATH="/tmp/mock:$PATH"
 deploy=(bash tools/tb375fc/deploy-live.sh --host root@fixture --user root)
 options=(--allow-dirty --release-dir /tmp/release --no-reload-shell --usb-net-fallback)
 backup=/var/backups/tb375fc-deploy
+refresh=/etc/firefox-esr/buntos-refresh.js
+mesa=/etc/profile.d/91-buntos-webkit-mesa.sh
+generator=/usr/lib/systemd/user-environment-generators/91-buntos-webkit-mesa
+mkdir -p /etc/firefox-esr
+printf 'pref("layout.frame_rate", 144);\n' > "$refresh"
 wifi_unit=/etc/systemd/system/buntos-wifi-boot-kick.service
 guard=/usr/libexec/buntos/charge-guard
 host_watch=/usr/libexec/buntos/usb-host-watch
@@ -140,6 +145,9 @@ grep -F 'verified normal and charge-only systemd boot ordering' /tmp/log
 [ -L "$greeter_link" ]
 [ -L "$irq_link" ]
 [ -x /usr/libexec/buntos/irq-balance ]
+grep -Fq 'pref("layout.frame_rate", -1);' "$refresh"
+[ -r "$mesa" ] && [ -x "$generator" ]
+! grep -q 'WEBKIT_DISABLE_DMABUF_RENDERER=' /usr/local/bin/tb-app-launch
 cmp -s tools/tb375fc/tb-usb-net-fallback "$fallback"
 cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/libexec/buntos/usb-host-watch "$host_watch"
 cmp -s bsp/lenovo-tb375fc/mkosi.extra/usr/sbin/buntos-factory "$factory"
@@ -180,3 +188,6 @@ grep -Fx 'foot edited after deploy' /root/.config/foot/foot.ini
 if grep -E '^(start|restart|stop) (buntos-wifi|buntos-slot|buntos-charge|NetworkManager|.*usb)' /tmp/systemctl.log; then
   exit 1
 fi
+
+grep -Fx 'pref("layout.frame_rate", 144);' "$refresh"
+[ ! -e "$mesa" ] && [ ! -e "$generator" ]

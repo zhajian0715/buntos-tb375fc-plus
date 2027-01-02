@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// TB375FC panel ceiling. Gecko ESR 153 otherwise delivers 60 Hz page ticks
-// even when Wayland announces 120/144 Hz. This is a default, not a lock.
-// The software refresh driver may run ahead of lower display modes.
-pref("layout.frame_rate", 144);
+// Follow the Wayland window's refresh driver. Positive layout.frame_rate
+// values force a software timer, including on lower-power display modes.
+pref("layout.frame_rate", -1);
+pref("widget.wayland.vsync.enabled", true);
