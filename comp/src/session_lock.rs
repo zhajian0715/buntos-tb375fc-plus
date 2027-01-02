@@ -234,6 +234,10 @@ impl SessionLock {
         self.locked.as_ref()?.drawing.get(&output.name()).copied()
     }
 
+    pub(crate) fn presented_surface(&self, output: &Output) -> Option<&WlSurface> {
+        self.locked.as_ref()?.surface_on(output).map(|surface| surface.wl_surface())
+    }
+
     /// 그 화면의 잠금 표면에 프레임 알림을 보낸다 (udev.rs의 render_output)
     pub fn send_frames(&self, output: &Output, time: Duration) {
         let Some(surface) = self

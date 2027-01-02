@@ -601,7 +601,7 @@ mod tests {
         assert!(targets.len() <= 1);
         targets.into_iter().next().map(|target| match target.shape {
             BlurShape::Region(rects) => rects.to_vec(),
-            BlurShape::Glass => panic!("an app region became glass"),
+            BlurShape::Glass | BlurShape::DockedKeyboard => panic!("an app region became glass"),
         })
     }
 
@@ -818,7 +818,7 @@ mod tests {
                 .next()
                 .map(|target| match target.shape {
                     BlurShape::Region(rects) => rects.to_vec(),
-                    BlurShape::Glass => Vec::new(),
+                    BlurShape::Glass | BlurShape::DockedKeyboard => Vec::new(),
                 })
         };
         // 처음에는 사이드바를 흐리고, 0.2초마다 지웠다가 다시 준다

@@ -27,7 +27,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType, Planes,
+            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, Planes,
             compositor::{DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement},
             exporter::{ExportFramebuffer, gbm::GbmFramebufferExporter},
         },
@@ -52,7 +52,8 @@ use smithay::{
         LayerSurface, Window, layer_map_for_output,
         space::space_render_elements,
         utils::{
-            send_frames_surface_tree, surface_primary_scanout_output,
+            OutputPresentationFeedback, send_frames_surface_tree, surface_primary_scanout_output,
+            surface_presentation_feedback_flags_from_states, take_presentation_feedback_surface_tree,
             update_surface_primary_scanout_output, with_surfaces_surface_tree,
         },
     },
@@ -75,11 +76,13 @@ use smithay::{
         input::{ClickMethod, Device as InputDevice, DeviceCapability, Libinput, TapButtonMap},
         rustix::fs::OFlags,
         wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind as PresentKind,
         wayland_server::{Display, backend::GlobalId, protocol::wl_surface::WlSurface},
     },
     utils::{DeviceFd, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{
         compositor::{SurfaceAttributes, SurfaceData, with_states},
+        presentation::Refresh,
         shell::wlr_layer::Layer,
     },
 };
@@ -107,7 +110,10 @@ use crate::{
 
 type Allocator = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
-type Compositor = DrmCompositor<Allocator, Exporter, (), DrmDeviceFd>;
+// The DRM backend owns the feedback until that exact queued frame flips.
+// Resetting a surface drops the pending callbacks as discarded.
+type FlipFeedback = Option<(OutputPresentationFeedback, Duration)>;
+type Compositor = DrmCompositor<Allocator, Exporter, FlipFeedback, DrmDeviceFd>;
 type Buffer = <Allocator as smithay::backend::allocator::Allocator>::Buffer;
 /// `Compositor`의 오류
 type CompositorError = FrameError<
@@ -700,11 +706,11 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
     event_loop
         .handle()
-        .insert_source(drm_notifier, move |event, _, state| match event {
+        .insert_source(drm_notifier, move |event, metadata, state| match event {
             DrmEvent::VBlank(handle) => state.frame_finish(CrtcId {
                 card: primary_id,
                 handle,
-            }),
+            }, *metadata),
             DrmEvent::Error(err) => tracing::error!("DRM error: {err:?}"),
         })
         .map_err(|err| err.error)?;
@@ -1284,8 +1290,8 @@ impl BuntState {
         let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
         let token = self
             .loop_handle
-            .insert_source(notifier, move |event, _, state| match event {
-                DrmEvent::VBlank(handle) => state.frame_finish(CrtcId { card, handle }),
+            .insert_source(notifier, move |event, metadata, state| match event {
+                DrmEvent::VBlank(handle) => state.frame_finish(CrtcId { card, handle }, *metadata),
                 DrmEvent::Error(err) => tracing::error!("DRM error: {err:?}"),
             })
             .map_err(|err| err.error)?;
@@ -2839,7 +2845,7 @@ impl BuntState {
         let queued = match rendered {
             Ok(frame) => {
                 !frame.is_empty
-                    && match surface.compositor.queue_frame(()) {
+                    && match surface.compositor.queue_frame(None) {
                         Ok(()) => true,
                         Err(err) => {
                             tracing::warn!("failed to queue a mirrored frame: {err:?}");
@@ -2882,13 +2888,26 @@ impl BuntState {
         }
     }
 
-    fn frame_finish(&mut self, crtc: CrtcId) {
+    fn frame_finish(&mut self, crtc: CrtcId, metadata: Option<DrmEventMetadata>) {
         self.frame_floor_frame(crtc);
         let Some(surface) = self.backend.outputs.get_mut(&crtc) else {
             return;
         };
-        if let Err(err) = surface.compositor.frame_submitted() {
-            tracing::warn!("frame submission failed: {err:?}");
+        match surface.compositor.frame_submitted() {
+            Ok(Some(Some((mut feedback, refresh)))) => {
+                let now = smithay::utils::Clock::<smithay::utils::Monotonic>::new().now();
+                let (stamp, sequence, kind) = match metadata {
+                    Some(DrmEventMetadata { time: DrmEventTime::Monotonic(t), sequence })
+                        if !t.is_zero() && t <= Duration::from(now) =>
+                    {
+                        (t.into(), u64::from(sequence), PresentKind::Vsync | PresentKind::HwClock | PresentKind::HwCompletion)
+                    }
+                    _ => (now, 0, PresentKind::Vsync),
+                };
+                feedback.presented(stamp, Refresh::Fixed(refresh), sequence, kind);
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!("frame submission failed: {err:?}"),
         }
         surface.frame_pending = false;
         let since = surface.rendered_at.map(|at| at.elapsed());
@@ -3263,7 +3282,13 @@ impl BuntState {
                 glass
                     .iter()
                     .cloned()
-                    .map(BlurTarget::glass)
+                    .map(|surface| {
+                        if keyboard_layer.as_ref().is_some_and(|layer| layer.wl_surface() == &surface) {
+                            BlurTarget { surface, shape: crate::blur::BlurShape::DockedKeyboard }
+                        } else {
+                            BlurTarget::glass(surface)
+                        }
+                    })
                     .chain(
                         apps.into_iter()
                             // Shell keyboard hints are only bounds for its glass mask.
@@ -3659,20 +3684,46 @@ impl BuntState {
             tracing::debug!("slow frame on {}: {elapsed:?}", output.name());
         }
         // 흐림 셰이더를 만들지 못했으면 앱에도 흐림이 없다고 알린다
+        let refresh_glass = blur.refresh_at();
         if blur.broken() {
             background_effects.set_blur(false);
         }
         let (queued, states) = match rendered {
             Ok(frame) => {
-                let queued = !frame.is_empty
-                    && match surface.compositor.queue_frame(()) {
+                let mut feedback = OutputPresentationFeedback::new(&output);
+                let primary = |wl: &WlSurface, _: &SurfaceData| {
+                    frame.states.element_was_presented(wl).then(|| output.clone())
+                };
+                let flags = |wl: &WlSurface, _: &SurfaceData| {
+                    surface_presentation_feedback_flags_from_states(wl, &frame.states)
+                };
+                for window in self.space.elements() {
+                    window.take_presentation_feedback(&mut feedback, primary, flags);
+                }
+                for layer in layer_map_for_output(&output).layers() {
+                    layer.take_presentation_feedback(&mut feedback, primary, flags);
+                }
+                if let Some(lock) = self.session_lock.presented_surface(&output) {
+                    take_presentation_feedback_surface_tree(lock, &mut feedback, primary, flags);
+                }
+                if let CursorImageStatus::Surface(cursor) = &self.cursor_status {
+                    take_presentation_feedback_surface_tree(cursor, &mut feedback, primary, flags);
+                }
+                if let Some(icon) = &self.dnd_icon {
+                    take_presentation_feedback_surface_tree(&icon.surface, &mut feedback, primary, flags);
+                }
+                let empty = frame.is_empty;
+                let states = frame.states;
+                let refresh = surface.frame_interval(false);
+                let queued = !empty
+                    && match surface.compositor.queue_frame(Some((feedback, refresh))) {
                         Ok(()) => true,
                         Err(err) => {
                             tracing::warn!("failed to queue frame: {err:?}");
                             false
                         }
                     };
-                (queued, Some(frame.states))
+                (queued, Some(states))
             }
             Err(err) => {
                 tracing::warn!("failed to render frame: {err:?}");
@@ -3775,6 +3826,9 @@ impl BuntState {
                 self.schedule_redraw_after(crtc, interval);
             } else if let Some(wait) = self.frame_callback_wait(&output) {
                 self.schedule_redraw_after(crtc, wait);
+            }
+            if let Some(deadline) = refresh_glass {
+                self.schedule_redraw_after(crtc, deadline.saturating_duration_since(Instant::now()));
             }
         }
     }

@@ -29,6 +29,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -206,7 +207,38 @@ struct Shared {
     garbage: Vec<Targets>,
 }
 
+// The docked panel spans the screen. Rebuilding its five-pass backdrop
+// for every scroll tick stalls the entire render loop on tile-based GPUs.
+// Keep the live mask and keys, coalesce only underlying pixel changes, and
+// always refresh once scrolling settles. A video must not freeze indefinitely.
+const SETTLE: Duration = Duration::from_millis(80);
+const MAX_BACKDROP_AGE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct Backdrop {
+    pending: Option<(Instant, Instant)>,
+}
+
+impl Backdrop {
+    fn refresh(&mut self, now: Instant, immediate: bool, damaged: bool) -> bool {
+        if immediate {
+            self.pending = None;
+            return true;
+        }
+        if damaged {
+            let (first, _) = *self.pending.get_or_insert((now, now));
+            self.pending = Some((first, (now + SETTLE).min(first + MAX_BACKDROP_AGE)));
+        }
+        if self.pending.is_some_and(|(_, due)| due <= now) {
+            self.pending = None;
+            return true;
+        }
+        false
+    }
+}
+
 struct SurfaceBlur {
+    backdrop: Backdrop,
     id: Id,
     commit: CommitCounter,
     /// 흐릴 범위와 그 아래에서 겹치는 요소들의 자리
@@ -243,6 +275,7 @@ pub struct BlurTarget {
 pub enum BlurShape {
     /// 셸 유리: 표면의 알파가 MASK_LOW 이상인 곳
     Glass,
+    DockedKeyboard,
     /// 앱이 요청한 영역 (표면 기준 논리 좌표, 겹치지 않는 사각형). 알파와 상관없이 다 흐린다
     Region(Arc<[Rectangle<i32, Logical>]>),
 }
@@ -259,6 +292,7 @@ impl BlurTarget {
 /// 흐림 상태. 출력마다가 아니라 표면마다 버퍼를 둔다
 #[derive(Default)]
 pub struct Blur {
+    next_refresh: Option<Instant>,
     shared: Rc<RefCell<Shared>>,
     /// 표면과 화면마다 따로 둔다. 표면마다 하나만 두었을 때는 두 화면에 걸친 창이 화면마다 다른 자리로
     /// 지문을 바꿔, 두 화면이 그릴 때마다 다시 흐리고 크기가 다르면 버퍼도 새로 만들었다
@@ -276,6 +310,7 @@ impl Blur {
         output: &Output,
         scale: Scale<f64>,
     ) -> bool {
+        self.next_refresh = None;
         self.collect_garbage(renderer, targets, output);
         if targets.is_empty() || self.shared.borrow().broken {
             return false;
@@ -312,6 +347,7 @@ impl Blur {
                 .surfaces
                 .entry((surface.id(), output.downgrade()))
                 .or_insert_with(|| SurfaceBlur {
+                    backdrop: Backdrop::default(),
                     id: Id::new(),
                     commit: CommitCounter::default(),
                     fingerprint: 0,
@@ -320,7 +356,7 @@ impl Blur {
                     bounds: None,
                 });
             let (geometry, mask, parts) = match &target.shape {
-                BlurShape::Glass => {
+                BlurShape::Glass | BlurShape::DockedKeyboard => {
                     let Some((mask, buffer_commit, buffer)) =
                         with_renderer_surface_state(surface, |state| {
                             state
@@ -442,12 +478,16 @@ impl Blur {
             }
             entry.seen = seen;
             let fingerprint = hasher.finish();
-            if entry.fingerprint != fingerprint
-                || damaged
+            let docked = matches!(target.shape, BlurShape::DockedKeyboard);
+            let immediate = entry.fingerprint != fingerprint
                 || entry.commit == CommitCounter::default()
-            {
+                || (!docked && damaged);
+            if entry.backdrop.refresh(Instant::now(), immediate, damaged) {
                 entry.fingerprint = fingerprint;
                 entry.commit.increment();
+            }
+            if let Some((_, deadline)) = entry.backdrop.pending {
+                self.next_refresh = Some(self.next_refresh.map_or(deadline, |at| at.min(deadline)));
             }
             elements.insert(
                 index + 1,
@@ -472,6 +512,11 @@ impl Blur {
     }
 
     /// 흐림 셰이더를 만들지 못해 흐림을 껐다 (그 뒤로는 흐리지 않는다)
+    pub fn refresh_at(&self) -> Option<Instant> {
+        self.next_refresh
+    }
+
+    /// 흐림 셰이더를 만들지 못했다 (그 뒤로는 흐리지 않는다)
     pub fn broken(&self) -> bool {
         self.shared.borrow().broken
     }
@@ -1291,6 +1336,25 @@ mod tests {
 
     fn logical(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn keyboard_refreshes_after_motion_and_on_scene_change() {
+        let start = Instant::now();
+        let mut bg = Backdrop::default();
+        assert!(bg.refresh(start, true, false));
+        for ms in (0..500).step_by(5) {
+            assert!(!bg.refresh(start + Duration::from_millis(ms), false, true));
+        }
+        assert!(bg.refresh(start + MAX_BACKDROP_AGE, false, true));
+        let later = start + Duration::from_secs(1);
+        assert!(!bg.refresh(later, false, true));
+        assert!(!bg.refresh(later + SETTLE / 2, false, false));
+        assert!(bg.refresh(later + SETTLE, false, false));
+        assert!(!bg.refresh(later + SETTLE * 2, false, false));
+        assert!(!bg.refresh(later + SETTLE * 3, false, true));
+        assert!(bg.refresh(later + SETTLE * 3, true, false));
+        assert!(bg.pending.is_none());
     }
 
     #[test]

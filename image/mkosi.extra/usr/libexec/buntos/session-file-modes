@@ -28,7 +28,7 @@ mode 0644 /usr/lib/systemd/user/buntos-desktop-ready.target \
     /etc/xdg/fcitx5/{profile,config,conf/classicui.conf,conf/notifications.conf} \
     /usr/share/xdg-desktop-portal/buntos-portals.conf /usr/share/applications/mimeapps.list \
     /usr/local/share/applications/{fcitx5-configtool,foot-server,footclient,org.gnome.Software}.desktop \
-    /usr/lib/environment.d/{70-buntos-games,90-buntos-wayland}.conf /etc/firefox-esr/buntos-touch.js \
+    /usr/lib/environment.d/{70-buntos-games,90-buntos-wayland}.conf /etc/firefox-esr/buntos-{touch,refresh}.js \
     /usr/lib/systemd/system/{buntos-swapfile.service,buntos-vm-sleep.service,swap-swapfile.swap} \
     /usr/lib/systemd/system/systemd-timesyncd.service.d/10-buntos.conf \
     /usr/lib/systemd/system-preset/{10-buntos-tb375fc.preset,20-buntos-network.preset} \

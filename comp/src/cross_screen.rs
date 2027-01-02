@@ -201,12 +201,8 @@ pub enum CompositorIpcResponse {
     },
 }
 
-fn should_reuse_lease_timer(
-    has_timer: bool,
-    timer_wakeup: Option<Instant>,
-    new_deadline: Instant,
-) -> bool {
-    has_timer && timer_wakeup.is_some_and(|wake| wake <= new_deadline)
+fn should_reuse_lease_timer(timer_wakeup: Option<Instant>, new_deadline: Instant) -> bool {
+    timer_wakeup.is_some_and(|wake| wake <= new_deadline)
 }
 
 pub const fn should_forward_union_transition(
@@ -346,7 +342,7 @@ pub struct CrossScreenState {
     remote_screenshot_drag: bool,
     lease_deadline: Option<Instant>,
     lease_timer_wakeup: Option<Instant>,
-    lease_timer: Option<RegistrationToken>,
+    lease_generation: u64,
     latched_revoke_reason: Option<RevokeReason>,
     client_token: Option<RegistrationToken>,
     rx_buf: Vec<u8>,
@@ -356,6 +352,23 @@ pub struct CrossScreenState {
 }
 
 impl CrossScreenState {
+    // A revoke on a readable socket may precede an expired timer in the
+    // same calloop batch. Let that timer drain without touching a new lease.
+    fn invalidate_lease(&mut self) {
+        self.lease_deadline = None;
+        self.lease_timer_wakeup = None;
+    }
+
+    fn next_lease_timer(&mut self, deadline: Instant) -> u64 {
+        self.lease_generation = self.lease_generation.wrapping_add(1);
+        self.lease_timer_wakeup = Some(deadline);
+        self.lease_generation
+    }
+
+    fn current_lease_timer(&self, generation: u64) -> bool {
+        self.lease_timer_wakeup.is_some() && self.lease_generation == generation
+    }
+
     pub fn is_greeter(&self) -> bool {
         self.is_greeter
     }
@@ -1249,29 +1262,22 @@ impl BuntState {
         let deadline = Instant::now() + dur;
         self.cross_screen.lease_deadline = Some(deadline);
         if !self.cross_screen.active {
-            if let Some(tok) = self.cross_screen.lease_timer.take() {
-                self.loop_handle.remove(tok);
-            }
-            self.cross_screen.lease_timer_wakeup = None;
+            self.cross_screen.invalidate_lease();
             return false;
         }
         // Keep the existing calloop timer whenever its next wake-up is at or before the new
         // deadline; the callback reads `lease_deadline` and extends itself with `ToInstant`,
         // avoiding timer remove/re-insert churn on every 100ms RenewLease heartbeat.
-        if should_reuse_lease_timer(
-            self.cross_screen.lease_timer.is_some(),
-            self.cross_screen.lease_timer_wakeup,
-            deadline,
-        ) {
+        if should_reuse_lease_timer(self.cross_screen.lease_timer_wakeup, deadline) {
             return true;
         }
-        if let Some(tok) = self.cross_screen.lease_timer.take() {
-            self.loop_handle.remove(tok);
-        }
-        self.cross_screen.lease_timer_wakeup = Some(deadline);
+        let generation = self.cross_screen.next_lease_timer(deadline);
         match self
             .loop_handle
-            .insert_source(Timer::from_duration(dur), |_, _, state| {
+            .insert_source(Timer::from_deadline(deadline), move |_, _, state| {
+                if !state.cross_screen.current_lease_timer(generation) {
+                    return TimeoutAction::Drop;
+                }
                 let now = Instant::now();
                 if let Some(deadline) = state.cross_screen.lease_deadline {
                     if now < deadline {
@@ -1279,15 +1285,11 @@ impl BuntState {
                         return TimeoutAction::ToInstant(deadline);
                     }
                 }
-                state.cross_screen.lease_timer = None;
                 state.cross_screen.lease_timer_wakeup = None;
                 state.cross_screen_preempt(RevokeReason::LeaseExpired);
                 TimeoutAction::Drop
             }) {
-            Ok(tok) => {
-                self.cross_screen.lease_timer = Some(tok);
-                true
-            }
+            Ok(_) => true,
             Err(err) => {
                 self.cross_screen.lease_timer_wakeup = None;
                 tracing::warn!("cross-screen: failed to schedule deadman timer: {}", err.error);
@@ -1354,11 +1356,7 @@ impl BuntState {
     }
 
     fn cross_screen_release_holds_and_deactivate(&mut self, latch_reason: Option<RevokeReason>) {
-        if let Some(tok) = self.cross_screen.lease_timer.take() {
-            self.loop_handle.remove(tok);
-        }
-        self.cross_screen.lease_deadline = None;
-        self.cross_screen.lease_timer_wakeup = None;
+        self.cross_screen.invalidate_lease();
         if let Some(reason) = latch_reason {
             self.cross_screen.latched_revoke_reason = Some(reason);
         }
@@ -2012,15 +2010,55 @@ mod tests {
     }
 
     #[test]
+    fn readable_revoke_and_ready_expiry_can_share_a_dispatch_batch() {
+        use smithay::reexports::calloop::{EventLoop, ping::make_ping};
+
+        let mut events = EventLoop::<(CrossScreenState, usize)>::try_new().unwrap();
+        let (ping, source) = make_ping().unwrap();
+        let mut state = (CrossScreenState::default(), 0);
+        let now = Instant::now();
+        let old = state.0.next_lease_timer(now);
+        let handle = events.handle();
+        handle.insert_source(source, move |(), _, state| {
+            state.0.invalidate_lease();
+            state.0.next_lease_timer(now + Duration::from_secs(1));
+        }).unwrap();
+        handle.insert_source(Timer::from_deadline(now), move |_, _, state| {
+            assert!(!state.0.current_lease_timer(old));
+            state.1 += 1;
+            TimeoutAction::Drop
+        }).unwrap();
+        ping.ping();
+        events.dispatch(Duration::from_millis(50), &mut state).unwrap();
+        assert_eq!(state.1, 1);
+        assert_eq!(state.0.lease_timer_wakeup, Some(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn revoke_and_immediate_reentry_disarm_the_already_queued_expiry() {
+        let mut state = CrossScreenState::default();
+        let now = Instant::now();
+        let old = state.next_lease_timer(now);
+        state.invalidate_lease();
+        assert!(!state.current_lease_timer(old));
+        let new = state.next_lease_timer(now);
+        assert!(!state.current_lease_timer(old));
+        assert!(state.current_lease_timer(new));
+        let earlier = state.next_lease_timer(now - Duration::from_millis(1));
+        assert!(!state.current_lease_timer(new));
+        assert!(state.current_lease_timer(earlier));
+    }
+
+    #[test]
     fn lease_timer_is_reused_when_heartbeat_extends_deadline() {
         let base = Instant::now();
         let initial_wakeup = base + Duration::from_millis(500);
-        assert!(!should_reuse_lease_timer(false, None, initial_wakeup));
+        assert!(!should_reuse_lease_timer(None, initial_wakeup));
         for step in 1..=20 {
             let extended = initial_wakeup + Duration::from_millis(step * 100);
-            assert!(should_reuse_lease_timer(true, Some(initial_wakeup), extended));
+            assert!(should_reuse_lease_timer(Some(initial_wakeup), extended));
         }
         let shorter = base + Duration::from_millis(200);
-        assert!(!should_reuse_lease_timer(true, Some(initial_wakeup), shorter));
+        assert!(!should_reuse_lease_timer(Some(initial_wakeup), shorter));
     }
 }

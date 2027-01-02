@@ -169,6 +169,7 @@ pub struct BuntState {
     popup_root: Option<WlSurface>,
 
     pub compositor_state: CompositorState,
+    _presentation: smithay::wayland::presentation::PresentationState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
@@ -283,6 +284,9 @@ impl BuntState {
 
         // v6: 표면마다 알맞은 버퍼 배율과 회전을 알린다 (wl_surface.preferred_buffer_scale)
         let compositor_state = CompositorState::new_v6::<Self>(&dh);
+        let presentation = smithay::wayland::presentation::PresentationState::new::<Self>(
+            &dh, libc::CLOCK_MONOTONIC as u32,
+        );
         // 창 메뉴는 아직 없으므로 앱이 그 버튼을 보이지 않게 한다. 최소화한 창은 Dock의 최소화 칸에
         // 놓인다(windows.rs)
         let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
@@ -424,6 +428,7 @@ impl BuntState {
             popups: PopupManager::default(),
             popup_root: None,
             compositor_state,
+            _presentation: presentation,
             xdg_shell_state,
             layer_shell_state,
             shm_state,
@@ -3127,6 +3132,7 @@ impl FractionalScaleHandler for BuntState {
 }
 
 delegate_compositor!(BuntState);
+smithay::delegate_presentation!(BuntState);
 delegate_shm!(BuntState);
 delegate_xdg_shell!(BuntState);
 
